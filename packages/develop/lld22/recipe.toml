@@ -1,9 +1,14 @@
 [package]
 name = "lld22"
-version = "22.1.5"
+version = "22.1.5-r1"
 license = "Apache-2.0"
 description = "LLD 22 linker under /lib/llvm22"
 
+# r1: rebuilt with the LLVM 21.1.8 toolchain (22.1.5 was compiled by clang
+# 21.1.2, whose AArch64 -O3 code generator is faulty: llvm-project #166870).
+# patches/0001: CVE-2026-13574 fix, the same file as libllvm22 carries; the
+# in-tree build compiles llvm/lib/IR.
+#
 # lld is built using LLVM_ENABLE_PROJECTS=lld from the llvm-project
 # root. The standalone-lld build pattern (`cmake -S lld -DLLVM_DIR=...`)
 # hits the same duplicate-rule cmake bug clang does. With sccache
@@ -19,6 +24,14 @@ sha256 = "7972b87b705a003ce70ab55f9f0fb495d156887cba0eb296d284731139118e2c"
 system = "custom"
 build = """
 set -e
+
+# jpkg skips a missing patches/ directory without an error: stop unless
+# the CVE-2026-13574 fix (patches/0001) is in the tree.
+if ! grep -qF 'getDerivedPtrIndex() > GCInst->arg_size()' llvm/lib/IR/IntrinsicInst.cpp ||
+   ! grep -qF 'if (Value *DerivedPtr = Relocate.getDerivedPtr())' llvm/lib/IR/AsmWriter.cpp; then
+    echo "lld22: patches/0001-gc-relocate-bounds-check.patch is not applied" >&2
+    exit 1
+fi
 LLVM_PREFIX=/lib/llvm22
 
 export CFLAGS="$(echo "$CFLAGS" | sed 's/-fPIE/-fPIC/g')"

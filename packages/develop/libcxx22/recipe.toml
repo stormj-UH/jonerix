@@ -1,8 +1,13 @@
 [package]
 name = "libcxx22"
-version = "22.1.5"
+version = "22.1.5-r1"
 license = "Apache-2.0"
 description = "LLVM 22 libc++, libc++abi, and libunwind runtime under /lib/llvm22"
+
+# r1: rebuilt with the LLVM 21.1.8 toolchain (22.1.5 was compiled by clang
+# 21.1.2, whose AArch64 -O3 code generator is faulty: llvm-project #166870).
+# Runtimes only: no llvm/lib/IR code is compiled here, so the
+# CVE-2026-13574 patch the LLVM recipes carry is not needed.
 
 [source]
 url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.5/llvm-project-22.1.5.src.tar.xz"

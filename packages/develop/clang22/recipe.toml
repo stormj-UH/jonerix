@@ -1,9 +1,14 @@
 [package]
 name = "clang22"
-version = "22.1.5"
+version = "22.1.5-r1"
 license = "Apache-2.0"
 description = "Clang 22 C/C++ compiler with compiler-rt builtins under /lib/llvm22"
 
+# r1: rebuilt with the LLVM 21.1.8 toolchain (22.1.5 was compiled by clang
+# 21.1.2, whose AArch64 -O3 code generator is faulty: llvm-project #166870).
+# patches/0001: CVE-2026-13574 fix, the same file as libllvm22 carries, so
+# the LLVM objects compiled in this tree match the shipped libLLVM.
+#
 # clang is built using the canonical LLVM_ENABLE_PROJECTS=clang
 # pattern from the llvm-project root. The standalone-clang build
 # pattern (`cmake -S clang -DLLVM_DIR=...`) hits a standalone cmake trap
@@ -25,6 +30,14 @@ sha256 = "7972b87b705a003ce70ab55f9f0fb495d156887cba0eb296d284731139118e2c"
 system = "custom"
 build = """
 set -e
+
+# jpkg skips a missing patches/ directory without an error: stop unless
+# the CVE-2026-13574 fix (patches/0001) is in the tree.
+if ! grep -qF 'getDerivedPtrIndex() > GCInst->arg_size()' llvm/lib/IR/IntrinsicInst.cpp ||
+   ! grep -qF 'if (Value *DerivedPtr = Relocate.getDerivedPtr())' llvm/lib/IR/AsmWriter.cpp; then
+    echo "clang22: patches/0001-gc-relocate-bounds-check.patch is not applied" >&2
+    exit 1
+fi
 LLVM_PREFIX=/lib/llvm22
 LLVM_MAJOR=22
 

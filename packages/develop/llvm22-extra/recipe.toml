@@ -1,9 +1,13 @@
 [package]
 name = "llvm22-extra"
-version = "22.1.5-r1"
+version = "22.1.5-r2"
 license = "Apache-2.0"
 description = "LLVM 22 extras under /lib/llvm22: lldb and compiler-rt sanitizers/profile runtime"
 
+# r2: rebuilt against the rebuilt clang22 and libllvm22 22.1.5-r1.
+# patches/0001: CVE-2026-13574 fix, the same file as libllvm22 carries;
+# both in-tree builds compile llvm/lib/IR.
+#
 # r1: keep liblldb.so in the payload. The overlap cleanup used
 # liblld*.so*, which also matched liblldb.so and left the lldb binaries
 # without their runtime library.
@@ -41,6 +45,14 @@ sha256 = "7972b87b705a003ce70ab55f9f0fb495d156887cba0eb296d284731139118e2c"
 system = "custom"
 build = """
 set -e
+
+# jpkg skips a missing patches/ directory without an error: stop unless
+# the CVE-2026-13574 fix (patches/0001) is in the tree.
+if ! grep -qF 'getDerivedPtrIndex() > GCInst->arg_size()' llvm/lib/IR/IntrinsicInst.cpp ||
+   ! grep -qF 'if (Value *DerivedPtr = Relocate.getDerivedPtr())' llvm/lib/IR/AsmWriter.cpp; then
+    echo "llvm22-extra: patches/0001-gc-relocate-bounds-check.patch is not applied" >&2
+    exit 1
+fi
 LLVM_PREFIX=/lib/llvm22
 LLVM_MAJOR=22
 CLANG22=$LLVM_PREFIX/bin/clang
