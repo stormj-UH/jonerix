@@ -86,4 +86,5 @@ install = ""
 
 [depends]
 runtime = ["musl"]
-build = ["clang", "cmake", "samurai", "python3"]
+# libcxx/src/atomic.cpp uses linux/futex.h on Linux.
+build = ["clang", "cmake", "samurai", "python3", "jonerix-headers"]
