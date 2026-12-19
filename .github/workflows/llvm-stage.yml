@@ -1,0 +1,97 @@
+name: LLVM build stage
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+      requested:
+        required: true
+        type: string
+      packages:
+        required: true
+        type: string
+    secrets:
+      JPKG_SIGNING_KEY:
+        required: true
+
+jobs:
+  build:
+    name: ${{ inputs.arch }} / ${{ inputs.packages }}
+    runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 360
+    permissions:
+      contents: write
+      packages: read
+    env:
+      ARCH: ${{ inputs.arch }}
+      PACKAGES: ${{ inputs.packages }}
+      REQUESTED: ${{ inputs.requested }}
+      SCCACHE_VERSION: v0.15.0
+      SCCACHE_CACHE_VERSION: v2
+    steps:
+      - name: Require main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+          persist-credentials: false
+
+      - name: Restore jpkg binaries
+        uses: actions/cache@v6
+        with:
+          path: /tmp/jpkg-bin
+          key: jpkg-bin-${{ inputs.arch }}-chain-v4-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
+
+      # The cache service reserves commas for separating restore keys.
+      - name: Identify stage
+        id: stage
+        run: printf 'id=%s\n' "$(printf '%s' "$PACKAGES" | sha256sum | cut -c 1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore sccache
+        uses: actions/cache@v6
+        with:
+          path: /tmp/sccache-cache
+          key: sccache-llvm-${{ inputs.arch }}-${{ env.SCCACHE_CACHE_VERSION }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.stage.outputs.id }}
+          restore-keys: |
+            sccache-llvm-${{ inputs.arch }}-${{ env.SCCACHE_CACHE_VERSION }}-
+
+      - name: Install sccache
+        run: |
+          mkdir -p /tmp/sccache-cache /tmp/jpkg-bin /tmp/jpkg-output
+          name="sccache-$SCCACHE_VERSION-$ARCH-unknown-linux-musl"
+          curl -fsSL --retry 3 -o /tmp/sccache.tgz "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSION/$name.tar.gz"
+          tar -xzf /tmp/sccache.tgz -C /tmp
+          install -m 755 "/tmp/$name/sccache" /tmp/sccache
+          /tmp/sccache --version
+
+      - name: Download and check published packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/llvm-chain.py download
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and publish requested packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JPKG_SIGNING_KEY: ${{ secrets.JPKG_SIGNING_KEY }}
+        run: |
+          : "${JPKG_SIGNING_KEY:?Package signing key missing}"
+          key=$(mktemp /tmp/jpkg-signing-XXXXXX.sec)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$JPKG_SIGNING_KEY" | base64 -d > "$key"
+          unset JPKG_SIGNING_KEY
+          export JPKG_SIGN_KEY="$key"
+          python3 scripts/llvm-chain.py build
+
+      - name: sccache stats
+        if: always()
+        run: |
+          if [ -x /tmp/sccache ]; then
+              SCCACHE_DIR=/tmp/sccache-cache /tmp/sccache --show-stats || true
+          fi

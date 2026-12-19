@@ -167,15 +167,19 @@ latest_cached_jpkg() {
         printf '%s\t%s\n' "$(jpkg_version_key "$ver")" "$f"
     done)
     [ -n "$cands" ] || return 0
-    # Highest version first; on equal versions the fresh output in
-    # /var/cache/jpkg wins over the downloaded copy. The tie is settled
-    # here and not by a second sort key: toybox sort ignores further keys
-    # and keeps input order on ties.
+    # This also selects onetrueawk itself before awk is installed.
+    # Compare exact keys in input order so fresh output wins a tie.
+    # Toybox sort does not reliably honour a second sort key.
     best=$(printf '%s\n' "$cands" | cut -f1 | sort -V | tail -n 1)
-    same=$(printf '%s\n' "$cands" | awk -F '\t' -v k="$best" '$1 == k { print $2 }')
-    pick=$(printf '%s\n' "$same" | grep '^/var/cache/jpkg/' | head -n 1)
-    [ -n "$pick" ] || pick=$(printf '%s\n' "$same" | head -n 1)
-    printf '%s\n' "$pick"
+    while IFS="$(printf '\t')" read -r key path; do
+        if [ "$key" = "$best" ]; then
+            printf '%s\n' "$path"
+            return 0
+        fi
+    done <<EOF
+$cands
+EOF
+    return 1
 }
 
 have_working_expr() {

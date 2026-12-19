@@ -51,18 +51,31 @@ aarch64_o3_workaround() {
     fi
     _w_tmp="$_w_cfg.jonerix-new"
     _w_rc=0
-    awk -v b="$_w_begin" -v e="$_w_end" -v l="$_w_legacy" '
-        $0 == b { skip = 1; next }
-        skip && $0 == e { skip = 0; next }
-        skip { next }
-        $0 == l { legacy = 3; next }
-        legacy > 0 && ($0 == "-mllvm" ||
-                       $0 == "-aarch64-enable-copy-propagation=false" ||
-                       $0 == "-Wl,-mllvm,-aarch64-enable-copy-propagation=false") {
-            legacy--; next
-        }
-        { legacy = 0; print }
-    ' "$_w_cfg" > "$_w_tmp" || _w_rc=$?
+    # This runs before the first cargo build, when the builder has no
+    # awk. Preserve unrelated lines, including an unterminated last line.
+    _w_skip=0
+    _w_left=0
+    while IFS= read -r _w_line || [ -n "$_w_line" ]; do
+        if [ "$_w_skip" = 1 ]; then
+            if [ "$_w_line" = "$_w_end" ]; then _w_skip=0; fi
+            continue
+        fi
+        if [ "$_w_left" -gt 0 ]; then
+            case "$_w_line" in
+                -mllvm|-aarch64-enable-copy-propagation=false|-Wl,-mllvm,-aarch64-enable-copy-propagation=false)
+                    _w_left=$((_w_left - 1))
+                    continue ;;
+            esac
+            _w_left=0
+        fi
+        case "$_w_line" in
+            "$_w_begin")  _w_skip=1 ;;
+            "$_w_legacy") _w_left=3 ;;
+            *) printf '%s\n' "$_w_line" || { _w_rc=1; break; } ;;
+        esac
+    done < "$_w_cfg" > "$_w_tmp" || _w_rc=$?
+    # An unmatched begin marker would discard the rest of the config.
+    if [ "$_w_skip" != 0 ]; then _w_rc=1; fi
     if [ "$_w_rc" = 0 ] && [ "$_w_faulty" = 1 ]; then
         printf '%s\n%s\n%s\n%s\n' "$_w_begin" \
             '-mllvm -aarch64-enable-copy-propagation=false' \
