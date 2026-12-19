@@ -33,7 +33,10 @@ BUILD_DIR="${REPO_ROOT}/.local-build"
 JPKG_OUTPUT="${BUILD_DIR}/jpkg-output"
 JPKG_PUBLISHED="${BUILD_DIR}/jpkg-published"
 JPKG_BIN="${BUILD_DIR}/jpkg-bin-x86_64"
-SCCACHE="${BUILD_DIR}/sccache-cache"
+# Versioned like SCCACHE_CACHE_VERSION in the package workflows: sccache
+# hashes neither libLLVM nor the clang config file, so a compiler change
+# needs a fresh cache. Keep the two in step.
+SCCACHE="${BUILD_DIR}/sccache-cache-v2"
 SCCACHE_BIN="${BUILD_DIR}/sccache-bin/sccache-x86_64"
 
 BUILDER_IMAGE="${BUILDER_IMAGE:-ghcr.io/stormj-uh/jonerix:builder}"

@@ -193,6 +193,13 @@ Guidelines:
    sh scripts/license-audit.sh --recipes --verbose
    ```
 
+   `build-all.sh` runs `jpkg build` directly. Published packages are built
+   through `scripts/ci-build-<arch>.sh` (locally: `scripts/local-build-<arch>.sh`),
+   which also installs the packaged Go cleanly with `GOTOOLCHAIN=local`,
+   matches libLLVM to the clang in use and, on aarch64, applies the
+   `-O3` workaround for LLVM 21.0 to 21.1.5. Check a package with one of
+   those before relying on a `build-all.sh` result.
+
 4. **Open a Pull Request**:
    - Fill in the PR template
    - Describe what changed and why

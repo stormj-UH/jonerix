@@ -4,6 +4,11 @@
 # Env: PKG_INPUT (optional package name to target), REBUILD_INPUT (optional boolean)
 set -e
 
+# A Go build must use the Go that the dependency step installed. Without
+# this, a go.mod asking for a newer release makes the go command download
+# that toolchain from the network in the middle of a package build.
+export GOTOOLCHAIN=local
+
 # Get jpkg binary: prefer host cache, then compile from source.
 # Always build from source on cache miss so the binary matches the current
 # repo checkout (important for new features like RECIPE_DIR).
@@ -31,9 +36,11 @@ else
     cd /workspace
 fi
 
-# Ensure the clang cfg exists (written by LLVM recipe; recreate if absent).
-# NOTE: Alpine's clang 21 does NOT auto-load /etc/clang/<triple>.cfg â€”
-# CLANG_CONFIG_FILE_SYSTEM_DIR is unset. cmake-based recipes must pass
+# Ensure the clang cfg exists (written by the clang package; recreate if
+# absent). jonerix clang loads /etc/clang/<triple>.cfg by default
+# (CLANG_CONFIG_FILE_SYSTEM_DIR=/etc/clang) and the builder image's
+# /bin/clang wrapper also passes it with --config. Historical note from the
+# Alpine-based image, whose clang did not load it: cmake-based recipes must pass
 # -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY and explicit linker flags
 # to avoid the missing crtbeginS.o / libgcc failure.
 CLANG_TRIPLE=$(clang -dumpmachine 2>/dev/null || echo "x86_64-jonerix-linux-musl")
@@ -150,14 +157,24 @@ latest_cached_jpkg() {
     # alphabetically-last name wins and the wrong package gets installed
     # as a build-dep (foot/wlroots builds, 2026-05-16).
     vclass=$(cached_version_class "$pkg")
-    for f in /var/cache/jpkg/${pkg}-${vclass}*-"${arch}".jpkg \
+    cands=$(for f in /var/cache/jpkg/${pkg}-${vclass}*-"${arch}".jpkg \
              /var/cache/jpkg-published/${pkg}-${vclass}*-"${arch}".jpkg; do
         [ -f "$f" ] || continue
         base=$(basename "$f")
         rest=${base#${pkg}-}
         ver=${rest%-${arch}.jpkg}
         printf '%s\t%s\n' "$(jpkg_version_key "$ver")" "$f"
-    done | sort -t '	' -k1,1V | tail -n 1 | sed 's/.*	//'
+    done)
+    [ -n "$cands" ] || return 0
+    # Highest version first; on equal versions the fresh output in
+    # /var/cache/jpkg wins over the downloaded copy. The tie is settled
+    # here and not by a second sort key: toybox sort ignores further keys
+    # and keeps input order on ties.
+    best=$(printf '%s\n' "$cands" | cut -f1 | sort -V | tail -n 1)
+    same=$(printf '%s\n' "$cands" | awk -F '\t' -v k="$best" '$1 == k { print $2 }')
+    pick=$(printf '%s\n' "$same" | grep '^/var/cache/jpkg/' | head -n 1)
+    [ -n "$pick" ] || pick=$(printf '%s\n' "$same" | head -n 1)
+    printf '%s\n' "$pick"
 }
 
 have_working_expr() {
@@ -321,7 +338,75 @@ install_local_jpkg() {
     local hdr_len skip
     hdr_len=$(od -An -v -tu4 -N4 -j8 "$f" | tr -d ' ')
     skip=$((12 + hdr_len))
+    # Without pipefail only the extractor's status counts, and it exits 0
+    # on an empty stream or one cut at a member boundary. Test the whole
+    # compressed payload first so a short or corrupt package stops the
+    # build instead of leaving a partial tree behind.
+    if ! tail -c +$((skip + 1)) "$f" | zstd -tq; then
+        echo "ERROR: $f: payload is truncated or corrupt" >&2
+        exit 1
+    fi
     tail -c +$((skip + 1)) "$f" | zstd -dc | tar xf - -C /
+}
+
+ensure_matching_libllvm() {
+    # clang and lld are thin: the optimiser and code generator live in
+    # libLLVM.so, which the libllvm package ships. A recipe that names
+    # clang (or lld) but not libllvm would otherwise run a freshly built
+    # clang on top of whatever libLLVM the builder image carries, and a
+    # compiler fix would not take effect until the image is rebuilt. So
+    # when the newest locally available libllvm is not the one in place,
+    # extract it before the other dependencies (never an older one).
+    cand=$(latest_cached_jpkg libllvm x86_64)
+    [ -n "$cand" ] && [ -f "$cand" ] || return 0
+    cand_ver=$(basename "$cand")
+    cand_ver=${cand_ver#libllvm-}
+    cand_ver=${cand_ver%-x86_64.jpkg}
+    # Name and content: a package rebuilt under the same name differs.
+    cand_id="$(basename "$cand") $(sha256sum < "$cand" | cut -d' ' -f1)"
+    stamp=/var/cache/.ci-libllvm-package
+    have_up=$(llvm-config --version 2>/dev/null || true)
+    # In place: this function extracted exactly this file, and nothing has
+    # replaced the library since (llvm-config ships with it).
+    if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$cand_id" ] &&
+       [ "$have_up" = "${cand_ver%-r[0-9]*}" ]; then
+        return 0
+    fi
+    # What is installed: jpkg's record (the image's package or the last
+    # jpkg install; raw extraction does not update it), else the package
+    # this function extracted last, whichever matches llvm-config.
+    have=$(sed -n 's/^version = "\(.*\)"/\1/p' \
+        /var/db/jpkg/installed/libllvm/metadata.toml 2>/dev/null | sed -n '1p')
+    have_src=jpkg
+    if [ -z "$have" ] || [ "${have%-r[0-9]*}" != "$have_up" ]; then
+        have=
+        if [ -f "$stamp" ]; then
+            s_ver=$(sed -n '1s/ .*//p' "$stamp")
+            s_ver=${s_ver#libllvm-}
+            s_ver=${s_ver%-x86_64.jpkg}
+            if [ -n "$s_ver" ] && [ "${s_ver%-r[0-9]*}" = "$have_up" ]; then
+                have=$s_ver
+                have_src=stamp
+            fi
+        fi
+    fi
+    if [ -n "$have" ]; then
+        have_key=$(jpkg_version_key "$have")
+        cand_key=$(jpkg_version_key "$cand_ver")
+        if [ "$have_key" = "$cand_key" ] && [ "$have_src" = jpkg ]; then
+            # The same package version, installed by jpkg.
+            return 0
+        fi
+        newest=$(printf '%s\n%s\n' "$have_key" "$cand_key" | sort -V | tail -n 1)
+        if [ "$have_key" != "$cand_key" ] && [ "$newest" = "$have_key" ]; then
+            echo "=== libLLVM: keeping installed $have (newest local package is $cand_ver) ==="
+            return 0
+        fi
+    fi
+    echo "=== Ensuring libLLVM matches clang: extracting local $(basename "$cand") (installed: ${have:-unknown}, llvm-config: ${have_up:-none}) ==="
+    rm -f "$stamp"
+    install_local_jpkg "$cand"
+    printf '%s\n' "$cand_id" > "$stamp"
 }
 
 install_target_build_deps() {
@@ -338,6 +423,11 @@ install_target_build_deps() {
         sed -E 's/.*\[(.*)\].*/\1/' |
         sed 's/"//g' |
         sed 's/,/ /g')
+
+    case " $deps " in
+        *" libllvm "*) : ;;
+        *" clang "*|*" clang++ "*|*" lld "*|*" ld.lld "*) ensure_matching_libllvm ;;
+    esac
 
     for dep in $deps; do
         [ -n "$dep" ] || continue
@@ -363,7 +453,7 @@ install_target_build_deps() {
         case "$dep" in
             xz|bzip2|zstd|zlib|lz4|ncurses|pcre2|libffi|sqlite|\
             libressl|libarchive|libevent|libcxx|nloxide|curl|expat|\
-            jonerix-headers|libllvm|clang|lld)
+            jonerix-headers|libllvm|clang|lld|go)
                 is_library_pkg=1
                 ;;
             *)
@@ -373,6 +463,52 @@ install_target_build_deps() {
 
         if [ "$is_library_pkg" = 0 ] && command -v "$dep" >/dev/null 2>&1; then
             continue
+        fi
+
+        # go is force-installed too: every Go binary links the toolchain's
+        # standard library, so a build must use the packaged Go, never the
+        # older one a builder image happens to carry. The old tree is
+        # removed first because a newer Go drops source files that an
+        # extraction over the old /lib/go would leave behind and compile in.
+        # A stamp records which go package was put there after such a clean
+        # removal, so a persistent build root does not unpack the same
+        # toolchain again for every Go package.
+        if [ "$dep" = go ]; then
+            go_pkg=$(latest_cached_jpkg go x86_64)
+            go_stamp=/var/cache/.ci-go-package
+            go_id=
+            if [ -n "$go_pkg" ]; then
+                # Name and content: a rebuilt package keeps its file name.
+                go_id="$(basename "$go_pkg") $(sha256sum < "$go_pkg" | cut -d' ' -f1)"
+            fi
+            go_want=
+            if [ -n "$go_pkg" ]; then
+                go_want=$(basename "$go_pkg")
+                go_want=${go_want#go-}
+                go_want="go${go_want%-x86_64.jpkg}"
+                go_want=${go_want%%-r[0-9]*}
+            fi
+            # Skip only when this exact package was installed by this code
+            # and /lib/go still holds that release.
+            if [ -n "$go_id" ] && [ -f "$go_stamp" ] &&
+               [ "$(cat "$go_stamp")" = "$go_id" ] &&
+               [ -x /lib/go/bin/go ] &&
+               [ "$(sed -n '1p' /lib/go/VERSION 2>/dev/null)" = "$go_want" ]; then
+                continue
+            fi
+            rm -rf /lib/go
+            rm -f "$go_stamp"
+            if [ -n "$go_pkg" ]; then
+                echo "=== Ensuring build dependency: go — clean install of $(basename "$go_pkg") ==="
+                install_local_jpkg "$go_pkg"
+                go_have=$(sed -n '1p' /lib/go/VERSION 2>/dev/null || true)
+                if [ "$go_have" != "$go_want" ] || [ ! -x /lib/go/bin/go ]; then
+                    echo "ERROR: /lib/go holds '${go_have:-nothing}' after installing $(basename "$go_pkg") (expected $go_want)" >&2
+                    exit 1
+                fi
+                printf '%s\n' "$go_id" > "$go_stamp"
+                continue
+            fi
         fi
 
         dep_pkg="$dep"

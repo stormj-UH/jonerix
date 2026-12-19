@@ -23,6 +23,18 @@ SKIP_HEAVIES="${SKIP_HEAVIES:-true}"
 STOP_ON_FAIL="${STOP_ON_FAIL:-false}"
 ARCH="${ARCH:-$(uname -m)}"
 
+# A Go build uses the installed Go; with a newer go.mod it fails instead of
+# downloading another toolchain in the middle of the build.
+export GOTOOLCHAIN=local
+
+# AArch64 -O3 workaround for LLVM 21.0 to 21.1.5 (see the sourced file),
+# applied before anything is compiled and after every dependency step.
+if [ "$ARCH" = aarch64 ]; then
+    CLANG_TRIPLE=$(clang -dumpmachine 2>/dev/null || echo "aarch64-jonerix-linux-musl")
+    . /workspace/scripts/llvm-o3-workaround.sh
+    aarch64_o3_workaround
+fi
+
 # --- Rebuild jpkg from source so bootstrap tests the IN-TREE recipe parser
 # rather than whatever was baked into the builder image at last publish-images.
 # Without this, recipe-parser fixes in main can't surface in the bootstrap
@@ -412,6 +424,7 @@ for name in $(cat "$ORDER_FILE"); do
     {
         echo "=== install_target_build_deps for $name ==="
         install_target_build_deps "$recipe_dir"
+        [ "$ARCH" != aarch64 ] || aarch64_o3_workaround
         echo "=== jpkg build ==="
     } >> "$log" 2>&1
     # REVIEW: if jpkg build honours a JPKG_SOURCE_CACHE env var for a

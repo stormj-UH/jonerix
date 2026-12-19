@@ -100,9 +100,10 @@ RUN if [ -f /bin/GNUSparseFile.0/uutils ] && [ ! -f /bin/uutils ]; then \
 # Compiler wrappers and tool symlinks
 #
 # CLANG_CONFIG_FILE_SYSTEM_DIR is a compile-time CMake option, not a
-# runtime env var. Alpine/jonerix clang doesn't have it set, so the
-# config file at /etc/clang/<triple>.cfg is never auto-loaded.
-# We create wrapper scripts that pass --config explicitly.  The clang
+# runtime env var. jonerix clang is built with it set to /etc/clang, so
+# clang-21 loads /etc/clang/<triple>.cfg by default; the clang of the old
+# Alpine-based image did not. The wrapper scripts below pass --config
+# explicitly as well, which is harmless (the options are simply repeated).  The clang
 # package ships /etc/clang/<triple>.cfg with these flags; it is written
 # here only when missing, because overwriting a packaged config file would
 # make jpkg keep it as a local change on every host built from this image.

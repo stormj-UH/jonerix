@@ -48,7 +48,7 @@ env:
   # env vars are only the CI transport. Bump SCCACHE_CACHE_VERSION to
   # invalidate the actions/cache pool (e.g. after a compiler upgrade).
   SCCACHE_VERSION: v0.15.0
-  SCCACHE_CACHE_VERSION: v1
+  SCCACHE_CACHE_VERSION: v2
   LLVM_BUILD_JOBS_X86_64: 2
 
 jobs:
@@ -159,7 +159,7 @@ jobs:
         id: jpkg-cache-x86_64
         with:
           path: /tmp/jpkg-bin-x86_64
-          key: jpkg-bin-x86_64-v3-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
+          key: jpkg-bin-x86_64-v4-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
 
       # sccache compiler-output cache. Persistent across CI runs so a
       # rebuild of libllvm (~2500 ninja steps) only does the deltas.
@@ -356,7 +356,7 @@ jobs:
         id: jpkg-cache-aarch64
         with:
           path: /tmp/jpkg-bin-aarch64
-          key: jpkg-bin-aarch64-v3-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
+          key: jpkg-bin-aarch64-v4-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
 
       # sccache: see x86_64 sibling for the full rationale.
       - name: Restore sccache cache (aarch64)

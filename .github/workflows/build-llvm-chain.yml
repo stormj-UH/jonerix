@@ -47,7 +47,7 @@ env:
   BUILDER_IMAGE_X86_64: ghcr.io/stormj-uh/jonerix:builder
   BUILDER_IMAGE_AARCH64: ghcr.io/stormj-uh/jonerix:builder
   SCCACHE_VERSION: v0.15.0
-  SCCACHE_CACHE_VERSION: v1
+  SCCACHE_CACHE_VERSION: v2
   LLVM_BUILD_JOBS_X86_64: 2
 
 jobs:
@@ -86,7 +86,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /tmp/jpkg-bin-x86_64
-          key: jpkg-bin-x86_64-v3-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
+          key: jpkg-bin-x86_64-v4-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
 
       - name: Restore sccache cache (x86_64)
         uses: actions/cache@v6
@@ -285,7 +285,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /tmp/jpkg-bin-aarch64
-          key: jpkg-bin-aarch64-v3-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
+          key: jpkg-bin-aarch64-v4-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
 
       - name: Restore sccache cache (aarch64)
         uses: actions/cache@v6
