@@ -1,10 +1,15 @@
 [package]
 name = "clang"
-version = "21.1.2-r1"
+version = "21.1.8"
 license = "Apache-2.0"
 description = "Clang C/C++ compiler with compiler-rt builtins (linked against shared libllvm)"
 
-# r1: build against a full-default-target LLVM 21 so the default toolchain can
+# 21.1.8: lockstep with libllvm (one tarball for the LLVM 21 set); has the
+# fixes for llvm-project #166870 (AArch64 -O3 miscompile) and #163053.
+# patches/0001: CVE-2026-13574 fix, the same file as libllvm carries, so
+# the LLVM objects compiled in this tree match the shipped libLLVM.
+#
+# 21.1.2-r1: build against a full-default-target LLVM 21 so the default toolchain can
 # support source-built Zig 0.16.x and other cross-target LLVM consumers.
 #
 # clang is built using the canonical LLVM_ENABLE_PROJECTS=clang
@@ -21,13 +26,21 @@ description = "Clang C/C++ compiler with compiler-rt builtins (linked against sh
 # clang.jpkg payload only contains clang-specific files.
 
 [source]
-url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.2/llvm-project-21.1.2.src.tar.xz"
-sha256 = "1a417d1c8faf8d93e73fec1cbb76d393ed3218974c2283c7bac9672d3d47c54b"
+url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/llvm-project-21.1.8.src.tar.xz"
+sha256 = "4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142"
 
 [build]
 system = "custom"
 build = """
 set -e
+
+# jpkg skips a missing patches/ directory without an error: stop unless
+# the CVE-2026-13574 fix (patches/0001) is in the tree.
+if ! grep -qF 'getDerivedPtrIndex() > GCInst->arg_size()' llvm/lib/IR/IntrinsicInst.cpp ||
+   ! grep -qF 'if (Value *DerivedPtr = Relocate.getDerivedPtr())' llvm/lib/IR/AsmWriter.cpp; then
+    echo "clang: patches/0001-gc-relocate-bounds-check.patch is not applied" >&2
+    exit 1
+fi
 
 export CFLAGS="$(echo "$CFLAGS" | sed 's/-fPIE/-fPIC/g')"
 export CXXFLAGS="$(echo "${CXXFLAGS:-$CFLAGS}" | sed 's/-fPIE/-fPIC/g')"

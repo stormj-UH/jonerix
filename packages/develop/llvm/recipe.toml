@@ -1,11 +1,12 @@
 [package]
 name = "llvm"
-version = "21.1.2-r7"
+version = "21.1.8"
 license = "Apache-2.0"
 description = "LLVM toolchain metapackage (pulls in libllvm + clang + lld, installs POSIX tool symlinks)"
 
-# r7: rev-bump for the full-default-target LLVM 21 split rebuild.
-# r6: converted from monolithic source build to metapackage.
+# 21.1.8: lockstep with libllvm, clang and lld 21.1.8.
+# 21.1.2-r7: rev-bump for the full-default-target LLVM 21 split rebuild.
+# 21.1.2-r6: converted from monolithic source build to metapackage.
 # The actual build is now split across three packages:
 #   libllvm  — LLVM core (libLLVM-21.so, headers, cmake configs, llvm-* tools)
 #   clang    — clang compiler + compiler-rt builtins + /etc/clang configs
@@ -16,7 +17,7 @@ description = "LLVM toolchain metapackage (pulls in libllvm + clang + lld, insta
 # point to the LLVM tools. Packages that list "llvm" as a dependency
 # continue to work without changes.
 #
-# Previous versions (r1-r5) built LLVM + clang + lld + lldb monolithically
+# Previous versions (21.1.2 r1-r5) built LLVM + clang + lld + lldb monolithically
 # from source. That 300-line build took 2-3 hours per architecture because
 # LLVM was rebuilt every time clang or lld needed a patch. With the split,
 # only the changed component rebuilds — and rust can use llvm-config to

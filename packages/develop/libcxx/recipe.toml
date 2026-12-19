@@ -1,12 +1,16 @@
 [package]
 name = "libcxx"
-version = "21.1.2-r1"
+version = "21.1.8"
 license = "Apache-2.0"
 description = "LLVM libc++, libc++abi, and libunwind runtime with corrected libunwind SONAME"
 
+# 21.1.8: lockstep with the LLVM 21 set (one tarball). Runtimes only: no
+# llvm/lib/IR code is compiled here, so the CVE-2026-13574 patch the LLVM
+# recipes carry is not needed.
+
 [source]
-url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.2/llvm-project-21.1.2.src.tar.xz"
-sha256 = "1a417d1c8faf8d93e73fec1cbb76d393ed3218974c2283c7bac9672d3d47c54b"
+url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/llvm-project-21.1.8.src.tar.xz"
+sha256 = "4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142"
 
 [build]
 system = "custom"

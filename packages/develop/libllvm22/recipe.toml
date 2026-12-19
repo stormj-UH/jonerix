@@ -1,10 +1,13 @@
 [package]
 name = "libllvm22"
-version = "22.1.5"
+version = "22.1.5-r1"
 license = "Apache-2.0"
 description = "LLVM 22 core libraries, headers, cmake configs, and base tools under /lib/llvm22"
 
-# r1: add jonerix-autotools-vendor as a runtime dep so every host with
+# r1: patches/0001 adds bounds checks for the gc.relocate base and derived
+# indexes (CVE-2026-13574, upstream 7bb9626d5ab9, in no 22.x release).
+#
+# jonerix-autotools-vendor is a runtime dep so every host with
 # the compiler toolchain installed automatically gets the autotools
 # build/host triple fix (autoconf-generated ./configure scripts pick
 # up /etc/jonerix-config.site and identify as aarch64-jonerix-linux-musl
@@ -32,6 +35,14 @@ system = "custom"
 build = """
 set -e
 LLVM_PREFIX=/lib/llvm22
+
+# jpkg skips a missing patches/ directory without an error: stop unless
+# the CVE-2026-13574 fix (patches/0001) is in the tree.
+if ! grep -qF 'getDerivedPtrIndex() > GCInst->arg_size()' llvm/lib/IR/IntrinsicInst.cpp ||
+   ! grep -qF 'if (Value *DerivedPtr = Relocate.getDerivedPtr())' llvm/lib/IR/AsmWriter.cpp; then
+    echo "libllvm22: patches/0001-gc-relocate-bounds-check.patch is not applied" >&2
+    exit 1
+fi
 
 # LLVM needs -fPIC, not -fPIE, for shared library code.
 export CFLAGS="$(echo "$CFLAGS" | sed 's/-fPIE/-fPIC/g')"

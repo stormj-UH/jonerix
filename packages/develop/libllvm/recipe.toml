@@ -1,13 +1,19 @@
 [package]
 name = "libllvm"
-version = "21.1.2-r2"
+version = "21.1.8"
 license = "Apache-2.0"
 description = "LLVM core libraries, headers, cmake configs, and base tools (shared libLLVM-21.so)"
 
-# r2: build LLVM with the full default target set instead of only the host
+# 21.1.8: has the code generator fixes for the AArch64 -O3 miscompile
+# (llvm-project #166870) and the x86-64 AVX-512 -fzero-call-used-regs
+# misencoding (#163053).
+# patches/0001: bounds checks for the gc.relocate base and derived
+# indexes (CVE-2026-13574, upstream 7bb9626d5ab9, in no 21.x release).
+#
+# 21.1.2-r2: build LLVM with the full default target set instead of only the host
 # target. Zig 0.16.x requires LLVM 21 built with all default backends enabled.
 #
-# r1: add jonerix-autotools-vendor as a runtime dep so every host with
+# 21.1.2-r1: add jonerix-autotools-vendor as a runtime dep so every host with
 # the compiler toolchain installed automatically gets the autotools
 # build/host triple fix (autoconf-generated ./configure scripts pick
 # up /etc/jonerix-config.site and identify as aarch64-jonerix-linux-musl
@@ -27,13 +33,21 @@ description = "LLVM core libraries, headers, cmake configs, and base tools (shar
 #   lldb   — cmake -DLLVM_DIR=/lib/cmake/llvm
 
 [source]
-url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.2/llvm-project-21.1.2.src.tar.xz"
-sha256 = "1a417d1c8faf8d93e73fec1cbb76d393ed3218974c2283c7bac9672d3d47c54b"
+url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/llvm-project-21.1.8.src.tar.xz"
+sha256 = "4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142"
 
 [build]
 system = "custom"
 build = """
 set -e
+
+# jpkg skips a missing patches/ directory without an error: stop unless
+# the CVE-2026-13574 fix (patches/0001) is in the tree.
+if ! grep -qF 'getDerivedPtrIndex() > GCInst->arg_size()' llvm/lib/IR/IntrinsicInst.cpp ||
+   ! grep -qF 'if (Value *DerivedPtr = Relocate.getDerivedPtr())' llvm/lib/IR/AsmWriter.cpp; then
+    echo "libllvm: patches/0001-gc-relocate-bounds-check.patch is not applied" >&2
+    exit 1
+fi
 
 # LLVM needs -fPIC, not -fPIE, for shared library code.
 export CFLAGS="$(echo "$CFLAGS" | sed 's/-fPIE/-fPIC/g')"

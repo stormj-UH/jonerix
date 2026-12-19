@@ -1,25 +1,28 @@
 [package]
 name = "llvm-extra"
-version = "21.1.2-r3"
+version = "21.1.8"
 license = "Apache-2.0"
 description = "LLVM extras — lldb debugger + compiler-rt sanitizers/profile runtime. Built standalone against installed libllvm + clang."
 
-# r3: keep liblldb.so in the payload. The overlap cleanup used
+# 21.1.8: lockstep with libllvm, clang and lld (one tarball for the
+# LLVM 21 set).
+# patches/0001: CVE-2026-13574 fix, the same file as libllvm carries;
+# both in-tree builds compile llvm/lib/IR.
+#
+# 21.1.2-r3: keep liblldb.so in the payload. The overlap cleanup used
 # liblld*.so*, which also matched liblldb.so.21.1 and left /bin/lldb
 # without its runtime library.
 #
-# r2: rebuild against the full-default-target LLVM 21 package set.
+# 21.1.2-r2: rebuild against the full-default-target LLVM 21 package set.
 #
 # llvm-extra ships the long tail of clang/llvm tooling that isn't part
-# of the core toolchain. It builds out-of-tree against the installed
-# libllvm + clang via LLVM's standalone build paths, so the LLVM core
-# is NOT rebuilt — saving ~2h vs the old monolithic llvm-all path.
+# of the core toolchain: lldb and the compiler-rt sanitizer and profile
+# runtimes. Both are in-tree builds from the llvm-project root, so the
+# LLVM and clang sources are compiled here too (sccache hits after the
+# libllvm and clang builds); the install step drops everything that
+# overlaps with libllvm, clang and lld.
 #
 # What ships:
-#   /bin/clang-tidy, /bin/clang-format, /bin/clangd, /bin/clang-rename,
-#   /bin/clang-apply-replacements, /bin/clang-check, /bin/clang-doc,
-#   /bin/clang-include-cleaner, /bin/clang-move, /bin/clang-query,
-#   /bin/clang-reorder-fields, /bin/clang-tblgen, ...
 #   /bin/lldb, /bin/lldb-server, /bin/lldb-argdumper, /bin/lldb-instr
 #   /lib/clang/21/lib/{linux,<triple>}/libclang_rt.{asan,msan,tsan,
 #     ubsan,lsan,hwasan,scudo,profile,xray}*.{a,so}
@@ -38,13 +41,21 @@ description = "LLVM extras — lldb debugger + compiler-rt sanitizers/profile ru
 # as part of llvm-extra.
 
 [source]
-url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.2/llvm-project-21.1.2.src.tar.xz"
-sha256 = "1a417d1c8faf8d93e73fec1cbb76d393ed3218974c2283c7bac9672d3d47c54b"
+url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/llvm-project-21.1.8.src.tar.xz"
+sha256 = "4633a23617fa31a3ea51242586ea7fb1da7140e426bd62fc164261fe036aa142"
 
 [build]
 system = "custom"
 build = """
 set -e
+
+# jpkg skips a missing patches/ directory without an error: stop unless
+# the CVE-2026-13574 fix (patches/0001) is in the tree.
+if ! grep -qF 'getDerivedPtrIndex() > GCInst->arg_size()' llvm/lib/IR/IntrinsicInst.cpp ||
+   ! grep -qF 'if (Value *DerivedPtr = Relocate.getDerivedPtr())' llvm/lib/IR/AsmWriter.cpp; then
+    echo "llvm-extra: patches/0001-gc-relocate-bounds-check.patch is not applied" >&2
+    exit 1
+fi
 
 # LLVM needs -fPIC, not -fPIE, for shared library code.
 export CFLAGS="$(echo "$CFLAGS" | sed 's/-fPIE/-fPIC/g')"
