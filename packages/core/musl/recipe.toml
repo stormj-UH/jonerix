@@ -1,6 +1,6 @@
 [package]
 name = "musl"
-version = "1.2.6-r3"
+version = "1.2.6-r4"
 license = "MIT"
 description = "Lightweight, fast, and standards-conformant C library"
 
@@ -9,7 +9,7 @@ description = "Lightweight, fast, and standards-conformant C library"
 #   - ldso usage banner (run `ld-musl-${arch}.so.1` with no args)
 #     gains "musl libc (jonerix; ${arch})" instead of "musl libc (${arch})".
 #   - The __libc_version[] symbol (and VERSION macro) becomes
-#     "1.2.6-jonerix-${JONERIX_VERSION}" so it shows up in `strings` and
+#     "1.2.6-jonerix-1.2.5-r4" so it shows up in `strings` and
 #     anyone reading the libc.so.1 ELF or calling the symbol sees it.
 # These are surgical edits — no behavioural change to libc, just brand
 # strings — so we don't bump dependent rebuilds.
@@ -21,6 +21,16 @@ description = "Lightweight, fast, and standards-conformant C library"
 # and the next boot replayed the ext4 journal (tormenta, 2026-05-17,
 # reboots seconds after a musl reinstall). openrc 0.54-r8 does the
 # same for its own files.
+#
+# r4 (jonerix 1.2.5): three upstream fixes that are in no musl release
+# yet (1.2.6 is the newest), the set Alpine edge carries:
+#   patches/0001  CVE-2026-6042    iconv GB18030 decoder: over a second
+#                                  per character, wrong mappings
+#   patches/0002  CVE-2026-40200   qsort stack corruption
+#   patches/0003  CVE-2026-107891  regcomp integer overflows
+# Programs linked statically against libc.a keep the old code until they
+# are rebuilt.  The stamp identifies the target release and package
+# revision even when built on an older system.
 
 [source]
 url = "https://musl.libc.org/releases/musl-1.2.6.tar.gz"
@@ -46,37 +56,26 @@ if ! grep -q 'musl libc (jonerix; ' ldso/dynlink.c; then
 fi
 echo "musl recipe: ldso banner patched OK"
 
-# Stamp the libc VERSION string with the distro version. Read
-# /etc/os-release VERSION_ID if available; fall back to "jonerix"
-# alone if the builder is mid-bootstrap and hasn't been packaged yet.
-JONERIX_VERSION=jonerix
-if [ -r /etc/os-release ]; then
-    v=$(awk -F= '$1=="VERSION_ID"{gsub(/"/,"",$2);print $2;exit}' /etc/os-release)
-    [ -n "$v" ] && JONERIX_VERSION="jonerix-$v"
-fi
-echo "1.2.6-${JONERIX_VERSION}" > VERSION
+# Record the target release, independent of the build host.
+echo '1.2.6-jonerix-1.2.5-r4' > VERSION || exit 1
 echo "musl: VERSION stamp = $(cat VERSION)"
 
 CFLAGS="-Os -fomit-frame-pointer" ./configure --prefix=/ --syslibdir=/lib CC=clang
 """
 build = "make -j$(nproc)"
-install = """make DESTDIR=$DESTDIR install
+install = """set -e
+make DESTDIR=$DESTDIR install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
-# Verify the jonerix fingerprint landed in libc.so.
-ok=0
-for so in "$DESTDIR/lib/libc.so" "$DESTDIR"/lib/libc.musl-*.so.1; do
-    [ -f "$so" ] || continue
-    if strings "$so" | grep -q 'jonerix'; then
-        echo "musl: jonerix fingerprint OK in $so"
-        ok=1
-        break
+llvm-strip --strip-unneeded "$DESTDIR/lib/libc.so" || exit 1
+# Both the dynamic loader and Rust's static sysroot must carry this build.
+for file in libc.so libc.a; do
+    if ! strings "$DESTDIR/lib/$file" | grep -Fx '1.2.6-jonerix-1.2.5-r4' >/dev/null; then
+        echo "musl: wrong or missing VERSION stamp in $file" >&2
+        exit 1
     fi
 done
-if [ "$ok" = "0" ]; then
-    echo "musl: WARN no jonerix fingerprint found in any libc.so"
-fi
-find $DESTDIR/lib -name "libc.musl-*.so*" -type f -exec llvm-strip --strip-unneeded {} \\; 2>/dev/null || true"""
+"""
 
 [hooks]
 # Only on the live root with openrc-init as pid 1; a no-op in jpkg's

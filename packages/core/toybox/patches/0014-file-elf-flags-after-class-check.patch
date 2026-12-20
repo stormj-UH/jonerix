@@ -1,0 +1,24 @@
+file: don't read the ELF flags before the class byte has been checked.
+
+Backport of upstream toybox d9d0a1c6e6b2 ("file: don't print ELF flags
+unless we've verified the bitness", first released in 0.8.12), without
+its tests/file.test hunk.  The e_flags offset is computed from the class
+byte; with a class byte of 0 the unsigned index wraps and file read about
+4 GB past toybuf and crashed, before the "bad class" bail-out was reached.
+
+--- a/toys/posix/file.c
++++ b/toys/posix/file.c
+@@ -69,11 +69,12 @@
+ 
+   // "x86".
+   printf("%s", elf_arch_name(arch = elf_int(toybuf+18, 2)));
+-  elf_print_flags(arch, elf_int(toybuf+36+12*bits, 4));
+ 
+   // If what we've seen so far doesn't seem consistent, bail.
+   if (bail) goto bad;
+ 
++  elf_print_flags(arch, elf_int(toybuf+36+12*bits, 4));
++
+   // Stash what we need from the header; it's okay to reuse toybuf after this.
+   phentsize = elf_int(toybuf+42+12*bits, 2);
+   phnum = elf_int(toybuf+44+12*bits, 2);

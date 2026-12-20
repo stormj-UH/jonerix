@@ -222,8 +222,15 @@ while read -r pkg; do
     fi
     [ "$depends_arr" = "[]" ] && depends_arr=""
 
-    sha256="$(sha256sum "$pkg" | cut -d' ' -f1)"
-    size_val="$(stat -c %s "$pkg" 2>/dev/null || echo 0)"
+    # Hash and count the same payload, including when a local package
+    # pool uses symlinks. jpkg enforces this size as a download limit.
+    digest_line="$(sha256sum < "$pkg")"
+    sha256="${digest_line%% *}"
+    size_val="$(wc -c < "$pkg")"
+    size_val="$(printf '%s' "$size_val" | tr -d '[:space:]')"
+    case "$size_val" in
+        ''|0|*[!0-9]*) echo "Invalid package size for $pkg" >&2; exit 1 ;;
+    esac
 
     [ -n "$name" ]    || name="$(echo "$pkg_base" | sed 's/-[^-]*-[^-]*\.jpkg$//')"
     [ -n "$version" ] || version="0"

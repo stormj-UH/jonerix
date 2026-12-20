@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       package:
-        description: 'Package name to build (leave empty to build all)'
+        description: 'Package name, toolchain for both native sets, or empty for all packages'
         required: false
         default: ''
       arch:
@@ -30,11 +30,10 @@ on:
         default: 'false'
         type: boolean
 
-# Cancel in-progress runs when a new commit arrives --- safe because
-# skip-if-published means the next run picks up where this one left off.
+# A second dispatch must not interrupt a signed INDEX upload.
 concurrency:
   group: publish-packages
-  cancel-in-progress: true
+  queue: max
 
 env:
   # Fresh builder images were published 2026-04-13 with working LLVM,
@@ -64,9 +63,16 @@ jobs:
       - name: Refuse to publish from a non-main ref
         env:
           REF: ${{ github.ref }}
+          TARGET: ${{ inputs.package }}
+          ARCH: ${{ inputs.arch }}
+          INDEX_ONLY: ${{ inputs.index_only }}
         run: |
           if [ "$REF" != "refs/heads/main" ]; then
             echo "::error::publish-packages writes the shared packages release and only runs from refs/heads/main (this run: $REF). Merge the recipe change to main first."
+            exit 1
+          fi
+          if [ "$TARGET" = toolchain ] && { [ "$ARCH" != all ] || [ "$INDEX_ONLY" = true ]; }; then
+            echo "::error::The toolchain batch requires arch=all and a full build."
             exit 1
           fi
           echo "Publishing from $REF."
@@ -104,13 +110,71 @@ jobs:
           echo "::warning::could not verify packages release; continuing so package artifacts can still be built"
           exit 0
 
+  toolchain:
+    name: Build and test toolchain (${{ matrix.arch }})
+    if: ${{ inputs.package == 'toolchain' && !inputs.index_only }}
+    needs: create-release
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: ghcr.io/stormj-uh/jonerix:builder-arm64
+          - arch: x86_64
+            runner: ubuntu-latest
+            image: ghcr.io/stormj-uh/jonerix:builder-amd64
+    env:
+      ARCH: ${{ matrix.arch }}
+      BUILDER: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+          persist-credentials: false
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch pinned Rust archive and signed native prerequisites
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          mkdir -p /tmp/pool /tmp/out
+          gh release download source-rust-v1.100.1 --clobber --dir sources \
+            --pattern "rust-1.100.1-$ARCH-jonerix-linux-musl.tar.gz"
+          gh release download packages --dir /tmp/pool \
+            --pattern "onetrueawk-20240728-r2-$ARCH.jpkg" \
+            --pattern "jonerix-headers-4.19.88-r3-$ARCH.jpkg" \
+            --pattern "libllvm-21.1.8-$ARCH.jpkg" --pattern "clang-21.1.8-$ARCH.jpkg" \
+            --pattern "lld-21.1.8-$ARCH.jpkg" --pattern "llvm-21.1.8-$ARCH.jpkg" \
+            --pattern "libcxx-21.1.8-$ARCH.jpkg"
+      - name: Build in dependency order and run jpkg tests offline
+        run: |
+          docker run --rm --network none --entrypoint /bin/sh \
+            -v "$PWD:/workspace:ro" -v /tmp/pool:/pool:ro -v /tmp/out:/out \
+            "$BUILDER" /workspace/scripts/ci-build-toolchain.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: toolchain-${{ matrix.arch }}
+          path: /tmp/out/*.jpkg
+          if-no-files-found: error
+          compression-level: 0
+
   # ── x86_64: checkout on Ubuntu host, build inside jonerix:builder ─────────
   # Uses the builder image which has the full LLVM toolchain with
   # compiler-rt, libunwind, and libc++ so packages link against
   # jonerix's runtime, not Alpine's.
   build-x86_64:
     name: Build packages (x86_64)
-    if: ${{ !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'x86_64') }}
+    if: ${{ inputs.package != 'toolchain' && !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'x86_64') }}
     needs: create-release
     runs-on: ubuntu-latest
     # 6-hour timeout — needed for cold full-target libllvm/clang/lld/
@@ -137,10 +201,10 @@ jobs:
           mkdir -p sources
           case "${{ inputs.package }}" in
             rust|rustdoc|rustfmt)
-              rm -f sources/rust-1.95.0-*-jonerix-linux-musl.tar.gz
-              gh release download source-rust-v1.95.0 \
+              rm -f sources/rust-1.100.1-*-jonerix-linux-musl.tar.gz
+              gh release download source-rust-v1.100.1 \
                 --repo "$GITHUB_REPOSITORY" \
-                --pattern "rust-1.95.0-*-jonerix-linux-musl.tar.gz" \
+                --pattern "rust-1.100.1-*-jonerix-linux-musl.tar.gz" \
                 --dir sources
               ;;
           esac
@@ -159,7 +223,7 @@ jobs:
         id: jpkg-cache-x86_64
         with:
           path: /tmp/jpkg-bin-x86_64
-          key: jpkg-bin-x86_64-v4-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
+          key: jpkg-bin-x86_64-v5-${{ hashFiles('packages/core/musl/**', 'packages/develop/rust/**', 'packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
 
       # sccache compiler-output cache. Persistent across CI runs so a
       # rebuild of libllvm (~2500 ninja steps) only does the deltas.
@@ -198,7 +262,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --pattern "*.jpkg" \
             --dir /tmp/jpkg-published 2>/dev/null || true
-          echo "Existing x86_64 packages: $(ls /tmp/jpkg-published/*.jpkg 2>/dev/null | wc -l)"
+          echo "Existing x86_64 packages: $(find /tmp/jpkg-published -name '*.jpkg' -type f | wc -l)"
 
       - name: Log in to GitHub Container Registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
@@ -308,7 +372,7 @@ jobs:
 
   build-aarch64:
     name: Build packages (aarch64)
-    if: ${{ !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'aarch64') }}
+    if: ${{ inputs.package != 'toolchain' && !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'aarch64') }}
     needs: create-release
     runs-on: ubuntu-24.04-arm
     # 4-hour timeout — needed for libllvm/clang/lld/llvm-extra builds.
@@ -334,10 +398,10 @@ jobs:
           mkdir -p sources
           case "${{ inputs.package }}" in
             rust|rustdoc|rustfmt)
-              rm -f sources/rust-1.95.0-*-jonerix-linux-musl.tar.gz
-              gh release download source-rust-v1.95.0 \
+              rm -f sources/rust-1.100.1-*-jonerix-linux-musl.tar.gz
+              gh release download source-rust-v1.100.1 \
                 --repo "$GITHUB_REPOSITORY" \
-                --pattern "rust-1.95.0-*-jonerix-linux-musl.tar.gz" \
+                --pattern "rust-1.100.1-*-jonerix-linux-musl.tar.gz" \
                 --dir sources
               ;;
           esac
@@ -356,7 +420,7 @@ jobs:
         id: jpkg-cache-aarch64
         with:
           path: /tmp/jpkg-bin-aarch64
-          key: jpkg-bin-aarch64-v4-${{ hashFiles('packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
+          key: jpkg-bin-aarch64-v5-${{ hashFiles('packages/core/musl/**', 'packages/develop/rust/**', 'packages/core/jpkg/src/**', 'packages/core/jpkg/Cargo.toml', 'packages/core/jpkg/Cargo.lock', 'packages/core/jpkg/.cargo/config.toml', 'packages/core/jpkg/bin/jpkg-conform', 'packages/core/jpkg/vendor/**') }}
 
       # sccache: see x86_64 sibling for the full rationale.
       - name: Restore sccache cache (aarch64)
@@ -389,7 +453,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --pattern "*.jpkg" \
             --dir /tmp/jpkg-published 2>/dev/null || true
-          echo "Existing aarch64 packages: $(ls /tmp/jpkg-published/*.jpkg 2>/dev/null | wc -l)"
+          echo "Existing aarch64 packages: $(find /tmp/jpkg-published -name '*.jpkg' -type f | wc -l)"
 
       - name: Log in to GitHub Container Registry
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
@@ -503,16 +567,23 @@ jobs:
   # ------ Generate combined INDEX from all uploaded packages ------------------------------------------------------------
   index:
     name: Generate combined INDEX
-    # Changed from `success || skipped` to `!= cancelled` so a partial
-    # build failure still rebuilds INDEX over whatever DID upload.
-    # Without this, one flaky recipe pins the whole fleet to the last
-    # green INDEX and blocks downstream image builds indefinitely.
-    if: ${{ always() && needs.create-release.result == 'success' && needs.build-x86_64.result != 'cancelled' && needs.build-aarch64.result != 'cancelled' && (inputs.index_only || needs.build-x86_64.result != 'skipped' || needs.build-aarch64.result != 'skipped') }}
-    needs: [create-release, build-x86_64, build-aarch64]
+    # Individual builds can publish partial results. The toolchain uses
+    # one index update after both jobs finish and every asset is signed.
+    if: >-
+      always() && needs.create-release.result == 'success' &&
+      ((inputs.package == 'toolchain' && needs.toolchain.result == 'success') ||
+       (inputs.package != 'toolchain' && needs.build-x86_64.result != 'cancelled' &&
+        needs.build-aarch64.result != 'cancelled' &&
+        (inputs.index_only || needs.build-x86_64.result != 'skipped' || needs.build-aarch64.result != 'skipped')))
+    needs: [create-release, build-x86_64, build-aarch64, toolchain]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    concurrency:
+      group: jpkg-index-writers
+      queue: max
     permissions:
       contents: write
+      packages: read
 
     steps:
       - name: Checkout source
@@ -524,6 +595,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq zstd
+
+      - name: Log in to GHCR for jpkg signer
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build jpkg signer from the checked-out sources
+        run: sh "$GITHUB_WORKSPACE/scripts/ci-build-jpkg-signer.sh"
 
       - name: Download all packages from release
         env:
@@ -537,30 +614,39 @@ jobs:
           echo "Downloaded packages:"
           ls -lh /tmp/jpkg-index/*.jpkg 2>/dev/null || echo "(none)"
 
-      - name: Extract jpkg binary from package
-        run: |
-          # Find the x86_64 jpkg package (already downloaded above).
-          pkg=$(ls /tmp/jpkg-index/jpkg-*-x86_64.jpkg 2>/dev/null | sort -V | tail -1)
-          if [ -z "$pkg" ] || [ ! -f "$pkg" ]; then
-            echo "FATAL: no jpkg x86_64 package found in release"
-            exit 1
-          fi
-          echo "Extracting jpkg from: $(basename "$pkg")"
-          # jpkg format: 8B magic + 4B LE header_len + TOML + zstd(tar)
-          mkdir -p /tmp/jpkg-extract
-          hdr_len=$(od -An -v -tu4 -N4 -j8 "$pkg" | tr -d ' ')
-          skip=$((12 + hdr_len))
-          tail -c +$((skip + 1)) "$pkg" | zstd -dc | tar xf - -C /tmp/jpkg-extract
-          sudo install -m 755 /tmp/jpkg-extract/bin/jpkg /usr/local/bin/jpkg
-          jpkg --version
-
       - name: Download published asset manifests
-        if: ${{ !inputs.index_only }}
+        if: ${{ !inputs.index_only && inputs.package != 'toolchain' }}
         uses: actions/download-artifact@v8
         with:
           pattern: published-assets-*
           path: /tmp/published-assets
           merge-multiple: true
+
+      - name: Retrieve both tested toolchain sets
+        if: inputs.package == 'toolchain'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: toolchain-*
+          path: /tmp/toolchain
+          merge-multiple: true
+
+      - name: Verify the complete batch and sign the packages
+        if: inputs.package == 'toolchain'
+        env:
+          JPKG_SIGNING_KEY: ${{ secrets.JPKG_SIGNING_KEY }}
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          python3 scripts/check-toolchain-batch.py /tmp/toolchain > "$tmp/list"
+          umask 077
+          printf '%s' "$JPKG_SIGNING_KEY" | base64 -d > "$tmp/jonerix.sec"
+          mkdir -p /tmp/published-assets
+          while IFS= read -r asset; do
+            jpkg sign "/tmp/toolchain/$asset" --key "$tmp/jonerix.sec"
+            jpkg verify "/tmp/toolchain/$asset" --keys-dir config/defaults/etc/jpkg/keys
+            cp "/tmp/toolchain/$asset" /tmp/jpkg-index/
+          done < "$tmp/list"
+          cp "$tmp/list" /tmp/published-assets/toolchain
 
       - name: Build open release mirror list
         env:
@@ -625,7 +711,44 @@ jobs:
           cat "$OUT_INDEX"
           INDEX_ZST=/tmp/jpkg-index/INDEX.zst
           zstd -19 -f -o "$INDEX_ZST" "$OUT_INDEX"
-          echo "INDEX.zst size: $(ls -lh "$INDEX_ZST" | awk '{print $5}')"
+          echo "INDEX.zst bytes: $(wc -c < "$INDEX_ZST")"
+
+      - name: Sign INDEX.zst
+        env:
+          JPKG_SIGNING_KEY: ${{ secrets.JPKG_SIGNING_KEY }}
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s' "$JPKG_SIGNING_KEY" | base64 -d > "$tmp/jpkg-sign.sec"
+          chmod 600 "$tmp/jpkg-sign.sec"
+          jpkg sign /tmp/jpkg-index/INDEX.zst --key "$tmp/jpkg-sign.sec"
+          echo "INDEX.zst.sig: $(wc -c < /tmp/jpkg-index/INDEX.zst.sig) bytes"
+
+      - name: Publish the verified toolchain packages before switching the signed index
+        if: inputs.package == 'toolchain'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/check-image-index.py /tmp/jpkg-index/INDEX
+          while IFS= read -r asset; do
+            attempt=1
+            until gh release upload packages "/tmp/jpkg-index/$asset" --clobber; do
+              [ "$attempt" -lt 3 ] || exit 1
+              sleep 5
+              attempt=$((attempt + 1))
+            done
+          done < /tmp/published-assets/toolchain
+
+      - name: Upload INDEX.zst and signature
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload packages \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber \
+            /tmp/jpkg-index/INDEX.zst \
+            /tmp/jpkg-index/INDEX.zst.sig
+          echo "INDEX.zst and INDEX.zst.sig uploaded."
 
       - name: Delete stale (superseded) release assets
         # When the INDEX generator finds two versions of a (name, arch) —
@@ -654,28 +777,6 @@ jobs:
             done
           done < "$STALE_LIST"
           echo "Removed $count stale asset(s)."
-
-      - name: Sign INDEX.zst
-        env:
-          JPKG_SIGNING_KEY: ${{ secrets.JPKG_SIGNING_KEY }}
-        run: |
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          printf '%s' "$JPKG_SIGNING_KEY" | base64 -d > "$tmp/jpkg-sign.sec"
-          chmod 600 "$tmp/jpkg-sign.sec"
-          jpkg sign /tmp/jpkg-index/INDEX.zst --key "$tmp/jpkg-sign.sec"
-          echo "INDEX.zst.sig: $(wc -c < /tmp/jpkg-index/INDEX.zst.sig) bytes"
-
-      - name: Upload INDEX.zst and signature
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload packages \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber \
-            /tmp/jpkg-index/INDEX.zst \
-            /tmp/jpkg-index/INDEX.zst.sig
-          echo "INDEX.zst and INDEX.zst.sig uploaded."
 
       - name: Mirror open package release
         env:

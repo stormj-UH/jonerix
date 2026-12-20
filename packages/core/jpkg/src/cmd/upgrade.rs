@@ -143,6 +143,7 @@ pub fn run(args: &[String]) -> i32 {
             }
         };
 
+    order_libressl_transition(&mut to_upgrade, &index, &arch);
     let install_plan = merge_upgrade_plan(dep_repairs, to_upgrade);
 
     if install_plan.is_empty() {
@@ -172,6 +173,21 @@ pub fn run(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!("jpkg: upgrade failed: {e}");
             1
+        }
+    }
+}
+
+/// The 1.2.5 split gives new consumers their ABI via libressl-libs,
+/// installed in the dependency repair pass. Hosts can skip the rolling
+/// bridge release. Keep the old provider until the last consumer (including
+/// the Toybox commands used by install hooks) has been replaced. Leave the
+/// order of other upgrades and the set of explicit targets unchanged.
+fn order_libressl_transition(upgrades: &mut [String], index: &Index, arch: &str) {
+    if let Some(entry) = index.get("libressl", arch) {
+        if entry.depends.iter().any(|dep| dep == "libressl-libs") {
+            if let Some(i) = upgrades.iter().position(|name| name == "libressl") {
+                upgrades[i..].rotate_left(1);
+            }
         }
     }
 }
@@ -247,6 +263,36 @@ mod tests {
     }
 
     #[test]
+    fn libressl_retirement_follows_repairs_and_all_selected_consumers() {
+        let entry = crate::recipe::IndexEntry {
+            depends: vec!["musl".into(), "libressl-libs".into()],
+            ..Default::default()
+        };
+        let index = Index {
+            entries: [("libressl-aarch64".into(), entry)].into(),
+            timestamp: None,
+        };
+        let mut upgrades = ["curl", "libressl", "toybox", "rust"].map(String::from);
+        order_libressl_transition(&mut upgrades, &index, "aarch64");
+        let plan = merge_upgrade_plan(vec!["libressl-libs".into()], upgrades.to_vec());
+        assert_eq!(plan, ["libressl-libs", "curl", "toybox", "rust", "libressl"]);
+    }
+
+    #[test]
+    fn libressl_transition_preserves_legacy_and_targeted_plans() {
+        let index = Index {
+            entries: [("libressl-x86_64".into(), Default::default())].into(),
+            timestamp: None,
+        };
+        let mut upgrades = ["libressl", "toybox"].map(String::from);
+        order_libressl_transition(&mut upgrades, &index, "x86_64");
+        assert_eq!(upgrades, ["libressl", "toybox"]);
+        let mut target = ["rust".to_string()];
+        order_libressl_transition(&mut target, &index, "x86_64");
+        assert_eq!(target, ["rust"]);
+    }
+
+    #[test]
     fn test_merge_upgrade_plan_deduplicates() {
         let plan = merge_upgrade_plan(
             vec![String::from("clang"), String::from("llvm-extra")],
@@ -273,7 +319,7 @@ mod tests {
                 build_depends: Vec::new(),
             },
         );
-        let index = Index { entries };
+        let index = Index { entries, timestamp: None };
         let candidates = vec![String::from("buildkit"), String::from("toybox")];
 
         assert_eq!(

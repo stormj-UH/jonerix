@@ -12,17 +12,24 @@
 #
 # Bring this host into conformance with a jonerix release tag.
 #
-# Given an x.y.z version (e.g. 1.1.6), this reconfigures jpkg's mirror
-# to point at that tag's GitHub release, runs `jpkg update` to fetch
-# the pinned INDEX.zst, brings jpkg itself up to the pinned version first
+# Given an x.y.z version (e.g. 1.1.6), this points jpkg at that tag's
+# GitHub release for its own jpkg runs only (JPKG_MIRROR in their
+# environment; etc/jpkg/repos.conf is never edited), runs `jpkg update` to
+# fetch the pinned INDEX.zst, brings jpkg itself up to the pinned version first
 # (`jpkg install jpkg` / `jpkg upgrade jpkg`, never --force and never a
 # downgrade, so every later step runs with the newest jpkg -- 2.2.11+
 # keeps admin-edited config files), and then moves every other package
 # that is installed locally AND present in the release to the pinned
 # version: `jpkg upgrade <pkg>` when the pin is newer, `jpkg install
-# --force <pkg>` when it is older.  Then it restores the mirror config,
-# refreshes the INDEX, and -- only when every package conformed -- writes
-# the matching /etc/os-release.
+# --force <pkg>` when it is older.  Then it refreshes the INDEX from the
+# configured mirror and -- only when every package conformed -- writes the
+# matching /etc/os-release (and runs jonerix-os-info's regen.sh, when that
+# package is installed, so the legacy release files follow).
+#
+# The release tag's INDEX is checked like any other: signed by a key in
+# /etc/jpkg/keys, carrying a [meta] timestamp, and not older than the
+# newest INDEX jpkg accepted before from that same tag URL (the marks are
+# kept per mirror URL, so pinning a host to an older tag needs no override).
 #
 # Packages installed locally but not in the release are left alone.
 # Packages in the release but not installed are NOT auto-installed.
@@ -55,7 +62,8 @@ Usage: jpkg conform <release-version> [--nopkgs]
 Bring installed packages and /etc/os-release into line with a pinned
 jonerix release (e.g. 1.1.6 -> the v1.1.6 GitHub release).
 
-  <release-version>   x.y.z or vx.y.z (the leading 'v' is optional)
+  <release-version>   x.y.z or vx.y.z (the leading 'v' is optional; a
+                      single lower-case letter may follow, as in 1.2.4e)
 
 Options:
   --nopkgs            Update /etc/os-release only; leave packages alone.
@@ -92,15 +100,46 @@ fi
 BARE="${VERSION#v}"
 TAG="v${BARE}"
 
-# Basic shape check (x.y.z with numeric components). Accept -rN tails
-# even though the distro version itself should never have -r, since
-# future schemes might.
-case "$BARE" in
-    [0-9]*.[0-9]*.[0-9]*) ;;
-    *)
-        printf 'jpkg-conform: version must be x.y.z, got: %s\n' "$VERSION" >&2
-        exit 2 ;;
-esac
+# Shape check, anchored at both ends: three dot-separated runs of digits,
+# optionally followed by one lower-case letter (v1.2.4e is a real tag).
+# The version becomes part of URLs and file names, so nothing else passes.
+version_ok() {
+    _v=$1
+    case "$_v" in
+        *[a-z]) _v=${_v%?} ;;
+    esac
+    case "$_v" in
+        ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
+    esac
+    _r1=${_v#*.}
+    _r2=${_r1#*.}
+    [ "$_r1" != "$_v" ] && [ "$_r2" != "$_r1" ] || return 1
+    case "$_r2" in
+        *.*) return 1 ;;
+    esac
+    return 0
+}
+if ! version_ok "$BARE"; then
+    printf 'jpkg-conform: version must be x.y.z (digits, optionally one trailing letter), got: %s\n' "$VERSION" >&2
+    exit 2
+fi
+
+# Step 2 pins the release with JPKG_MIRROR, which jpkg honours from 2.2.14
+# on.  An older jpkg would quietly read the configured mirror instead, so
+# conform refuses to run with one.  (This script ships in the jpkg package;
+# the two only differ when the script was copied on its own.)
+jpkg_honours_mirror() {
+    set -- $(jpkg --version 2>/dev/null | sed -n 's/^jpkg \([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2 \3/p')
+    [ $# -eq 3 ] || return 1
+    if [ "$1" -ne 2 ]; then [ "$1" -gt 2 ]; return; fi
+    if [ "$2" -ne 2 ]; then [ "$2" -gt 2 ]; return; fi
+    [ "$3" -ge 14 ]
+}
+if [ "$NOPKGS" -eq 0 ] && ! jpkg_honours_mirror; then
+    printf 'jpkg-conform: needs jpkg 2.2.14 or later, which honours JPKG_MIRROR; found: %s\n' \
+        "$(jpkg --version 2>/dev/null || echo 'no jpkg')" >&2
+    exit 1
+fi
 
 # ---------------- helpers ----------------
 
@@ -111,25 +150,24 @@ esac
 ROOTFS=""
 
 jpkg_cache="${ROOTFS}/var/cache/jpkg"
-jpkg_conf="${ROOTFS}/etc/jpkg/repos.conf"
 os_release="${ROOTFS}/etc/os-release"
+os_info_regen="${ROOTFS}/share/jonerix-os-info/regen.sh"
 db_installed="${ROOTFS}/var/db/jpkg/installed"
 
 TMPDIR=$(mktemp -d /tmp/jpkg-conform.XXXXXX)
-# Remove the scratch dir and, once the mirror config is swapped (step 2),
-# put it back -- once, whichever trap gets here first.  Further signals are
-# ignored until the config is back (restore_conf lets them through again
-# for its slow index refresh): a second one landing mid-cleanup would
-# otherwise exit from a nested trap with the release mirror still in place.
-_swapped=0
+# Remove the scratch dir and, once the release INDEX has replaced the
+# cached one (step 2), refresh the cache from the configured mirror --
+# once, whichever trap gets here first.  Further signals are ignored until
+# then (refresh_index lets them through again for its slow update).
+_pinned=0
 _cleaned=0
 cleanup() {
     [ "$_cleaned" -eq 0 ] || return 0
     _cleaned=1
     trap '' HUP INT TERM
     rm -rf "$TMPDIR"
-    if [ "$_swapped" -eq 1 ]; then
-        restore_conf
+    if [ "$_pinned" -eq 1 ]; then
+        refresh_index
     fi
 }
 # The EXIT trap ends in `exit $_rc`: mksh would otherwise exit with the
@@ -189,6 +227,16 @@ install_os_release() {
     fi
     install -Dm644 "$osr_src" "$os_release"
     printf 'jpkg-conform: installed %s\n' "$os_release"
+    # jonerix-os-info derives /etc/lsb-release, /etc/issue and the other
+    # legacy release files from os-release: regenerate them to match.
+    if [ -f "$os_info_regen" ]; then
+        if /bin/sh "$os_info_regen"; then
+            printf 'jpkg-conform: regenerated the release files (%s)\n' "$os_info_regen"
+        else
+            printf 'jpkg-conform: WARN: %s failed; the legacy release files may still name the old release\n' \
+                "$os_info_regen" >&2
+        fi
+    fi
 }
 
 # ---------------- short-circuit for --nopkgs ----------------
@@ -198,44 +246,31 @@ if [ "$NOPKGS" -eq 1 ]; then
     exit 0
 fi
 
-# ---------------- step 2: swap the mirror to the release ----------------
+# ---------------- step 2: point jpkg at the release ----------------
 #
-# Point jpkg at the release URL, refresh the index so we see the pinned
-# versions, and remember to put the old config back on exit whether
+# JPKG_MIRROR replaces the configured mirrors for the jpkg commands this
+# script runs (jpkg 2.2.14 and later); etc/jpkg/repos.conf and
+# mirrors.conf are never touched, so an interrupted conform leaves the
+# host's configuration as it was.  The cached INDEX is the release's from
+# here on, so it is refreshed from the configured mirror on exit, whether
 # conform succeeds or fails.
 
-orig_conf=""
-if [ -f "$jpkg_conf" ]; then
-    orig_conf="${jpkg_conf}.pre-conform.$$"
-    cp "$jpkg_conf" "$orig_conf"
-fi
-restore_conf() {
-    if [ -n "$orig_conf" ] && [ -f "$orig_conf" ]; then
-        mv "$orig_conf" "$jpkg_conf"
-    else
-        rm -f "$jpkg_conf"
-    fi
+refresh_index() {
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    # Refresh the index against the restored mirror so subsequent
+    # Refresh the index against the configured mirror so subsequent
     # jpkg commands on this host don't keep seeing the release-pinned
     # INDEX. We swallow failures — the conform itself may have
     # succeeded even if the final update hits a transient network
     # hiccup; the user can always `jpkg update` manually.
+    unset JPKG_MIRROR
     jpkg update >/dev/null 2>&1 || true
 }
 
-_swapped=1
-mkdir -p "$(dirname "$jpkg_conf")"
-cat > "$jpkg_conf" <<EOF
-# temporary jpkg mirror config written by jpkg-conform for ${TAG}
-# on $(date -u +%Y-%m-%dT%H:%M:%SZ). The original is at:
-#   ${orig_conf:-<none - jpkg was using its built-in default>}
-# jpkg-conform restores it on exit.
-[repo]
-url = "${RELEASE_BASE}/${TAG}"
-EOF
+JPKG_MIRROR="${RELEASE_BASE}/${TAG}"
+export JPKG_MIRROR
+_pinned=1
 
 # Clear any stale INDEX cache pointing at the prior mirror, AND every
 # previously-downloaded *.jpkg blob. Defense in depth: jpkg 2.0.2+
@@ -249,7 +284,7 @@ rm -f "${jpkg_cache}/INDEX" "${jpkg_cache}/INDEX.zst" \
       "${jpkg_cache}/INDEX.zst.sig" \
       "${jpkg_cache}"/*.jpkg
 
-printf 'jpkg-conform: pointing jpkg at %s/%s\n' "$RELEASE_BASE" "$TAG"
+printf 'jpkg-conform: pointing jpkg at %s (JPKG_MIRROR)\n' "$JPKG_MIRROR"
 jpkg update
 
 # ---------------- step 3: parse INDEX, find installed drift ----------------

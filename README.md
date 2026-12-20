@@ -239,7 +239,7 @@ is older than 2.2.12 still has the old `jpkg-conform`, which does not, so
 run `jpkg update && jpkg install jpkg && jpkg upgrade jpkg` there before
 `jpkg conform 1.2.4e` (see docs/packaging.md, "Upgrading to 2.2.11").
 
-The current source tree packages `jpkg` **2.2.13**. The Rust implementation
+The current source tree packages `jpkg` **2.2.14**. The Rust implementation
 keeps the C jpkg wire formats compatible and keeps the crate itself
 `unsafe`-free.
 
@@ -250,7 +250,7 @@ The builder image can rebuild the toolchain stack from jpkg recipes:
 | Toolchain | Status |
 | --------- | ------ |
 | C/C++ | Clang, LLVM, LLD, compiler-rt, libc++, and libunwind. |
-| Rust | Rust 1.95.0 for `x86_64-jonerix-linux-musl` and `aarch64-jonerix-linux-musl`, plus split `rustdoc`, `rustfmt`, and `rustup` packages. |
+| Rust | Rust 1.100.1 and Cargo target `x86_64-jonerix-linux-musl` and `aarch64-jonerix-linux-musl`. The `rust`, `rustdoc`, and `rustfmt` packages share a native archive per architecture. The `rustup` package has separate inputs. |
 | Go | Bootstrapped from C through the Go bootstrap chain. |
 | Scripting | Python 3, Node.js, Perl, zsh, mksh, and brash. |
 | Builds | jmake, samurai, CMake, byacc, flex, bc, pkgconf. |
@@ -282,7 +282,7 @@ that traditional Linux systems usually take for granted.
 | libnl | `nloxide` | 1.2.3 | Netlink and Generic Netlink for hostapd/wpa_supplicant. |
 | expr | `exproxide` | 0.1.1-r0 | POSIX `expr(1)` for configure scripts. |
 | util-linux subset | `jonerix-util` | see PACKAGES.md | Small replacements for the util-linux commands jonerix actually needs. |
-| jpkg C implementation | `jpkg` | 2.2.13 | Rust package manager retaining the historical jpkg file formats. |
+| jpkg C implementation | `jpkg` | 2.2.14 | Rust package manager retaining the historical jpkg file formats. |
 
 Third-party permissive replacements include `uutils` for a larger coreutils
 surface and `ripgrep` for recursive search.

@@ -1,17 +1,17 @@
 [package]
 name = "libnghttp2"
-version = "1.69.0-r1"
+version = "1.71.0"
 license = "MIT"
-description = "HTTP/2 C library and tools (nghttp2)"
-# Build the library only, not the bundled binaries (nghttp, nghttpd, nghttpx,
-# h2load) — those pull libev/openssl/jansson/cunit and aren't what curl needs.
-# This was previously bundled into curl via -DUSE_NGHTTP2=OFF (i.e. curl
-# shipped without HTTP/2 support); curl 8.11.1-r6 now links libnghttp2.so
-# from this package and turns USE_NGHTTP2=ON.
+description = "HTTP/2 C library (libnghttp2), used by curl for HTTP/2"
+# Library only (--enable-lib-only): the nghttp, nghttpd, nghttpx and
+# h2load programs are not built, so nghttpx advisories such as
+# CVE-2026-58055 do not apply. 1.71.0 adds frame-parsing and flow-control
+# hardening (CONTINUATION length, CONNECT streams, window overflow) in the
+# parser curl exposes to every HTTP/2 server. Soname stays libnghttp2.so.14.
 
 [source]
-url = "https://github.com/nghttp2/nghttp2/releases/download/v1.69.0/nghttp2-1.69.0.tar.xz"
-sha256 = "1fb324b6ec2c56f6bde0658f4139ffd8209fa9e77ce98fd7a5f63af8d0e508ad"
+url = "https://github.com/nghttp2/nghttp2/releases/download/v1.71.0/nghttp2-1.71.0.tar.xz"
+sha256 = "c0f55121d88650e4b9227aec28cebaf664d2417ca60fe70be0f8d38829f52116"
 
 [build]
 system = "autoconf"
@@ -24,12 +24,10 @@ configure = """./configure \
     --enable-shared \
     --disable-static \
     --disable-examples \
-    --disable-python-bindings \
     --without-libxml2 \
     --without-jansson \
     --without-libevent-openssl \
     --without-jemalloc \
-    --without-cunit \
     CC=clang \
     CXX=clang++ \
     CFLAGS="-Os -fomit-frame-pointer --rtlib=compiler-rt --unwindlib=libunwind" \
@@ -49,4 +47,5 @@ rm -rf $DESTDIR/share/man $DESTDIR/share/doc
 runtime = ["musl"]
 # pkgconf is required by configure to detect the (otherwise auto-disabled)
 # optional libraries even when we pass --without-* explicitly.
-build = ["clang", "make", "pkgconf"]
+# Autoconf's config.status uses awk to generate the Makefiles.
+build = ["clang", "make", "pkgconf", "onetrueawk"]

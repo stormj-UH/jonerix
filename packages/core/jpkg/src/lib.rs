@@ -44,10 +44,12 @@ pub mod recipe;
 pub mod sign;
 pub mod types;
 pub mod util;
+pub mod validate;
 
 pub mod db;
 pub mod deps;
 pub mod fetch;
+pub mod index_state;
 pub mod repo;
 
 pub mod cmd;
@@ -55,3 +57,18 @@ pub mod cmd;
 /// `JPKG\x00\x01\x00\x00` — see jpkg/src/pkg.h:17-20.  First 4 bytes are the
 /// ASCII tag; next 4 are version major/minor in two LE16s (currently 1, 0).
 pub const JPKG_MAGIC: [u8; 8] = *b"JPKG\x00\x01\x00\x00";
+
+/// Serialises the unit tests that set process-wide environment variables
+/// (`JPKG_ROOT`, `JPKG_ARCH`, `JPKG_MIRROR`, `JPKG_HOST_HOOKS`,
+/// `JPKG_SOURCE_CACHE`) or run code that reads them.  The environment is
+/// shared by every test thread, so without it `cargo test` with more than
+/// one thread (`.cargo/config.toml` asks for one, but a run from another
+/// directory or with `--test-threads` does not see that) lets one test
+/// change `JPKG_ROOT` under another.  Take it first thing in such a test:
+/// `let _env = crate::test_env_lock();`.
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A test that panicked while holding it leaves nothing to repair.
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}

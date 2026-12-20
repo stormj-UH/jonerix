@@ -95,19 +95,9 @@ impl<R: Read> Archive<R> {
     ///
     /// # Security
     ///
-    /// A best-effort is made to prevent writing files outside `dst` (paths
-    /// containing `..` are skipped, symlinks are validated). However, there
-    /// have been historical bugs in this area, and more may exist. For this
-    /// reason, when processing untrusted archives, stronger sandboxing is
-    /// encouraged: e.g. the [`cap-std`] crate and/or OS-level
-    /// containerization/virtualization.
-    ///
-    /// If `dst` does not exist, it is created. Unpacking into an existing
-    /// directory merges content. This function assumes `dst` is not
-    /// concurrently modified by untrusted processes. Protecting against
-    /// TOCTOU races is out of scope for this crate.
-    ///
-    /// [`cap-std`]: https://docs.rs/cap-std/
+    /// See the [crate-level security documentation][crate#security]. If `dst`
+    /// does not exist, it is created. Unpacking into an existing directory
+    /// merges content.
     ///
     /// # Examples
     ///
@@ -331,11 +321,29 @@ impl<'a> EntriesFields<'a> {
             + 8 * 32;
         let cksum = header.cksum()?;
         if sum != cksum {
-            return Err(other("archive header checksum mismatch"));
+            // POSIX defines the checksum as a sum of unsigned bytes, but some
+            // historic tar implementations summed `char` as signed. GNU tar,
+            // libarchive and Python's tarfile accept either, so do the same.
+            let signed = header.as_bytes()[..148]
+                .iter()
+                .chain(&header.as_bytes()[156..])
+                .fold(0i64, |a, b| a + (*b as i8) as i64)
+                + 8 * 32;
+            if signed != cksum as i64 {
+                return Err(other("archive header checksum mismatch"));
+            }
         }
 
+        // PAX extensions describe the *next file entry*, not intermediary
+        // extension headers (GNU LongName `L`, GNU LongLink `K`, PAX `x`/`g`).
+        let entry_type = header.entry_type();
+        let is_extension_header = entry_type.is_gnu_longname()
+            || entry_type.is_gnu_longlink()
+            || entry_type.is_pax_local_extensions()
+            || entry_type.is_pax_global_extensions();
+
         let mut pax_size: Option<u64> = None;
-        if let Some(pax_extensions_ref) = &pax_extensions {
+        if let Some(pax_extensions_ref) = pax_extensions.filter(|_| !is_extension_header) {
             pax_size = pax_extensions_value(pax_extensions_ref, PAX_SIZE);
 
             if let Some(pax_uid) = pax_extensions_value(pax_extensions_ref, PAX_UID) {
@@ -407,6 +415,20 @@ impl<'a> EntriesFields<'a> {
                 None => return Ok(None),
             };
 
+            // Other parsers (libarchive, Python's tarfile) consume a PAX
+            // global header in place and keep applying any pending `x`/`L`/`K`
+            // to the member that follows it. Returning the global header as
+            // its own entry would attach the pending extensions to it instead,
+            // so that member would get a different path and size here.
+            if entry.header().entry_type().is_pax_global_extensions()
+                && (gnu_longname.is_some() || gnu_longlink.is_some() || pax_extensions.is_some())
+            {
+                return Err(other(
+                    "pax global extensions entry found between \
+                     an extension entry and the member it describes",
+                ));
+            }
+
             let is_recognized_header =
                 entry.header().as_gnu().is_some() || entry.header().as_ustar().is_some();
 
@@ -456,9 +478,8 @@ impl<'a> EntriesFields<'a> {
         if !entry.header.entry_type().is_gnu_sparse() {
             return Ok(());
         }
-        let gnu = match entry.header.as_gnu() {
-            Some(gnu) => gnu,
-            None => return Err(other("sparse entry type listed but not GNU header")),
+        let Some(gnu) = entry.header.as_gnu() else {
+            return Err(other("sparse entry type listed but not GNU header"));
         };
 
         // Sparse files are represented internally as a list of blocks that are
@@ -480,7 +501,7 @@ impl<'a> EntriesFields<'a> {
         // the same as the current offset (described by the list of blocks) as
         // well as the amount of data read equals the size of the entry
         // (`Header::entry_size`).
-        entry.data.truncate(0);
+        entry.data.clear();
 
         let mut cur = 0;
         let mut remaining = entry.size;

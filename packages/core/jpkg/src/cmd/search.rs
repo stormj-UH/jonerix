@@ -164,7 +164,7 @@ mod tests {
     /// Build a minimal in-memory Index and write it to a cache file so that
     /// `Repo::load_cached_index` can pick it up without a network round-trip.
     fn seed_index(cache_dir: &std::path::Path, entries: BTreeMap<String, IndexEntry>) {
-        let idx = Index { entries };
+        let idx = Index { entries, timestamp: None };
         let toml = idx.to_string().expect("serialize index");
         std::fs::create_dir_all(cache_dir).expect("create cache dir");
         std::fs::write(cache_dir.join("INDEX"), toml.as_bytes()).expect("write INDEX");
@@ -185,6 +185,7 @@ mod tests {
 
     #[test]
     fn search_finds_matching_package() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -214,6 +215,7 @@ mod tests {
 
     #[test]
     fn search_returns_zero_on_no_match() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -237,6 +239,7 @@ mod tests {
 
     #[test]
     fn search_usage_error_on_no_args() {
+        let _env = crate::test_env_lock();
         // No env manipulation needed — usage check is before any I/O.
         let rc = run(&[]);
         assert_eq!(rc, 2);
@@ -244,6 +247,7 @@ mod tests {
 
     #[test]
     fn search_multiword_query_requires_all_words() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 

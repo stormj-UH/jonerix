@@ -1,8 +1,31 @@
 [package]
 name = "toybox"
-version = "0.8.11-r16"
+version = "0.8.11-r17"
 license = "0BSD"
 description = "BSD-licensed coreutils replacement"
+# 0.8.11-r17: security revision.
+#  - toybox.config: CONFIG_TOYBOX_LIBCRYPTO is off.  md5sum, sha1sum,
+#    sha256sum and sha512sum use toybox's own code and /bin/toybox needs
+#    only libc.so, so libressl is no longer a dependency: every applet
+#    (and /bin/sh where that is toybox) keeps running whichever libcrypto
+#    soname is installed, and toybox can be upgraded before libressl.
+#  - toybox.config: CONFIG_TOYBOX_ON_ANDROID is off.  losetup and
+#    "mount FILE DIR" looked for loop devices in /dev/block, modinfo NAME
+#    searched /vendor/lib/modules, bare ps printed Android's columns, and
+#    SIGPIPE was reset to its default action at startup.
+#  - toybox.config: the pending applets tcpsvd, udpsvd (-u dropped the
+#    uid before the gid and checked neither call) and brctl are off;
+#    /bin/tcpsvd and /bin/udpsvd are gone, /bin/brctl was already
+#    jonerix-netutils'.
+#  - patches/0012-0019: upstream fixes that 0.8.11 lacks, one upstream
+#    change per patch.  readelf -S (a29e6d252ad1), su/login setgid
+#    (791efbf86f1e), file on a bad ELF header (d9d0a1c6e6b2), host and
+#    truncated replies (30f6d6ca771d), copies of more than 1 GiB
+#    (5feaacbab856), cp, tail and sed -i ignoring write errors
+#    (0f5e2f0ace34), tar x by non-root users ignoring the umask
+#    (93718452b9f6) and taskset with a mask longer than toybuf
+#    (105a72fd53c2 as revised by 62284825a7b6).
+#
 # 0.8.11-r5: post_install yields to uutils.  When uutils is installed it
 # takes ownership of ~100 /bin/<cmd> symlinks via `replaces = ["toybox"]`,
 # but tarball extraction during a later `jpkg upgrade toybox` was silently
@@ -35,12 +58,12 @@ description = "BSD-licensed coreutils replacement"
 # outside a chroot, as happens for alternate-root installs before /bin/sh is
 # present in the target root.
 #
-# 0.8.11-r16: declare libressl.  toybox is built with
+# 0.8.11-r16: declared libressl.  Up to r16 toybox was built with
 # CONFIG_TOYBOX_LIBCRYPTO=y, so /bin/toybox (and every applet, /bin/sh
-# while that is still toybox) needs libcrypto.so.55 at run time, but only
+# while that is still toybox) needed libcrypto.so.55 at run time, but only
 # musl was declared: on a fresh root jpkg could install toybox before
-# libressl, and the hooks that ran in between failed to relocate.  libressl
-# depends only on musl, so this adds no cycle.
+# libressl, and the hooks that ran in between failed to relocate.  r17
+# links no libcrypto and drops the dependency again.
 #
 # 0.8.11-r15: one release for the 2026-09 tormenta triage.
 #  - patches/0004: backport upstream 8cee68231f.  dirtree called
@@ -147,7 +170,8 @@ cp "$RECIPE_DIR/toybox.config" .config
 # unmodified. If /bin/bash isn't present (first-pass bootstrap before
 # brash exists in the host image), fall back to applying the
 # mksh-compat patch and running everything under mksh.
-if [ -x /bin/bash ]; then
+# Bootstrap and brash removal may leave /bin/bash pointing to mksh.
+if [ -x /bin/bash ] && /bin/bash -c 'test -n "$BASH_VERSION"' 2>/dev/null; then
     BUILD_SHELL=/bin/bash
     echo "toybox: using brash (/bin/bash) — upstream sources unmodified"
 else
@@ -497,8 +521,8 @@ rm -f "$_root/etc/runlevels/default/syslogd"
 """
 
 [depends]
-runtime = ["musl", "libressl"]
+runtime = ["musl"]
 # brash is best-effort: install_target_build_deps WARNs and continues if
 # brash isn't yet built (first-pass bootstrap), so the recipe falls back
 # to mksh+patch via the build-time check above.
-build = ["clang", "brash", "jonerix-headers", "onetrueawk", "libressl"]
+build = ["clang", "brash", "jonerix-headers", "onetrueawk"]

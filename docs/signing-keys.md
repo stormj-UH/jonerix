@@ -2,185 +2,224 @@
 
 ## Trust model
 
-jonerix uses Ed25519 detached signatures for package integrity.
+jonerix signs with one Ed25519 key.
 
-- Single org-level signing key, currently **jonerix-2026**.
-- The corresponding public key (32 bytes raw binary) ships at
-  `/etc/jpkg/keys/jonerix-2026.pub` on every jonerix host via the
-  `jonerix-keys` package (or equivalent).
-- The secret key (64-byte raw binary: seed[32] || pubkey[32]) lives
-  **only** in the GitHub Actions secret `JPKG_SIGNING_KEY`.
-- Signature files are written as `<package>.jpkg.sig` (64 bytes raw
-  binary, Ed25519 R‖S).
+- **Public key:** `jonerix.pub`, 32 raw bytes, sha256
+  `7fb2623bed3a7a54e3b75e6694555babacab10333000e36ef1d6eccdbd1a5a4b`.
+  On a host it is `/etc/jpkg/keys/jonerix.pub`.
+- **Secret key:** 64 raw bytes (seed[32] || public key[32]).  It exists
+  only as the GitHub Actions secret `JPKG_SIGNING_KEY`, base64-encoded.
+  The name is historical: the value is raw binary in base64, not PEM.
 
-> Note on naming: the secret is called `JPKG_SIGNING_KEY` for
-> historical reasons but the value is **base64-encoded raw binary**,
-> not a PEM-armoured key. `jpkg`'s `read_secret_key` function accepts
-> only the 64-byte raw format.
+Two things are signed:
 
----
+| What | Signature | Made by |
+|------|-----------|---------|
+| Every `.jpkg` | Embedded `[signature]` table (`algorithm = "ed25519"`, `key_id`, base64 `sig`) over the canonical bytes: `"jpkg-canon\0"`, the canonical-form version byte, the payload's sha256 and the metadata without its `[signature]` table | `jpkg build --sign-key` in `scripts/ci-build-*.sh`; `jpkg resign` for existing assets |
+| `INDEX.zst` of each release | Detached `INDEX.zst.sig`, 64 bytes (R‖S), over the compressed bytes exactly as served | `jpkg sign INDEX.zst --key …` in `publish-packages.yml` and `regen-tag-index.yml` |
 
-## Phase 0 rollout (current state)
+jpkg tries every `*.pub` in the keyring; `key_id` is informational.
 
-- Signatures are **optional**. `jpkg install` logs a WARN if a `.sig`
-  file is absent; it does not refuse to install the package.
-- Once `JPKG_SIGNING_KEY` is set in the repository secrets, every
-  `jpkg build` call in CI will pass `--sign-key` and produce a signed
-  `.jpkg`.
-- Existing unsigned packages can be retroactively signed with
-  `jpkg resign` once Worker E lands that subcommand.
-- Phase 2 (future) will flip `signature_policy` to `require` on
-  production hosts, at which point unsigned packages will be rejected.
+## Where the public key comes from
 
----
+Since jonerix 1.2.5 the **`jonerix-keys`** package owns the keyring:
+
+- `packages/core/jonerix-keys/keys/jonerix.pub` is installed as
+  `/etc/jpkg/keys/jonerix.pub`.  The recipe checks the sha256 and the
+  32-byte size and refuses to build anything else.
+- jpkg 2.2.14 and later depend on `jonerix-keys`, so `jpkg upgrade jpkg`
+  installs it.
+- Key paths (`etc/jpkg/keys/`) are package data to jpkg 2.2.14, not config
+  files: a key the package ships is replaced on every update, written under
+  a scratch name and renamed, and one a later version stops shipping is
+  removed.  Key files with other names that an admin adds are left alone.
+
+`config/defaults/etc/jpkg/keys/jonerix.pub` holds **the same bytes**.
+Image builds and installers copy it into a new root before any package can
+be verified (`Dockerfile`, `Dockerfile.minimal`, `install/wsl/build-rootfs.sh`,
+`install/pi5-install.sh`): something has to verify the first INDEX.
+Installing `jonerix-keys` afterwards takes that file over.  The two copies
+must stay identical; change both in the same commit.
+
+### The 2.2.13 hand-over
+
+A host running jpkg 2.2.13 has an unowned `/etc/jpkg/keys/jonerix.pub`
+from its image.  `jpkg update && jpkg upgrade jpkg` (or `jpkg install
+jpkg` where jpkg is not registered) is performed by 2.2.13, which installs
+`jonerix-keys` before jpkg 2.2.14.  To 2.2.13 the key is a config file:
+it keeps the file that is there, which has the same bytes, and records it
+as the package's.  The keyring holds `jonerix.pub` at every step.
+
+## What jpkg checks (2.2.14)
+
+`signature_policy` is read from `/etc/jpkg/repos.conf` (under `--root`,
+the target's).  The default is `require`.
+
+| Value | Packages | INDEX |
+|-------|----------|-------|
+| `require` (default) | Must carry a valid signature by a key in the keyring | `INDEX.zst.sig` must verify, the INDEX must carry a `[meta] timestamp`, and it must not be older than the newest INDEX this root accepted from any mirror of the list in use |
+| `warn` | Unsigned: warning, installed.  Signed but invalid or by an unknown key: refused | Verified when keys are present; an empty keyring is a warning |
+| `ignore` | Unsigned: installed silently.  Signed but invalid: refused | As `warn` |
+
+With `require`, an empty, missing or unreadable keyring is an error:
+jpkg fetches and installs nothing.  A key file that is not a regular
+32-byte file is skipped and named in the log.  Under `--root`, a target
+without keys uses the host's `/etc/jpkg/keys`.
+
+`jpkg-local install <url>` checks the downloaded package the same way
+(the target root's keyring and policy); `--allow-unsigned` skips the
+check.  A local file or standard input is installed as given.
+
+### Recovering an empty keyring
+
+With the default policy, a keyring with no usable key stops `jpkg update`
+and `jpkg install` before anything is downloaded, and that includes
+`jpkg install jonerix-keys`: the package that would put the key back is
+refused by the same check.
+
+Restore the public key from a trusted copy of the source tree or another
+trusted host. For the 2.2.14 transition, verify its SHA-256 digest before
+installing it. Run the following as root from the directory containing
+the trusted `jonerix.pub` file.
+
+```sh
+set -e
+expected=7fb2623bed3a7a54e3b75e6694555babacab10333000e36ef1d6eccdbd1a5a4b
+actual=$(sha256sum < jonerix.pub)
+[ "${actual%% *}" = "$expected" ] || exit 1
+install -d -m 755 /etc/jpkg/keys
+install -m 644 jonerix.pub /etc/jpkg/keys/jonerix.pub
+jpkg update
+jpkg install --force jonerix-keys
+jpkg verify jonerix-keys
+```
+
+For offline recovery, verify the `jonerix-keys` archive against a trusted
+public key on another machine before transferring it on trusted media.
+Use `jpkg-local install ./jonerix-keys-20261218-$(uname -m).jpkg` on the
+target. Local files receive no automatic signature check. Keep the
+repository signature policy set to `require`.
+
+### INDEX freshness
+
+`scripts/gen-index.sh` writes `[meta] timestamp = "YYYY-MM-DDTHH:MM:SSZ"`
+(UTC) into every INDEX.  jpkg keeps one mark per mirror URL in
+`<root>/var/db/jpkg/index-state`: the newest timestamp it accepted from
+that mirror.
+
+The mirrors jpkg uses for a run form one list: `/etc/jpkg/mirrors.conf`,
+else the legacy `repos.conf`, else the default mirror, or, when it is set,
+every URL of `JPKG_MIRROR`.  An INDEX older than the newest mark of **any
+mirror of that list** is refused, whichever mirror serves it.  The next
+mirror is still tried, and its INDEX is judged against the same marks, so
+a refusal or an outage of the primary never lets an older INDEX in through
+a secondary.  This stops a mirror, or anyone between the host and its
+mirrors, from serving an old, validly signed INDEX that still lists
+vulnerable packages, for as long as the host keeps the same mirror list.
+
+- Marks of URLs that are not in the list are ignored.  `jpkg conform`
+  pins a release tag with `JPKG_MIRROR`, so the tag is judged against its
+  own mark only: conforming to an older release works, and the tag's
+  INDEX, which is regenerated after the rolling one, never holds back or
+  warns about the rolling list later.
+- Not covered: the first INDEX from a list none of whose mirrors has a
+  mark (a new root, or a mirror list replaced by new URLs) is accepted as
+  it comes; so is an INDEX served while the state file is unusable.
+- Mirrors listed together must serve the same repository.  A release tag
+  listed in `mirrors.conf` next to the rolling URL is held to the rolling
+  mark; pin a tag with `JPKG_MIRROR` instead.
+- An INDEX older than `JPKG_INDEX_MAX_AGE_DAYS` days (default 120, `0`
+  turns it off) is used with a warning.
+- `JPKG_ALLOW_INDEX_ROLLBACK=1` accepts an older INDEX for a deliberate
+  rollback and lowers the marks of the list to it, so the next run accepts
+  the same INDEX without the override.
+- A state file that cannot be parsed is renamed to `index-state.corrupt`
+  and the marks start over.
+
+Every publication must regenerate the INDEX. Signing an old file again
+preserves its timestamp, so clients can still refuse it. The Actions jobs
+that write the rolling INDEX, manage an open release or regenerate a tag
+share the `jpkg-index-writers` concurrency group. Keep manual index writes
+out of that window. All three jobs build the signer from the checkout
+before generating the INDEX. Remove superseded assets only after uploading
+the new INDEX and signature.
+
+For the 2.2.14 transition, publish `jonerix-keys` on both architectures,
+then `jpkg`, before dispatching the image rebuild. The new key package
+contains the public key that the old clients trust. No key rotation or
+mass re-signing is needed.
 
 ## How the key flows through CI
 
 ```
-GitHub secret JPKG_SIGNING_KEY (base64 raw 64-byte key)
+GitHub secret JPKG_SIGNING_KEY (base64 of the 64-byte secret key)
   │
-  │  "Materialise signing key" step in publish-packages.yml
-  │  (runs on the Ubuntu host runner, before docker)
+  │  "Materialise signing key" step (publish-packages.yml)
   ▼
-/tmp/jpkg-signing-XXXXXX.sec  (mode 0600, raw 64-byte binary)
-  │  exported as JPKG_SIGN_KEY into GITHUB_ENV
-  ▼
-docker run ... -v "$JPKG_SIGN_KEY:$JPKG_SIGN_KEY:ro" \
-               -e "JPKG_SIGN_KEY=$JPKG_SIGN_KEY"
+a 0600 temporary file, exported as JPKG_SIGN_KEY
   │
-  │  ci-build-{aarch64,x86_64}.sh
+  │  bind-mounted read-only into the build container
   ▼
 jpkg build <recipe_dir> --build-jpkg --output /var/cache/jpkg \
-    --sign-key "$JPKG_SIGN_KEY"
+    --sign-key "$JPKG_SIGN_KEY"          (scripts/ci-build-*.sh)
   │
   ▼
-<package>-<version>-<arch>.jpkg       (package archive)
-<package>-<version>-<arch>.jpkg.sig   (detached Ed25519 signature)
+<package>-<version>-<arch>.jpkg with an embedded [signature]
   │
   │  "Remove signing key" step (if: always())
   ▼
-rm -f "$JPKG_SIGN_KEY"                (key wiped from runner disk)
+key file deleted
+
+gen-index.sh → INDEX → INDEX.zst
+  │  "Sign INDEX.zst" step: jpkg sign INDEX.zst --key <tmp>/jpkg-sign.sec
+  ▼
+INDEX.zst + INDEX.zst.sig uploaded to the release
 ```
 
-When the secret is absent the materialise step emits a GitHub Actions
-warning and skips the file-write. The build step runs without
-`JPKG_SIGN_KEY` set, and the scripts fall back to unsigned builds.
+Without the secret the build falls back to unsigned packages, which hosts
+with the default policy refuse.
 
----
+## Generating a key
 
-## Setting the secret on a fresh fork
-
-1. Generate a key (see next section) and extract the base64-encoded
-   secret key string.
-2. Set the secret in the repository (requires `admin` access):
-
-   ```sh
-   # From a file containing the raw 64-byte binary secret key:
-   gh secret set JPKG_SIGNING_KEY \
-     --repo <owner>/<repo> \
-     --body "$(base64 < /path/to/jonerix-2026.sec)"
-   ```
-
-   Or interactively (gh will prompt for the value):
-
-   ```sh
-   gh secret set JPKG_SIGNING_KEY --repo <owner>/<repo>
-   ```
-
-3. Verify the secret appears (value is redacted):
-
-   ```sh
-   gh secret list --repo <owner>/<repo>
-   ```
-
-4. Trigger a manual `publish-packages` run. The "Materialise signing
-   key" step should log `jpkg signing key materialised.` instead of
-   the unsigned warning.
-
----
-
-## Generating a fresh signing key
+Generate keys on a trusted machine, never into a host's keyring.  Always
+pass `--dir`: without it, `jpkg keygen` writes into
+`$JPKG_ROOT/etc/jpkg/keys`, which is `/etc/jpkg/keys` under `jpkg -r /`
+but `./etc/jpkg/keys` below the current directory when `JPKG_ROOT` is not
+set.  The name argument is a file name, not a directory; a name with `/`
+in it is refused.
 
 ```sh
-# Generate keypair — writes jonerix-2026.pub (32 B) and
-# jonerix-2026.sec (64 B) to the current directory.
-jpkg keygen --out jonerix-2026
-
-# Confirm sizes:
-ls -l jonerix-2026.pub jonerix-2026.sec
-# jonerix-2026.pub  32 bytes  (Ed25519 public key, raw binary)
-# jonerix-2026.sec  64 bytes  (seed || pubkey, raw binary, mode 0600)
-
-# Encode the secret key for GitHub:
-base64 < jonerix-2026.sec
-
-# The public key ships in the OS image. Place it in the right
-# location so jpkg can find it during verification:
-#   packages/core/jonerix-keys/files/etc/jpkg/keys/jonerix-2026.pub
-# Bump the jonerix-keys recipe version and rebuild.
-
-# Destroy the plaintext secret key once it is stored in GitHub:
-rm -P jonerix-2026.sec   # or shred(1) if available
+umask 077
+mkdir -p ~/jonerix-keys-new
+jpkg keygen jonerix-2027 --dir ~/jonerix-keys-new
+# jonerix-2027.pub  32 bytes (public key)
+# jonerix-2027.sec  64 bytes (secret key, mode 0600)
+sha256sum ~/jonerix-keys-new/jonerix-2027.pub
+base64 < ~/jonerix-keys-new/jonerix-2027.sec    # value for JPKG_SIGNING_KEY
 ```
 
----
+Store the secret, then destroy the plaintext copy.
 
-## Key rotation procedure
+## Rotating the key
 
-1. Generate the new key, e.g. `jonerix-2027`:
+1. Generate the new key as above.
+2. Add `jonerix-2027.pub` to `packages/core/jonerix-keys/keys/` next to
+   `jonerix.pub`, install it in the recipe with its own sha256 check, and
+   bump the version.  Add the same file to
+   `config/defaults/etc/jpkg/keys/`.
+3. Publish that `jonerix-keys` (still signed with the old key) and wait
+   until hosts have it.  Both keys are trusted meanwhile.
+4. Switch `JPKG_SIGNING_KEY` to the new secret.  Re-sign the published
+   packages (`scripts/bulk-resign-release.sh`) and regenerate the INDEX.
+5. Remove `jonerix.pub` from `jonerix-keys` and `config/defaults`, bump the
+   version and publish.  jpkg 2.2.14 removes the key from every host that
+   upgrades; hosts still on an older jpkg keep a key file they changed.
 
-   ```sh
-   jpkg keygen --out jonerix-2027
-   ```
+## Revoking a compromised key
 
-2. Add `jonerix-2027.pub` to `packages/core/jonerix-keys/` alongside
-   the existing `jonerix-2026.pub`.  Both keys are trusted during the
-   overlap window — jpkg verifies against all keys in
-   `/etc/jpkg/keys/`.
-
-3. Update `JPKG_SIGNING_KEY` in GitHub to the new secret key:
-
-   ```sh
-   gh secret set JPKG_SIGNING_KEY \
-     --repo <owner>/<repo> \
-     --body "$(base64 < jonerix-2027.sec)"
-   ```
-
-4. Ship a new `jonerix-keys` jpkg containing both `.pub` files.
-   Deploy it to all hosts before retiring the old key.
-
-5. After all hosts have the updated `jonerix-keys` package, remove
-   `jonerix-2026.pub` from the recipe and bump the version again.
-
-6. Remove the old public key from the repository tree and delete
-   plaintext copies of the old secret key.
-
----
-
-## signature_policy values
-
-`signature_policy` controls how `jpkg install` reacts to missing or
-invalid signatures. It is read from `/etc/jpkg/jpkg.conf` (field
-`signature_policy`).
-
-| Value     | Behaviour |
-|-----------|-----------|
-| `ignore`  | Signatures are not checked at all. Fastest; no security. |
-| `warn`    | Missing or unverifiable signatures emit a WARN log but installation proceeds. **Current default (Phase 0).** |
-| `require` | Installation is aborted if a valid signature cannot be found. Use this on production hosts once all packages are signed. |
-
-To check the current policy on a running system:
-
-```sh
-grep signature_policy /etc/jpkg/jpkg.conf
-```
-
-To switch a host to `require` mode:
-
-```sh
-# Edit /etc/jpkg/jpkg.conf and set:
-signature_policy = "require"
-```
-
-Do **not** flip to `require` until every package in your INDEX has a
-corresponding `.sig` file and the public key is deployed on the host.
+Ship a `jonerix-keys` without the key, signed with the remaining key, and
+announce `jpkg update && jpkg upgrade jonerix-keys`.  Hosts that never
+upgrade keep trusting the old key: the rollback marks only stop an old
+INDEX, not a new INDEX signed with a stolen key.
+Until hosts have upgraded, treat the compromised key as able to sign
+anything for them.

@@ -1,6 +1,6 @@
 [package]
 name = "jpkg"
-version = "2.2.13"
+version = "2.2.14"
 edition = "2021"
 license = "MIT"
 description = "jonerix package manager (Rust 2.0 — supersedes the C jpkg 1.1.5)"
@@ -28,23 +28,37 @@ path = "src/lib.rs"
 # Recipe TOML and INDEX/manifest parsing
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 
 # Archive create/extract — must NOT depend on bsdtar; we own the format.
-zstd = "0.13"
-tar = "0.4"
+# zstd without default features: jpkg only uses the streaming encoder and
+# decoder on current-format frames (magic 28 B5 2F FD).  The decoders for
+# the pre-1.0 "legacy" frame formats are not compiled in.
+zstd = { version = "0.13.6", default-features = false }
+# tar without default features: jpkg never reads or writes extended
+# attributes (it sets owner, mode and times itself), so the `xattr` crate
+# is not compiled in.
+tar = { version = "0.4.47", default-features = false }
 
 # HTTPS for fetch.c — ureq is sync, embeds rustls, no async runtime overhead.
-ureq = { version = "2", default-features = false, features = ["tls", "json", "gzip"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pemfile = "2"
-webpki-roots = "0.26"
+# Only the "tls" feature: no transparent gzip inflation of responses and no
+# JSON support (neither is used; both widen what a mirror can make us parse).
+ureq = { version = "2", default-features = false, features = ["tls"] }
+# Pinned: rustls 0.23.48 and later deprecate crypto::ring::default_provider(),
+# which fetch.rs calls, and this crate is built with deny(warnings).  Moving
+# past 0.23.47 needs a source change (see fetch::tls_config).
+rustls = { version = "=0.23.47", default-features = false, features = ["ring", "std"] }
+# Compiled-in fallback trust anchors (fetch::root_store); the host bundle
+# /etc/ssl/certs/ca-certificates.crt is preferred at run time.
+webpki-roots = "1.0.12"
+# Already in the tree through ureq; used directly for the transport policy
+# (fetch::check_url) and for following redirects one checked hop at a time.
+url = "2.5.9"
 
 # Ed25519 signing (sign.c) — pure Rust, no libcrypto.
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core", "pem"] }
-sha2 = "0.10"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "fast", "zeroize", "rand_core"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+sha2 = "0.11"
 hex = "0.4"
-rand = "0.8"
 base64 = "0.22"
 
 # Filesystem helpers

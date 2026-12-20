@@ -1,0 +1,28 @@
+Omit the redundant -no-pie argument for static Jonerix AArch64 executables.
+
+Clang 21 ignores the flag alongside -static and writes a diagnostic to
+stderr. Rust 1.100 reports that diagnostic through the linker_messages
+lint. Keep the existing non-PIE executable type, crt1.o and Cortex-A53
+mitigation. Apply the exception to the requested target so both native
+and cross compilers behave the same way.
+
+--- a/compiler/rustc_codegen_ssa/src/back/linker.rs
++++ b/compiler/rustc_codegen_ssa/src/back/linker.rs
+@@ -532,10 +532,15 @@
+             }
+             LinkOutputKind::StaticNoPicExe => {
+                 // `-static` works for both gcc wrapper and ld.
+                 self.link_or_cc_arg("-static");
+-                // noop on windows w/ gcc, warning w/ clang
+-                if !self.is_ld && self.is_gnu && !self.sess.target.is_like_windows {
++                // On Jonerix AArch64, Clang's -static already selects a non-PIE
++                // executable and leaves -no-pie unused. Dynamic links still need it.
++                if !self.is_ld
++                    && self.is_gnu
++                    && !self.sess.target.is_like_windows
++                    && self.sess.opts.target_triple.tuple() != "aarch64-jonerix-linux-musl"
++                {
+                     self.cc_arg("-no-pie");
+                 }
+             }
+             LinkOutputKind::StaticPicExe => {

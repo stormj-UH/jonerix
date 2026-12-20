@@ -23,9 +23,11 @@ on:
         default: true
         type: boolean
 
+# The rolling publisher can also mirror into the open tag. Serialize
+# all INDEX writers, including opening a release and manual regeneration.
 concurrency:
-  group: package-release-state
-  cancel-in-progress: false
+  group: jpkg-index-writers
+  queue: max
 
 env:
   BUILDER_IMAGE_X86_64: ghcr.io/stormj-uh/jonerix:builder-amd64

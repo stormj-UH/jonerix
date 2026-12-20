@@ -245,6 +245,14 @@ EOF
     echo ">>> using patched CONFIG_SITE=$CONFIG_SITE"
 }
 
+# Look up the exact version. Prefix globs can select libressl-libs for libressl.
+built_package() {
+    _dir=$(recipe_dir_for_name "$1") || return 0
+    _ver=$(package_version "$_dir/recipe.toml")
+    _file="$OUT/jpkgs/$1-$_ver-$ARCH.jpkg"
+    if [ -s "$_file" ]; then printf '%s\n' "$_file"; fi
+}
+
 # --- helper: install a recipe's [depends].build into the live / ----------
 # Mirrors scripts/ci-build-x86_64.sh's install_target_build_deps. For each
 # dep, prefer a freshly-built jpkg in $OUT/jpkgs/ (raw extract, no hooks)
@@ -293,7 +301,7 @@ install_target_build_deps() {
         # missing in the builder even if a namesake binary is on PATH).
         case "$_dep" in
             xz|bzip2|zstd|zlib|lz4|ncurses|pcre2|libffi|sqlite|\
-            libressl|libarchive|libevent|libcxx|nloxide|curl|expat|\
+            libressl-libs|libressl|libcurl|libarchive|libevent|libcxx|nloxide|curl|expat|\
             jonerix-headers)
                 _is_lib=1 ;;
             *)
@@ -308,8 +316,7 @@ install_target_build_deps() {
         #   3. Else if `command -v` finds an EXECUTABLE binary on PATH
         #      (broken symlinks fail this check), skip.
         #   4. Else, jpkg install from network.
-        _local=$(ls "$OUT/jpkgs/${_dep_pkg}-"*-"${ARCH}.jpkg" 2>/dev/null \
-            | sort -V | tail -1)
+        _local=$(built_package "$_dep_pkg")
         if [ -n "$_local" ] && [ -f "$_local" ]; then
             echo "  dep: ${_dep_pkg} (local $(basename "$_local"))"
             case "$_dep_pkg" in
@@ -532,10 +539,10 @@ zstd -19 -f -o "$OUT/jpkgs/INDEX.zst" "$OUT/jpkgs/INDEX"
 # value that was stored in g_rootfs is lost — jpkg-local never receives it and
 # installs files into the builder's own / instead of $ROOTFS.  Calling jpkg-local
 # with an explicit --root argument bypasses the dispatch and is the correct form.
-MINIMAL_PKGS="musl zlib toybox dropbear openrc libressl curl zstd jpkg"
+MINIMAL_PKGS="musl zlib toybox mksh dropbear openrc libressl-libs libressl ca-certificates libnghttp2 libcurl curl zstd jonerix-keys jpkg"
 echo ">>> installing minimal package set into $ROOTFS"
 for pkg in $MINIMAL_PKGS; do
-    j=$(ls "$OUT/jpkgs/${pkg}-"*-"${ARCH}.jpkg" 2>/dev/null | head -1)
+    j=$(built_package "$pkg")
     [ -n "$j" ] || continue
     jpkg-local install --root "$ROOTFS" "$j" \
         >> "$OUT/install-log/install.log" 2>&1 || true

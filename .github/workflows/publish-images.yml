@@ -20,9 +20,48 @@ env:
 # Vendored-source checks run in check-sources.yml, so this workflow's status
 # reflects the image builds and smoke tests only.
 jobs:
+  check-index:
+    name: Check signed builder packages on both architectures
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      ready: ${{ steps.pins.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+      - name: Test package index, key handoff and publication order
+        run: python3 scripts/test-jpkg-release.py
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch and authenticate the rolling INDEX
+        run: |
+          docker run --rm --entrypoint /bin/sh "${{ env.IMAGE }}:builder-amd64" \
+            -c 'set -eu; jpkg update >&2; cat /var/cache/jpkg/INDEX' > "$RUNNER_TEMP/INDEX"
+      - name: Wait for the pinned versions before publishing any image
+        id: pins
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if python3 scripts/check-image-index.py "$RUNNER_TEMP/INDEX"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            result=$?
+            if [ "$result" -ne 10 ] || [ "$EVENT" != push ]; then exit "$result"; fi
+            echo "::notice::Image publication deferred. Run Publish container images after both package sets are indexed."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # ── Minimal image (both architectures) ──────────────────────────────────
   minimal-arm64:
     name: Build minimal (arm64)
+    needs: check-index
+    if: needs.check-index.outputs.ready == 'true'
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -47,11 +86,14 @@ jobs:
           platforms: linux/arm64
           build-args: |
             BUILDER=ghcr.io/stormj-uh/jonerix:minimal
+            CACHEBUST=${{ github.run_id }}
           cache-from: type=gha,scope=minimal-arm64
           cache-to: type=gha,mode=max,scope=minimal-arm64
 
   minimal-amd64:
     name: Build minimal (amd64)
+    needs: check-index
+    if: needs.check-index.outputs.ready == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -76,6 +118,7 @@ jobs:
           platforms: linux/amd64
           build-args: |
             BUILDER=ghcr.io/stormj-uh/jonerix:minimal
+            CACHEBUST=${{ github.run_id }}
           cache-from: type=gha,scope=minimal-amd64
           cache-to: type=gha,mode=max,scope=minimal-amd64
 
@@ -406,14 +449,14 @@ jobs:
           # Python
           python3 -c "pass" && pass "Python" || fail "Python"
           python3 -m pip --version >/dev/null 2>&1 && pass "pip" || fail "pip"
-          perl -e 'exit 0' && pass "Perl" || fail "Perl"
+          perl -e "exit 0" && pass "Perl" || fail "Perl"
 
           # Build tools
           cmake --version >/dev/null 2>&1 && pass "cmake" || fail "cmake"
           samu --version >/dev/null 2>&1 && pass "samu (ninja)" || fail "samu"
 
           # jpkg
-          jpkg --version >/dev/null 2>&1 && pass "jpkg" || fail "jpkg"
+          jpkg verify jpkg jonerix-keys && pass "jpkg and keyring" || fail "jpkg and keyring"
           /usr/local/bin/check-builder-toolchain && pass "builder toolchain package set" || fail "builder toolchain package set"
 
           # bsdtar (must link against LibreSSL, not OpenSSL 3)
@@ -491,14 +534,14 @@ jobs:
           node -e "process.exit(0)" && pass "Node.js" || fail "Node.js"
           python3 -c "pass" && pass "Python" || fail "Python"
           python3 -m pip --version >/dev/null 2>&1 && pass "pip" || fail "pip"
-          perl -e 'exit 0' && pass "Perl" || fail "Perl"
+          perl -e "exit 0" && pass "Perl" || fail "Perl"
 
           # Build tools (always present — these work)
           cmake --version >/dev/null 2>&1 && pass "cmake" || fail "cmake"
           samu --version >/dev/null 2>&1 && pass "samu (ninja)" || fail "samu"
 
           # jpkg
-          jpkg --version >/dev/null 2>&1 && pass "jpkg" || fail "jpkg"
+          jpkg verify jpkg jonerix-keys && pass "jpkg and keyring" || fail "jpkg and keyring"
           /usr/local/bin/check-builder-toolchain && pass "builder toolchain package set" || fail "builder toolchain package set"
 
           # bsdtar (must link against LibreSSL, not OpenSSL 3)

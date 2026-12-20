@@ -43,7 +43,10 @@ BUILT-IN COMMANDS:
     owns    --conflicts   List files claimed by more than one package
     verify  [<pkg>...]    Verify installed files against their manifests
     license-audit         Show installed-package licenses
-    keygen  [<dir>]       Generate an Ed25519 keypair (default: /etc/jpkg/keys)
+    keygen  [<name>] [--dir <dir>]
+                          Generate an Ed25519 keypair <name>.pub/.sec (default
+                          dir: $JPKG_ROOT/etc/jpkg/keys, below the current
+                          directory when JPKG_ROOT is not set)
     sign    <key> <file>  Sign <file> with Ed25519 secret key <key>
     resign  <pkg>...      Bulk re-sign existing .jpkg archives
     build   <recipe>      Build a recipe.toml into a .jpkg (--arch overrides target arch)
@@ -52,6 +55,19 @@ BUILT-IN COMMANDS:
 EXTERNAL COMMANDS:
     Unknown commands are dispatched as `jpkg-<verb>` from $PATH (e.g. the
     `jpkg-local` and `jpkg-conform` binaries that ship with this package).
+
+ENVIRONMENT:
+    JPKG_MIRROR                  Mirror URL(s), whitespace-separated; replaces
+                                 mirrors.conf and repos.conf for this run
+    JPKG_ALLOW_INDEX_ROLLBACK=1  Accept an INDEX older than the newest one
+                                 accepted before from the mirrors in use
+    JPKG_INDEX_MAX_AGE_DAYS      Warn when the INDEX is older (default 120,
+                                 0 = never)
+    JPKG_ALLOW_HTTP=1            Allow plain http beyond loopback hosts
+    JPKG_HOST_HOOKS=1            Run hooks for a root that cannot be
+                                 chrooted into on this system (otherwise
+                                 they are skipped)
+    JPKG_STAGE_DIR               Staging directory for installs
 ";
 
 fn main() -> ExitCode {

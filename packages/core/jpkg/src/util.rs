@@ -167,6 +167,35 @@ pub fn file_write(path: &Path, data: &[u8]) -> io::Result<()> {
     fs::write(path, data)
 }
 
+/// Replace `path` with the concatenation of `chunks`, atomically: the data
+/// goes to a randomly named file created with `O_EXCL` in the directory of
+/// `path` (never a predictable `<path>.tmp`, which a planted symlink could
+/// redirect), gets `mode`, and is renamed over `path`.  On error the
+/// temporary file is removed and `path` is untouched.
+pub fn atomic_write_chunks(path: &Path, mode: u32, chunks: &[&[u8]]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let base = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{base}."))
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    for c in chunks {
+        tmp.write_all(c)?;
+    }
+    tmp.flush()?;
+    tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// Copy `src` to `dst` (read-then-write, no special-file handling).
 /// Mirrors `file_copy`.
 pub fn file_copy(src: &Path, dst: &Path) -> io::Result<()> {

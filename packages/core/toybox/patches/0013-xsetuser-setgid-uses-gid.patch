@@ -1,0 +1,18 @@
+xsetuser: set the group id from pw_gid, not pw_uid.
+
+Backport of upstream toybox 791efbf86f1e ("setgid() should use gid not
+uid", first released in 0.8.13).  xsetuser() is what su and login use to
+become the target user: it called setgid(pw_uid), so a user whose uid and
+primary gid differ ran with the wrong primary group.
+
+--- a/lib/xwrap.c
++++ b/lib/xwrap.c
+@@ -774,7 +774,7 @@
+ 
+ void xsetuser(struct passwd *pwd)
+ {
+-  if (initgroups(pwd->pw_name, pwd->pw_gid) || setgid(pwd->pw_uid)
++  if (initgroups(pwd->pw_name, pwd->pw_gid) || setgid(pwd->pw_gid)
+       || setuid(pwd->pw_uid)) perror_exit("xsetuser '%s'", pwd->pw_name);
+ }
+ 

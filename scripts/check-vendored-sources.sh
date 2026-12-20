@@ -168,17 +168,85 @@ for recipe in "${RECIPES}"/core/*/recipe.toml \
     fi
 done
 
-# Non-[source] vendored inputs used directly by package build scripts.
-check_cached_file ca-certificates cacert-2026-10-20.pem 796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe
-check_cached_file libressl cacert-2026-10-20.pem 796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe
-check_cached_file python3 pip-26.2.2-py3-none-any.whl fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70
-check_cached_file tzdata tzdata2026a.tar.gz 77b541725937bb53bd92bd484c0b43bec8545e2d3431ee01f04ef8f2203ba2b7
-check_cached_file go go1.26.1.linux-arm64.tar.gz a290581cfe4fe28ddd737dde3095f3dbeb7f2e4065cab4eae44dfc53b760c2f7
-check_cached_file go go1.26.1.linux-amd64.tar.gz 031f088e5d955bab8657ede27ad4e3bc5b7c1ba281f05f245bcc304f327c987a
-check_cached_file rust rust-1.95.0-aarch64-jonerix-linux-musl.tar.gz 800cb1c2a0fb59a3843f1e6e284cd93f31dbbc8ac21b1a0c98296cdb2c166e08
-check_cached_file rust rust-1.95.0-x86_64-jonerix-linux-musl.tar.gz 111b75d1a0bb41a30abcc45a44e38dfa577c27f12c91361f16a40246a437f2fe
-check_cached_file rustup rustup-init-1.29.0-aarch64-unknown-linux-musl 88761caacddb92cd79b0b1f939f3990ba1997d701a38b3e8dd6746a562f2a759
-check_cached_file rustup rustup-init-1.29.0-x86_64-unknown-linux-musl 9cd3fda5fd293890e36ab271af6a786ee22084b5f6c2b83fd8323cec6f0992c1
+# Non-[source] inputs live in build scripts. Read their literal pins without
+# executing recipe code. Fail closed if a recipe changes its layout.
+build_value() {
+    sed -n "s/^${1}=//p" "$2" | tr -d '"'
+}
+
+check_pin() {
+    case "$2:$3" in
+        :*|*/*|*:*[!0-9a-f]*) ;;
+        *)
+            if [ "${#3}" -eq 64 ]; then
+                check_cached_file "$@"
+                return
+            fi ;;
+    esac
+    printf 'HASH: missing or invalid pin for %s %s\n' "$1" "$2" >&2
+    failures=$((failures + 1))
+}
+
+check_pem() {
+    check_pin "$1" "$(build_value PEM_NAME "$2")" "$(build_value PEM_SHA256 "$2")"
+}
+check_pem ca-certificates "$RECIPES/extra/ca-certificates/recipe.toml"
+ssl_recipe=$RECIPES/core/libressl/recipe.toml
+check_pem libressl "$ssl_recipe"
+check_pin libressl-compat "$(build_value OLD_TGZ "$ssl_recipe")" "$(build_value OLD_SHA256 "$ssl_recipe")"
+python_recipe=$RECIPES/develop/python3/recipe.toml
+pip_wheel=$(build_value PIP_WHL "$python_recipe")
+case "$pip_wheel" in
+    Lib/ensurepip/_bundled/pip-*.whl)
+        # This wheel is inside the verified Python source. Its CA bundle
+        # is replaced with the separately vendored PEM during the build.
+        check_pem python3 "$python_recipe" ;;
+    *) check_pin python3 "$pip_wheel" "$(build_value PIP_WHL_SHA256 "$python_recipe")" ;;
+esac
+tz_recipe=$RECIPES/core/tzdata/recipe.toml
+check_pin tzdata "tzdata$(strip_release_suffix "$(recipe_value version "$tz_recipe")").tar.gz" "$(build_value TZDATA_SHA "$tz_recipe")"
+
+# Match a FILE assignment and its SHA within the same architecture branch.
+# Comments between the two are allowed. Never use the next branch's pin.
+arch_pin() {
+    active=
+    while read -r field; do
+        case "$field" in
+            FILE=*)
+                active=
+                if [ "$field" = "FILE=\"$2\"" ]; then active=yes; fi ;;
+            SHA=*)
+                if [ -n "$active" ]; then
+                    value=${field#SHA=\"}
+                    printf '%s\n' "${value%\"}"
+                fi
+                active= ;;
+        esac
+    done < "$1"
+}
+
+for tool in go rustup rust; do
+    tool_recipe=$RECIPES/develop/$tool/recipe.toml
+    tool_version=$(strip_release_suffix "$(recipe_value version "$tool_recipe")")
+    for arch in aarch64 x86_64; do
+        case "$tool-$arch" in
+            go-aarch64) archive="go$tool_version.linux-arm64.tar.gz" ;;
+            go-x86_64) archive="go$tool_version.linux-amd64.tar.gz" ;;
+            rustup-*) archive="rustup-init-$tool_version-$arch-unknown-linux-musl" ;;
+            rust-*) archive="rust-$tool_version-$arch-jonerix-linux-musl.tar.gz" ;;
+        esac
+        digest=$(arch_pin "$tool_recipe" "$archive")
+        check_pin "$tool" "$archive" "$digest"
+        if [ "$tool" = rust ]; then
+            for part in rustdoc rustfmt; do
+                if [ "$(arch_pin "$RECIPES/develop/$part/recipe.toml" "$archive")" != "$digest" ]; then
+                    printf 'HASH: %s disagrees with rust for %s\n' "$part" "$archive" >&2
+                    failures=$((failures + 1))
+                fi
+            done
+        fi
+    done
+done
 # Pure-Python modules mesa's codegen imports at build time.
 check_cached_file mesa mako-1.4.3.tar.gz cd6537fe88d5fec315c55c2f8529bc4ce7a9a352ad7db3eeaa6a66e2dd4ec37a
 check_cached_file mesa markupsafe-3.0.3.tar.gz 722695808f4b6457b320fdc131280796bdceb04ab50fe1795cd540799ebe1698

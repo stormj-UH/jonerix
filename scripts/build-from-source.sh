@@ -20,7 +20,7 @@
 #   JOBS        Parallelism hint (default: nproc)
 #
 # After building, the .jpkg files can be used to assemble any image:
-#   minimal:  musl zlib toybox dropbear openrc libressl curl zstd
+#   minimal:  musl zlib toybox mksh dropbear openrc libressl-libs libressl ca-certificates libnghttp2 libcurl curl zstd jonerix-keys jpkg
 #   core:     minimal + mksh ncurses pico ripgrep gitredoxide ...
 #   builder:  core + llvm rust rustdoc rustfmt rustup go cmake jmake samurai perl python3 nodejs ...
 #   router:   core + hostapd wpa_supplicant btop

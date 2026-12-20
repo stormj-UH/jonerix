@@ -106,8 +106,13 @@ fn parse_build_order(path: &Path) -> std::io::Result<Vec<String>> {
 /// Find `packages/<tier>/<name>/recipe.toml` by walking `packages/*/`.
 ///
 /// The `packages_root` is typically the `packages/` directory next to the
-/// repo root.  Returns `None` if no matching recipe is found.
+/// repo root.  Returns `None` if no matching recipe is found, or if `name`
+/// is not a valid package name (it becomes a path component).
 fn find_recipe_for(name: &str, packages_root: &Path) -> Option<PathBuf> {
+    if let Err(e) = crate::validate::package_name(name) {
+        log::warn!("build-world: skipping {e}");
+        return None;
+    }
     let rd = fs::read_dir(packages_root).ok()?;
     for entry in rd.flatten() {
         let tier_path = entry.path();
@@ -443,5 +448,19 @@ install = "mkdir -p \"$DESTDIR/bin\" && touch \"$DESTDIR/bin/{name}\""
         let args: Vec<String> = vec!["--output".to_owned(), "/tmp/myout".to_owned()];
         let opts = parse_args(&args).unwrap();
         assert_eq!(opts.output_dir, PathBuf::from("/tmp/myout"));
+    }
+
+    #[test]
+    fn build_order_names_that_climb_out_are_not_looked_up() {
+        let tmp = TempDir::new().unwrap();
+        let packages_root = tmp.path().join("packages");
+        write_recipe(&packages_root, "core", "ok");
+        // A recipe beside packages/: "../../x" from a tier directory reaches it.
+        fs::create_dir_all(tmp.path().join("x")).unwrap();
+        fs::write(tmp.path().join("x/recipe.toml"), "").unwrap();
+        assert!(find_recipe_for("ok", &packages_root).is_some());
+        assert!(find_recipe_for("../../x", &packages_root).is_none());
+        assert!(find_recipe_for("..", &packages_root).is_none());
+        assert!(find_recipe_for("", &packages_root).is_none());
     }
 }

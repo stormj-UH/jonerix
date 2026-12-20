@@ -280,9 +280,11 @@ under `etc/`, except under `etc/init.d/` and `etc/cron.d/` (OpenRC and
 snooze-crond run every file there: that is code, always replaced), and
 except the trust store, `etc/ssl/certs/` and `etc/ssl/cert.pem` (Go
 programs trust every file in `certs/`, and CA removals must reach every
-host, so both are replaced on every update as before). Recipes declare
-nothing: the class comes from the path, worked out on the installing host,
-and no archive, INDEX or manifest format changed.
+host, so both are replaced on every update as before). Since 2.2.14, the
+public keys in `etc/jpkg/keys/` are package data too. The `jonerix-keys`
+package can replace or remove its own keys on upgrade. The installing
+client determines the class from the path. The archive, INDEX and manifest
+formats are unchanged.
 
 jpkg overwrites or deletes a file or symlink at a config path only when it
 is **pristine** — missing, or a regular file or symlink jpkg recorded there.
@@ -527,6 +529,52 @@ copyleft license, unless an `OR` alternative is permissive.
 **Per-package exceptions**: the Linux kernel (GPLv2) is built out of band,
 and `ca-certificates` may carry MPL-2.0 (the CA bundle is data). Both are
 documented in DESIGN.md.
+
+## LibreSSL 4.4 transition for Jonerix 1.2.5
+
+Build musl 1.2.6-r4, zlib, Toybox r17 and the CA bundle first. Build
+`libressl-libs` before `libressl`, then `libnghttp2`, `libcurl` and
+`curl`. Build the Rust archives against that set. For individual builds,
+wait until each dependency is indexed on both architectures before
+publishing its dependents.
+
+For a coordinated update, publish the two tested compiler archives at
+the pinned source release, then dispatch Publish packages with
+`package=toolchain` and `arch=all`. Each offline builder installs its
+newly built dependencies locally. The index job requires both complete
+sets, signs and verifies the packages, and publishes one combined index.
+Check the `1.2.6-jonerix-1.2.5-r4` stamp in both libc files and in the
+Rust sysroot with `sh scripts/check-rust-musl.sh`.
+
+jpkg 2.2.13 installs missing dependency names during a targeted upgrade.
+An installed `libressl` alone can still provide only LibreSSL 4.0. Declare
+`libressl-libs` directly on each 4.4 consumer and include it in the
+build dependencies where CI extracts packages directly. It owns the
+versioned shared objects. `libressl` supplies the headers, linker links,
+trust bundle and temporary 4.0 files. `libcurl` takes over the versioned
+library from `curl` so Cargo also gets a matching TLS backend during a
+Rust-only upgrade. Upgrade jpkg first as described above, then complete the system
+upgrade to update old clients and development files. jpkg 2.2.14 installs
+missing dependencies first and upgrades the split LibreSSL provider last.
+This keeps Toybox usable for install hooks even on a host upgrading
+directly from the old repository to the final revision.
+
+Before removing the compatibility block, rebuild all consumers and run
+the following against a verified, uncompressed INDEX and both pools.
+
+```sh
+python3 scripts/check-libressl-transition.py INDEX aarch64-pool x86_64-pool
+```
+
+The check verifies each indexed package hash and reports ELF dependencies
+on `libcrypto.so.55`, `libssl.so.58` and `libtls.so.31`. It needs `zstd`
+and `llvm-readelf` or `readelf`. Missing files, errors and remaining consumers
+block retirement. After a clean scan, remove the compatibility block, its
+old tarball and the corresponding source check in a new package revision.
+In that revision, refuse retirement if old consumers are still installed.
+Test both upgrade paths (via the bridge and directly from 4.0) and fresh
+installations before releasing images. Check the hook output for loader
+errors even when the package manager exits successfully.
 
 ## Publishing
 

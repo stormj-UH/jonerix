@@ -1,0 +1,24 @@
+taskset: a mask longer than toybuf no longer overruns it.
+
+Backport of upstream toybox 105a72fd53c2 ("long masks would run past
+toybuf") in the form its follow-up 62284825a7b6 gave it (both first
+released in 0.8.13), without the tests/taskset.test hunks.  The hex mask
+was converted into toybuf without a length check, so a mask of more than
+8192 digits wrote past the end of the 4096 byte buffer.  Only the
+rightmost 8192 digits are used now.
+
+--- a/toys/other/taskset.c
++++ b/toys/other/taskset.c
+@@ -68,7 +68,11 @@
+ 
+     // Convert hex strong to mask[] bits
+     memset(toybuf, 0, sizeof(toybuf));
+-    k = strlen(s = *toys.optargs);
++    j = (k = strlen(s = *toys.optargs))-2*sizeof(toybuf);
++    if (j>0) {
++      s += j;
++      k -= j;
++    }
+     s += k;
+     for (j = 0; j<k; j++) {
+       unsigned long digit = *(--s) - '0';

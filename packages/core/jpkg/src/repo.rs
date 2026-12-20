@@ -33,11 +33,10 @@
 //!    [`Repo::load_index_for_query`], which treats a failed cache write as a
 //!    warning instead of discarding a verified index.
 //!
-//! 4. **TLS guarantees**: all HTTPS fetches use the `ureq` + `rustls` stack
-//!    with the `webpki-roots` CA bundle compiled in.  No system CA bundle is
-//!    consulted.  Callers that operate behind a corporate MITM proxy must add
-//!    the proxy CA to the `webpki-roots` bundle at compile time; there is no
-//!    runtime override.
+//! 4. **TLS guarantees**: all HTTPS fetches use the `ureq` + `rustls` stack.
+//!    The trust anchors are the host's CA bundle when it is usable and a
+//!    compiled-in set otherwise; see [`crate::fetch::root_store`].  Plain
+//!    http is refused except for loopback mirrors and `JPKG_ALLOW_HTTP=1`.
 //!
 //! 5. **Timeout bounds**: connect and read timeouts are 30 seconds each
 //!    (matching the C `--connect-timeout 30` curl flag).  A stalled mirror will
@@ -49,6 +48,18 @@
 //!   SIG:     `<mirror_base>/INDEX.zst.sig`
 //!   PACKAGE: `<mirror_base>/<name>-<version>-<arch>.jpkg`
 //!   (legacy) `<mirror_base>/<name>-<version>.jpkg`
+//!
+//! 6. **INDEX verification** ([`Repo::fetch_index`]), per mirror, in order:
+//!    `INDEX.zst` (at most 16 MiB) and `INDEX.zst.sig` (exactly 64 bytes)
+//!    come from the same mirror; the signature must verify against the
+//!    keyring; the INDEX is decompressed (at most 64 MiB) and parsed; its
+//!    `[meta] timestamp` is compared with the newest one recorded for any
+//!    mirror of the list in use ([`crate::index_state`]) and an older INDEX
+//!    is refused; only then is the cache replaced.  A mirror that fails any
+//!    step is skipped for the next one, whose INDEX is judged against the
+//!    same marks.  With `signature_policy = "require"` (the default)
+//!    an empty keyring is an error, not a reason to skip verification, and
+//!    a signed INDEX must carry a timestamp.
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -58,13 +69,19 @@ use serde::{Deserialize, Serialize};
 use crate::recipe::Index;
 use crate::sign::PublicKeySet;
 
-// Real fetch layer (Worker F):
-use crate::fetch::{download_via_mirrors, download_via_mirrors_to, FetchError};
+use crate::fetch::{
+    download_limited, download_via_mirrors_to_limited, join_mirror, FetchError, MAX_INDEX_BYTES,
+    MAX_INDEX_ZST_BYTES, MAX_PACKAGE_BYTES, MAX_SIGNATURE_BYTES,
+};
+use crate::index_state::{self, IndexState, Loaded, Verdict};
 
 #[cfg(not(test))]
 const INDEX_SIGNATURE_RETRY_DELAYS_MS: &[u64] = &[1_000, 2_000, 4_000, 8_000];
 #[cfg(test)]
 const INDEX_SIGNATURE_RETRY_DELAYS_MS: &[u64] = &[0, 0, 0, 0];
+
+/// Mirror used when neither `mirrors.conf` nor `repos.conf` exists.
+pub const DEFAULT_MIRROR: &str = "https://github.com/stormj-UH/jonerix/releases/download/packages";
 
 // ---------------------------------------------------------------------------
 // SignaturePolicy
@@ -120,6 +137,24 @@ pub enum RepoError {
         name: String,
         arch: String,
     },
+    /// Every mirror that answered offered an INDEX older than the newest
+    /// one already accepted from it.
+    IndexRollback {
+        mirror: String,
+        offered: String,
+        seen: String,
+        /// The mirror of the same list whose mark `seen` is (may be
+        /// `mirror` itself).
+        from: String,
+    },
+    /// Signatures are required and the signed INDEX has no usable
+    /// `[meta] timestamp`.
+    IndexTimestamp {
+        mirror: String,
+        reason: String,
+    },
+    /// A name, version or architecture failed [`crate::validate`].
+    Invalid(crate::validate::Invalid),
 }
 
 impl std::fmt::Display for RepoError {
@@ -137,6 +172,25 @@ impl std::fmt::Display for RepoError {
             RepoError::PackageNotFound { name, arch } => {
                 write!(f, "package not found: {name} ({arch})")
             }
+            RepoError::IndexRollback { mirror, offered, seen, from } => {
+                let source = if index_state::mirror_key(from) == index_state::mirror_key(mirror) {
+                    "this mirror".to_owned()
+                } else {
+                    format!("{from}, another mirror of the same list")
+                };
+                write!(
+                    f,
+                    "refusing the INDEX from {mirror}: it is dated {offered}, older than the one \
+                     already accepted from {source} ({seen}); a stale or replayed INDEX would hide \
+                     security updates (set JPKG_ALLOW_INDEX_ROLLBACK=1 to accept it on purpose)"
+                )
+            }
+            RepoError::IndexTimestamp { mirror, reason } => write!(
+                f,
+                "refusing the INDEX from {mirror}: {reason}; a signed INDEX must carry \
+                 [meta] timestamp = \"YYYY-MM-DDTHH:MM:SSZ\" so that an old one cannot be replayed"
+            ),
+            RepoError::Invalid(e) => write!(f, "{e}"),
         }
     }
 }
@@ -175,6 +229,12 @@ impl From<crate::recipe::RecipeError> for RepoError {
 impl From<std::io::Error> for RepoError {
     fn from(e: std::io::Error) -> Self {
         RepoError::Io(e)
+    }
+}
+
+impl From<crate::validate::Invalid> for RepoError {
+    fn from(e: crate::validate::Invalid) -> Self {
+        RepoError::Invalid(e)
     }
 }
 
@@ -238,39 +298,78 @@ pub struct Repo {
     pub cache_dir: PathBuf,
     /// Architecture string (e.g. "x86_64", "aarch64").
     pub arch: String,
-    /// Install-time per-package signature policy.  Defaults to `Warn` during
-    /// the Phase-0 rollout; the orchestrator will flip to `Require` later.
+    /// Signature policy from `etc/jpkg/repos.conf` (default `Require`).
+    /// Governs packages without a usable signature and what an empty
+    /// keyring means for the INDEX.
     pub signature_policy: SignaturePolicy,
+    /// Directory holding the per-mirror INDEX marks
+    /// ([`crate::index_state`]): `<root>/var/db/jpkg` for
+    /// [`Repo::from_rootfs`], the cache directory for [`Repo::new`].
+    pub state_dir: PathBuf,
+}
+
+/// Why one mirror's INDEX was not used.
+enum MirrorFailure {
+    /// Transport, size or decoding trouble: try the next mirror.
+    Unusable,
+    /// Signature missing or wrong: worth a retry (a release being replaced
+    /// serves a new INDEX.zst next to the old signature for a moment).
+    Signature,
+    /// Older than a mark of the mirror list: another mirror is still tried,
+    /// and judged against the same marks.
+    Rollback { offered: String, seen: String, from: String },
+    Timestamp(String),
+    /// Local trouble (cache or state not writable): no other mirror helps.
+    Fatal(RepoError),
 }
 
 impl Repo {
     // ── Constructors ───────────────────────────────────────────────────────
 
     /// Manually construct a Repo from in-memory config (used by tests and by
-    /// callers that want to inject a non-default arch).
+    /// callers that want to inject a non-default arch).  The INDEX marks are
+    /// kept in `cache_dir`; see [`Repo::with_state_dir`].
     pub fn new(mirrors: Vec<String>, keys: PublicKeySet, cache_dir: PathBuf, arch: String) -> Self {
         Self {
             mirrors,
             keys,
+            state_dir: cache_dir.clone(),
             cache_dir,
             arch,
             signature_policy: SignaturePolicy::default(),
         }
     }
 
+    /// Keep the per-mirror INDEX marks in `dir` instead.
+    pub fn with_state_dir(mut self, dir: PathBuf) -> Self {
+        self.state_dir = dir;
+        self
+    }
+
     /// Construct a Repo from on-disk config.  `rootfs` is the path prefix
     /// applied to all jpkg system paths (e.g. "/" in production, a tempdir in
     /// tests).
     ///
-    /// Reads mirrors from `rootfs/etc/jpkg/mirrors.conf`, falling back to the
-    /// legacy `rootfs/etc/jpkg/repos.conf` when needed.
-    /// Loads keys from `rootfs/etc/jpkg/keys/`.
-    /// Cache dir is `rootfs/var/cache/jpkg/`.
+    /// Mirrors: `JPKG_MIRROR` from the environment when set (one or more
+    /// URLs separated by white space; it replaces the configured list for
+    /// this run, which is how `jpkg conform` points at a release tag without
+    /// editing any file), else `rootfs/etc/jpkg/mirrors.conf`, else the
+    /// legacy `rootfs/etc/jpkg/repos.conf`, else [`DEFAULT_MIRROR`].
+    /// Keys: `rootfs/etc/jpkg/keys/`, or the host keyring when a `--root`
+    /// target has none ([`PublicKeySet::load_for_root`]).
+    /// Cache dir is `rootfs/var/cache/jpkg/`; the INDEX marks live in
+    /// `rootfs/var/db/jpkg/`.
     pub fn from_rootfs(rootfs: &Path, arch: &str) -> Result<Self, RepoError> {
+        crate::validate::arch(arch)?;
+
         // --- mirrors -------------------------------------------------------
         let mirrors_path = rootfs.join("etc/jpkg/mirrors.conf");
         let legacy_repos_path = rootfs.join("etc/jpkg/repos.conf");
-        let mirrors = if mirrors_path.exists() {
+        let env_mirrors = mirrors_from_env();
+        let mirrors = if !env_mirrors.is_empty() {
+            log::info!("JPKG_MIRROR is set: using {} instead of the configured mirrors", env_mirrors.join(" "));
+            env_mirrors
+        } else if mirrors_path.exists() {
             let text = std::fs::read_to_string(&mirrors_path)?;
             parse_mirrors_conf(&text)
         } else if legacy_repos_path.exists() {
@@ -278,12 +377,11 @@ impl Repo {
             parse_repos_conf(&text)
         } else {
             // Default mirror matches the C fallback in repo_config_load.
-            vec!["https://github.com/stormj-UH/jonerix/releases/download/packages".to_owned()]
+            vec![DEFAULT_MIRROR.to_owned()]
         };
 
         // --- keys ----------------------------------------------------------
-        let keys_dir = rootfs.join("etc/jpkg/keys");
-        let keys = PublicKeySet::load_dir(&keys_dir)?;
+        let keys = PublicKeySet::load_for_root(rootfs)?;
 
         // --- cache dir -----------------------------------------------------
         let cache_dir = rootfs.join("var/cache/jpkg");
@@ -292,7 +390,7 @@ impl Repo {
         // Read `signature_policy = "warn|require|ignore"` from
         // `etc/jpkg/repos.conf` if it exists.  Fall back to the enum default
         // (Require, since jpkg 2.2.0) when absent.
-        let signature_policy = read_signature_policy_from_conf(&rootfs.join("etc/jpkg/repos.conf"));
+        let signature_policy = signature_policy_for_root(rootfs);
 
         Ok(Self {
             mirrors,
@@ -300,6 +398,7 @@ impl Repo {
             cache_dir,
             arch: arch.to_owned(),
             signature_policy,
+            state_dir: rootfs.join("var/db/jpkg"),
         })
     }
 
@@ -308,15 +407,22 @@ impl Repo {
     /// Fetch, verify, parse and cache the INDEX.  A cache write failure is an
     /// error: this is what `jpkg update` and the mutating verbs use.
     pub fn fetch_index(&self) -> Result<Index, RepoError> {
+        self.fetch_index_with(CacheWrite::Required).map(|(index, _)| index)
+    }
+
+    /// [`Repo::fetch_index`], also returning the mirror that supplied the
+    /// INDEX (which is not the first one when that one failed or refused).
+    pub fn fetch_index_and_mirror(&self) -> Result<(Index, String), RepoError> {
         self.fetch_index_with(CacheWrite::Required)
     }
 
     /// Like [`Repo::fetch_index`], but failing to write `cache_dir/INDEX`
-    /// (typically: a non-root user and a root-owned `/var/cache/jpkg`) is
-    /// only logged.  The downloaded, signature-checked index is still
-    /// returned.  For read-only verbs such as `search` and `info`.
+    /// or the INDEX marks (typically: a non-root user and root-owned
+    /// directories) is only logged.  The downloaded, signature-checked index
+    /// is still returned, and still refused when it is older than a mark
+    /// that could be read.  For read-only verbs such as `search` and `info`.
     pub fn fetch_index_uncached_ok(&self) -> Result<Index, RepoError> {
-        self.fetch_index_with(CacheWrite::BestEffort)
+        self.fetch_index_with(CacheWrite::BestEffort).map(|(index, _)| index)
     }
 
     /// Index for read-only verbs: the cached INDEX when it is readable,
@@ -330,7 +436,7 @@ impl Repo {
         self.fetch_index_uncached_ok()
     }
 
-    fn fetch_index_with(&self, cache: CacheWrite) -> Result<Index, RepoError> {
+    fn fetch_index_with(&self, cache: CacheWrite) -> Result<(Index, String), RepoError> {
         for attempt in 0..=INDEX_SIGNATURE_RETRY_DELAYS_MS.len() {
             match self.fetch_index_once(cache) {
                 Ok(index) => return Ok(index),
@@ -355,14 +461,40 @@ impl Repo {
         Err(RepoError::SignatureRejected)
     }
 
-    /// Fetch INDEX.zst + INDEX.zst.sig from mirrors, verify sig (warn-and-proceed
-    /// when `keys.is_empty()` per audit § 3), decompress with `zstd::decode_all`,
-    /// parse TOML.  Caches the decompressed plaintext to `cache_dir/INDEX`
-    /// atomically (write to a tempfile, then rename).
-    fn fetch_index_once(&self, cache: CacheWrite) -> Result<Index, RepoError> {
+    /// One pass over the mirrors (module doc, invariant 6).  Every mirror's
+    /// INDEX is judged against the marks of the whole list
+    /// ([`index_state::judge`]), so trying the next mirror after a refusal
+    /// cannot let an older INDEX in.
+    fn fetch_index_once(&self, cache: CacheWrite) -> Result<(Index, String), RepoError> {
         if self.mirrors.is_empty() {
             return Err(RepoError::NoMirrors);
         }
+
+        // Fail closed before anything is fetched: with signatures required,
+        // an empty keyring (missing, emptied, or holding only damaged key
+        // files) is an error.  Only an explicit signature_policy of "warn"
+        // or "ignore" lets an INDEX through unverified.
+        let verify = if self.keys.is_empty() {
+            match self.signature_policy {
+                SignaturePolicy::Require => {
+                    let err = match self.keys.require_usable() {
+                        Err(e) => e,
+                        Ok(()) => crate::sign::SignError::NoKeys,
+                    };
+                    log::error!("{err}");
+                    return Err(RepoError::Sign(err));
+                }
+                SignaturePolicy::Warn | SignaturePolicy::Ignore => {
+                    log::warn!(
+                        "no public keys loaded and signature_policy is not \"require\": \
+                         the INDEX is NOT verified"
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
 
         if let Err(e) = std::fs::create_dir_all(&self.cache_dir) {
             if cache == CacheWrite::Required {
@@ -371,64 +503,226 @@ impl Repo {
             log::debug!("cannot create {}: {e}", self.cache_dir.display());
         }
 
-        // --- fetch INDEX.zst -----------------------------------------------
-        log::info!("fetching INDEX.zst from mirrors");
-        let compressed = download_via_mirrors(&self.mirrors, "INDEX.zst")?;
+        let allow_rollback = index_state::rollback_allowed_by_env();
+        let mut signature_failed = false;
+        let mut rollback: Option<RepoError> = None;
+        let mut bad_timestamp: Option<RepoError> = None;
+        for mirror in &self.mirrors {
+            match self.index_from_mirror(mirror, verify, cache, allow_rollback) {
+                Ok(index) => return Ok((index, mirror.clone())),
+                Err(MirrorFailure::Unusable) => {}
+                Err(MirrorFailure::Signature) => signature_failed = true,
+                Err(MirrorFailure::Rollback { offered, seen, from }) => {
+                    let e = RepoError::IndexRollback { mirror: mirror.clone(), offered, seen, from };
+                    log::error!("{e}");
+                    rollback.get_or_insert(e);
+                }
+                Err(MirrorFailure::Timestamp(reason)) => {
+                    let e = RepoError::IndexTimestamp { mirror: mirror.clone(), reason };
+                    log::error!("{e}");
+                    bad_timestamp.get_or_insert(e);
+                }
+                Err(MirrorFailure::Fatal(e)) => return Err(e),
+            }
+        }
+        if signature_failed {
+            return Err(RepoError::SignatureRejected);
+        }
+        if let Some(e) = rollback.or(bad_timestamp) {
+            return Err(e);
+        }
+        Err(RepoError::Fetch(FetchError::NoMirrors))
+    }
 
-        // --- fetch INDEX.zst.sig (best-effort) -----------------------------
-        let sig_bytes: Option<Vec<u8>> = match download_via_mirrors(&self.mirrors, "INDEX.zst.sig")
-        {
-            Ok(b) => Some(b),
+    /// Fetch, verify and (when fresh) cache the INDEX of one mirror.
+    fn index_from_mirror(
+        &self,
+        mirror: &str,
+        verify: bool,
+        cache: CacheWrite,
+        allow_rollback: bool,
+    ) -> Result<Index, MirrorFailure> {
+        // --- fetch INDEX.zst -----------------------------------------------
+        let index_url = join_mirror(mirror, "INDEX.zst");
+        log::info!("fetching {index_url}");
+        let compressed = match download_limited(&index_url, MAX_INDEX_ZST_BYTES) {
+            Ok(b) => b,
             Err(e) => {
-                log::warn!("failed to fetch INDEX.zst.sig: {e}");
+                log::warn!("mirror {index_url} failed: {e}");
+                return Err(MirrorFailure::Unusable);
+            }
+        };
+
+        // --- signature, from the same mirror -------------------------------
+        if verify {
+            let sig = match download_index_signature(mirror) {
+                Ok(b) => b,
+                Err(e) => {
+                    log::error!(
+                        "keys are configured but {} could not be fetched: {e}",
+                        join_mirror(mirror, "INDEX.zst.sig")
+                    );
+                    return Err(MirrorFailure::Signature);
+                }
+            };
+            // We verify the compressed bytes (that is what the C code does:
+            // it passes cdata/clen — the raw INDEX.zst — to sign_verify_detached).
+            match self.keys.verify_detached(&compressed, &sig) {
+                Ok(key_name) => log::info!("INDEX.zst signature verified (key: {key_name})"),
+                Err(e) => {
+                    log::error!("INDEX.zst signature verification failed for {mirror}: {e}");
+                    return Err(MirrorFailure::Signature);
+                }
+            }
+        }
+
+        // --- decompress and parse ------------------------------------------
+        let plain = match zstd_decompress(&compressed) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("mirror {index_url}: {e}");
+                return Err(MirrorFailure::Unusable);
+            }
+        };
+        let index = match std::str::from_utf8(&plain)
+            .map_err(|e| e.to_string())
+            .and_then(|text| Index::parse(text).map_err(|e| e.to_string()))
+        {
+            Ok(i) => i,
+            Err(e) => {
+                log::warn!("mirror {index_url}: INDEX does not parse: {e}");
+                return Err(MirrorFailure::Unusable);
+            }
+        };
+        log::debug!("parsed {} INDEX entries", index.entries.len());
+
+        // --- timestamp ------------------------------------------------------
+        let timestamp: Option<&str> = match index.timestamp.as_deref() {
+            Some(t) if index_state::parse_timestamp(t).is_some() => Some(t),
+            other => {
+                let reason = match other {
+                    Some(t) => format!("its [meta] timestamp {:?} is not in the form YYYY-MM-DDTHH:MM:SSZ", t),
+                    None => "it has no [meta] timestamp".to_owned(),
+                };
+                if self.signature_policy == SignaturePolicy::Require {
+                    return Err(MirrorFailure::Timestamp(reason));
+                }
+                log::warn!("INDEX from {mirror}: {reason}; it cannot be checked against an older one");
                 None
             }
         };
 
-        // --- verify signature ----------------------------------------------
-        if self.keys.is_empty() {
-            // Audit § 3: no keys configured → warn-and-proceed.
-            log::warn!("no public keys loaded; skipping INDEX signature verification");
-        } else if let Some(ref sig) = sig_bytes {
-            // We verify the compressed bytes (that is what the C code does:
-            // it passes cdata/clen — the raw INDEX.zst — to sign_verify_detached).
-            match self.keys.verify_detached(&compressed, sig) {
-                Ok(key_name) => {
-                    log::info!("INDEX.zst signature verified (key: {key_name})");
-                }
-                Err(e) => {
-                    log::error!("INDEX.zst signature verification failed: {e}");
-                    return Err(RepoError::SignatureRejected);
-                }
+        // --- freshness, state and cache, under the state lock ---------------
+        let required = cache == CacheWrite::Required;
+        let _lock = match index_state::lock(&self.state_dir) {
+            Ok(l) => Some(l),
+            Err(e) if required => {
+                return Err(MirrorFailure::Fatal(RepoError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("cannot lock the INDEX state in {}: {e}", self.state_dir.display()),
+                ))));
             }
-        } else {
-            // Keys are loaded but no sig file — treat as rejected.
-            log::error!("keys are configured but INDEX.zst.sig is absent");
-            return Err(RepoError::SignatureRejected);
+            Err(e) => {
+                log::debug!("cannot lock the INDEX state in {}: {e}", self.state_dir.display());
+                None
+            }
+        };
+        let (mut state, loaded) = IndexState::load(&self.state_dir);
+        if let Loaded::Corrupt(why) = &loaded {
+            let kept = if required { index_state::set_aside_corrupt(&self.state_dir) } else { None };
+            log::warn!(
+                "INDEX state {} is unusable ({why}): continuing with no record, so THIS update is \
+                 not protected against an older INDEX{}",
+                self.state_dir.join(index_state::STATE_FILE).display(),
+                match kept {
+                    Some(p) => format!("; the damaged file was moved to {}", p.display()),
+                    None => String::new(),
+                }
+            );
         }
 
-        // --- decompress ----------------------------------------------------
-        let plain = zstd_decompress(&compressed)?;
+        // Judged against the marks of every mirror of the list in use, not
+        // only this one: otherwise a refusal here would just move the fetch
+        // to a mirror with an older mark, or none.
+        let mut record = false;
+        let mut lower = false;
+        if let Some(ts) = timestamp {
+            match index_state::judge(&state, &self.mirrors, mirror, ts) {
+                Verdict::Advance => record = true,
+                Verdict::Same => {}
+                Verdict::Rollback { seen, from } if allow_rollback => {
+                    log::warn!(
+                        "JPKG_ALLOW_INDEX_ROLLBACK=1: accepting the INDEX from {mirror} dated {ts}, \
+                         older than the {seen} already accepted from {from}; the record of this \
+                         mirror list is lowered to it"
+                    );
+                    record = true;
+                    lower = true;
+                }
+                Verdict::Rollback { seen, from } => {
+                    return Err(MirrorFailure::Rollback { offered: ts.to_owned(), seen, from });
+                }
+            }
+            self.warn_if_stale(mirror, ts);
+        }
+
+        // Only a verified INDEX moves a mark: an unsigned timestamp is just
+        // a claim, and recording it would let anyone raise the mark.
+        if record && verify {
+            if let Some(ts) = timestamp {
+                if lower {
+                    state.lower(&self.mirrors, mirror, ts);
+                } else {
+                    state.set(mirror, ts);
+                }
+                if let Err(e) = state.save(&self.state_dir) {
+                    if required {
+                        return Err(MirrorFailure::Fatal(RepoError::Io(std::io::Error::new(
+                            e.kind(),
+                            format!("cannot record the INDEX state in {}: {e}", self.state_dir.display()),
+                        ))));
+                    }
+                    log::debug!("cannot record the INDEX state in {}: {e}", self.state_dir.display());
+                }
+            }
+        }
 
         // --- atomic cache write -------------------------------------------
         let index_path = self.cache_dir.join("INDEX");
         match atomic_write(&index_path, &plain) {
             Ok(()) => log::info!("INDEX cached to {}", index_path.display()),
-            Err(e) if cache == CacheWrite::BestEffort => {
+            Err(e) if !required => {
                 log::warn!(
                     "cannot cache INDEX at {} ({e}); using the fetched copy without caching",
                     index_path.display()
                 );
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(MirrorFailure::Fatal(e.into())),
         }
 
-        // --- parse TOML ----------------------------------------------------
-        let text = std::str::from_utf8(&plain)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let index = Index::parse(text)?;
-        log::debug!("parsed {} INDEX entries", index.entries.len());
         Ok(index)
+    }
+
+    /// Warn about an INDEX signed longer ago than the age limit.  Uses this
+    /// machine's clock, so it never refuses anything.
+    fn warn_if_stale(&self, mirror: &str, timestamp: &str) {
+        let limit = index_state::max_age_days();
+        if limit == 0 {
+            return;
+        }
+        match index_state::age_days(timestamp, index_state::now_epoch()) {
+            Some(days) if days > limit as i64 => log::warn!(
+                "the INDEX from {mirror} was signed {days} days ago ({timestamp}); a mirror that \
+                 stopped updating hides security fixes (expected for a pinned release tag; \
+                 JPKG_INDEX_MAX_AGE_DAYS changes the {limit}-day limit, 0 turns this off)"
+            ),
+            Some(days) if days < -1 => log::warn!(
+                "the INDEX from {mirror} is dated {timestamp}, {} days ahead of this machine's clock; \
+                 check the clock",
+                -days
+            ),
+            _ => {}
+        }
     }
 
     /// Read the cached decompressed INDEX from `cache_dir/INDEX` without
@@ -448,14 +742,29 @@ impl Repo {
     // ── Package download ───────────────────────────────────────────────────
 
     /// Fetch a single .jpkg file by package name into
+    /// `cache_dir/<name>-<version>-<arch>.jpkg`, with the general package
+    /// size limit.  See [`Repo::fetch_package_sized`].
+    pub fn fetch_package(&self, name: &str, version: &str) -> Result<PathBuf, RepoError> {
+        self.fetch_package_sized(name, version, 0)
+    }
+
+    /// Fetch a single .jpkg file by package name into
     /// `cache_dir/<name>-<version>-<arch>.jpkg`.
+    ///
+    /// `name`, `version` and the architecture must pass [`crate::validate`]:
+    /// they form the cache file name and the URL.  `size` is the size the
+    /// INDEX gives for the package; the download is refused once it runs
+    /// past it (0: unknown, the general package limit applies).
     ///
     /// On-mirror path: `<name>-<version>-<arch>.jpkg` (flat under the
     /// release asset URL — no arch sub-directory).  Falls back to the legacy
     /// `<name>-<version>.jpkg` name if the arch-qualified fetch fails.
     ///
     /// Returns the path of the downloaded file.
-    pub fn fetch_package(&self, name: &str, version: &str) -> Result<PathBuf, RepoError> {
+    pub fn fetch_package_sized(&self, name: &str, version: &str, size: u64) -> Result<PathBuf, RepoError> {
+        crate::validate::package_file_parts(name, version, &self.arch)?;
+        let limit = if size == 0 { MAX_PACKAGE_BYTES } else { size.min(MAX_PACKAGE_BYTES) };
+
         std::fs::create_dir_all(&self.cache_dir)?;
 
         // Current filename: name-version-arch.jpkg
@@ -484,7 +793,7 @@ impl Repo {
         }
 
         // Try arch-qualified name.
-        match download_via_mirrors_to(&self.mirrors, &filename, &dest) {
+        match download_via_mirrors_to_limited(&self.mirrors, &filename, &dest, limit) {
             Ok(()) => {
                 log::info!("downloaded {filename}");
                 return Ok(dest);
@@ -495,7 +804,7 @@ impl Repo {
         }
 
         // Legacy fallback: name-version.jpkg (pre-arch era).
-        download_via_mirrors_to(&self.mirrors, &legacy_name, &legacy_dest)?;
+        download_via_mirrors_to_limited(&self.mirrors, &legacy_name, &legacy_dest, limit)?;
         log::info!("downloaded legacy {legacy_name}");
         Ok(legacy_dest)
     }
@@ -505,6 +814,14 @@ impl Repo {
     /// Verify the sha256 of a downloaded .jpkg file against the INDEX entry.
     /// `expected_sha256` comes from `IndexEntry.sha256`.
     pub fn verify_package(jpkg_path: &Path, expected_sha256: &str) -> Result<(), RepoError> {
+        Self::read_verified(jpkg_path, expected_sha256).map(|_| ())
+    }
+
+    /// Read a downloaded .jpkg once and check its sha256 against the INDEX
+    /// entry.  Returns the bytes that were hashed: the caller opens,
+    /// signature-checks and extracts exactly these, so the file cannot be
+    /// swapped between the hash check and the extraction.
+    pub fn read_verified(jpkg_path: &Path, expected_sha256: &str) -> Result<Vec<u8>, RepoError> {
         use sha2::{Digest, Sha256};
 
         let data = std::fs::read(jpkg_path)?;
@@ -520,13 +837,38 @@ impl Repo {
                 ),
             )));
         }
-        Ok(())
+        Ok(data)
     }
+}
+
+/// Mirrors named by `JPKG_MIRROR` (white-space separated), empty when the
+/// variable is unset or blank.
+/// `INDEX.zst.sig` of `mirror`: an Ed25519 signature is 64 bytes, and the
+/// download stops past [`MAX_SIGNATURE_BYTES`].
+fn download_index_signature(mirror: &str) -> Result<Vec<u8>, FetchError> {
+    download_limited(&join_mirror(mirror, "INDEX.zst.sig"), MAX_SIGNATURE_BYTES)
+}
+
+fn mirrors_from_env() -> Vec<String> {
+    match std::env::var("JPKG_MIRROR") {
+        Ok(v) => parse_mirror_env(&v),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn parse_mirror_env(value: &str) -> Vec<String> {
+    value.split_whitespace().map(|m| m.to_owned()).collect()
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// The signature policy configured for `rootfs`: `signature_policy` in
+/// `<rootfs>/etc/jpkg/repos.conf`, else `Require`.
+pub fn signature_policy_for_root(rootfs: &Path) -> SignaturePolicy {
+    read_signature_policy_from_conf(&rootfs.join("etc/jpkg/repos.conf"))
+}
 
 /// Read `signature_policy = "warn|require|ignore"` from a repos.conf-style
 /// file.  Returns `SignaturePolicy::default()` (Require) when the file is absent,
@@ -556,16 +898,28 @@ fn read_signature_policy_from_conf(path: &Path) -> SignaturePolicy {
     SignaturePolicy::default()
 }
 
-/// Decompress zstd-compressed bytes.  Accepts plain-text input that lacks the
+/// Decompress a zstd-compressed INDEX, refusing more than
+/// [`MAX_INDEX_BYTES`] of output.  Accepts plain-text input that lacks the
 /// zstd magic (matches the C fallback at repo.c:381-453).
 fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>, RepoError> {
+    zstd_decompress_limited(data, MAX_INDEX_BYTES)
+}
+
+fn zstd_decompress_limited(data: &[u8], limit: u64) -> Result<Vec<u8>, RepoError> {
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
     if data.len() >= 4 && data[..4] == ZSTD_MAGIC {
         let mut out = Vec::new();
         zstd::stream::read::Decoder::new(Cursor::new(data))
             .map_err(RepoError::Zstd)?
+            .take(limit.saturating_add(1))
             .read_to_end(&mut out)
             .map_err(RepoError::Zstd)?;
+        if out.len() as u64 > limit {
+            return Err(RepoError::Zstd(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("INDEX decompresses to more than {limit} bytes"),
+            )));
+        }
         Ok(out)
     } else {
         // Plain-text INDEX (no zstd magic) — pass through as-is.
@@ -796,7 +1150,61 @@ mod tests {
         };
         let mut entries = BTreeMap::new();
         entries.insert(key, entry);
-        Index { entries }
+        Index { entries, timestamp: Some(TS_NEW.to_owned()) }
+    }
+
+    const TS_OLD: &str = "2026-10-21T20:41:15Z";
+    const TS_NEW: &str = "2026-12-18T09:00:00Z";
+
+    fn index_at(name: &str, version: &str, ts: Option<&str>) -> Index {
+        let mut index = minimal_index(name, "x86_64", version);
+        index.timestamp = ts.map(|t| t.to_owned());
+        index
+    }
+
+    fn compress(index: &Index) -> Vec<u8> {
+        zstd::encode_all(index.to_string().expect("serialise index").as_bytes(), 3).expect("zstd encode")
+    }
+
+    /// A keyring holding the public half of a fresh key.
+    fn keyring() -> (ed25519_dalek::SigningKey, TempDir, PublicKeySet) {
+        let sk = keygen();
+        let dir = TempDir::new().expect("tempdir");
+        write_public_key(&dir.path().join("test.pub"), &sk.verifying_key()).expect("write pub");
+        let keys = PublicKeySet::load_dir(dir.path()).expect("load_dir");
+        (sk, dir, keys)
+    }
+
+    type Routes = Arc<Mutex<std::collections::HashMap<String, Vec<(u16, Vec<u8>)>>>>;
+
+    /// Routes of a mirror that serves `index` signed with `sk`.
+    fn signed_routes(index: &Index, sk: &ed25519_dalek::SigningKey) -> Routes {
+        let routes: Routes = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        publish(&routes, index, sk);
+        routes
+    }
+
+    /// Replace what the mirror behind `routes` serves.
+    fn publish(routes: &Routes, index: &Index, sk: &ed25519_dalek::SigningKey) {
+        let compressed = compress(index);
+        let sig = sign_detached(sk, &compressed);
+        let mut r = routes.lock().expect("routes lock");
+        r.insert("/INDEX.zst".to_owned(), vec![(200, compressed)]);
+        r.insert("/INDEX.zst.sig".to_owned(), vec![(200, sig.to_vec())]);
+    }
+
+    fn url_of(srv: &FakeServer) -> String {
+        format!("http://127.0.0.1:{}", srv.addr.port())
+    }
+
+    fn repo_with(mirrors: Vec<String>, keys: PublicKeySet, dir: &TempDir) -> Repo {
+        Repo::new(mirrors, keys, dir.path().join("cache"), "x86_64".to_owned())
+            .with_state_dir(dir.path().join("db"))
+    }
+
+    fn mark_of(dir: &TempDir, mirror: &str) -> Option<String> {
+        let (state, _) = IndexState::load(&dir.path().join("db"));
+        state.mark(mirror).map(|m| m.to_owned())
     }
 
     // ── Test 1: parse_mirrors_conf ──────────────────────────────────────────
@@ -843,6 +1251,7 @@ url = "https://github.com/stormj-UH/jonerix/releases/download/v1.2.2"
 
     #[test]
     fn test_from_rootfs_uses_legacy_repos_conf() {
+        let _env = crate::test_env_lock();
         let dir = TempDir::new().expect("tempdir");
         let etc_jpkg = dir.path().join("etc/jpkg");
         std::fs::create_dir_all(etc_jpkg.join("keys")).expect("mkdir keys");
@@ -858,6 +1267,7 @@ url = "https://github.com/stormj-UH/jonerix/releases/download/v1.2.2"
 
     #[test]
     fn test_from_rootfs_prefers_mirrors_conf() {
+        let _env = crate::test_env_lock();
         let dir = TempDir::new().expect("tempdir");
         let etc_jpkg = dir.path().join("etc/jpkg");
         std::fs::create_dir_all(etc_jpkg.join("keys")).expect("mkdir keys");
@@ -876,7 +1286,8 @@ url = "https://github.com/stormj-UH/jonerix/releases/download/v1.2.2"
         assert_eq!(repo.mirrors, vec!["https://example.invalid/native"]);
     }
 
-    // ── Test 2: fetch_index — no sig file, keys empty → warn-and-accept ───
+    // ── Test 2: fetch_index — no sig file, keys empty: accepted only under
+    //    an explicit signature_policy of "warn" or "ignore" ────────────────
 
     #[test]
     fn test_fetch_index_no_sig_no_keys_warn_accept() {
@@ -895,21 +1306,36 @@ url = "https://github.com/stormj-UH/jonerix/releases/download/v1.2.2"
         let keys = PublicKeySet::load_dir(keys_dir.path()).expect("load_dir empty");
         assert!(keys.is_empty());
 
-        let repo = Repo::new(
+        let mut repo = Repo::new(
             vec![format!("http://127.0.0.1:{}", srv.addr.port())],
             keys,
             cache_dir.path().to_path_buf(),
             "x86_64".to_owned(),
         );
 
-        let result = repo.fetch_index();
+        // The default policy requires signatures: an empty keyring is an
+        // error, not a reason to skip the check.
+        let refused = repo.fetch_index();
         assert!(
-            result.is_ok(),
-            "warn-and-accept when no keys: {:?}",
-            result.err()
+            matches!(refused, Err(RepoError::Sign(crate::sign::SignError::EmptyKeyring { .. }))),
+            "empty keyring under the default policy must fail closed, got {:?}",
+            refused.as_ref().map(|_| ()).map_err(|e| e.to_string())
         );
-        let fetched = result.unwrap();
-        assert!(fetched.get("toybox", "x86_64").is_some());
+        assert!(!cache_dir.path().join("INDEX").exists(), "nothing may be cached");
+
+        for policy in [SignaturePolicy::Warn, SignaturePolicy::Ignore] {
+            repo.signature_policy = policy;
+            let result = repo.fetch_index();
+            assert!(
+                result.is_ok(),
+                "{policy:?}: accept when no keys: {:?}",
+                result.err().map(|e| e.to_string())
+            );
+            let fetched = result.unwrap();
+            assert!(fetched.get("toybox", "x86_64").is_some());
+            // An unverified INDEX never records a mark.
+            assert!(!cache_dir.path().join(index_state::STATE_FILE).exists());
+        }
     }
 
     // fetch_index — no sig file, keys loaded → SignatureRejected
@@ -1126,7 +1552,7 @@ url = "https://github.com/stormj-UH/jonerix/releases/download/v1.2.2"
         let mut good_routes: std::collections::HashMap<String, (u16, Vec<u8>)> =
             std::collections::HashMap::new();
         good_routes.insert("/INDEX.zst".to_owned(), (200, compressed));
-        // No .sig served → warn-and-accept (keys will be empty).
+        // No .sig served: accepted because the policy below is "warn".
         let good_srv = fake_http_server(Arc::new(good_routes));
 
         // Bad server: returns 404 for everything.
@@ -1139,7 +1565,7 @@ url = "https://github.com/stormj-UH/jonerix/releases/download/v1.2.2"
             .unwrap_or_else(|_| PublicKeySet::load_dir(cache_dir.path()).expect("load_dir"));
 
         // Put the bad mirror first.
-        let repo = Repo::new(
+        let mut repo = Repo::new(
             vec![
                 format!("http://127.0.0.1:{}", bad_srv.addr.port()),
                 format!("http://127.0.0.1:{}", good_srv.addr.port()),
@@ -1148,6 +1574,7 @@ url = "https://github.com/stormj-UH/jonerix/releases/download/v1.2.2"
             cache_dir.path().to_path_buf(),
             "x86_64".to_owned(),
         );
+        repo.signature_policy = SignaturePolicy::Warn;
 
         let result = repo.fetch_index();
         assert!(
@@ -1178,12 +1605,15 @@ url = "https://github.com/stormj-UH/jonerix/releases/download/v1.2.2"
     fn repo_for(srv: &FakeServer, cache_dir: PathBuf) -> Repo {
         let keys_dir = TempDir::new().expect("tempdir");
         let keys = PublicKeySet::load_dir(keys_dir.path()).expect("load_dir empty");
-        Repo::new(
+        let mut repo = Repo::new(
             vec![format!("http://127.0.0.1:{}", srv.addr.port())],
             keys,
             cache_dir,
             "x86_64".to_owned(),
-        )
+        );
+        // These tests are about the cache, not about signatures.
+        repo.signature_policy = SignaturePolicy::Warn;
+        repo
     }
 
     #[test]
@@ -1219,5 +1649,514 @@ url = "https://github.com/stormj-UH/jonerix/releases/download/v1.2.2"
             .load_index_for_query()
             .expect("read-only verbs must still get the verified index");
         assert!(idx.get("toybox", "x86_64").is_some());
+    }
+
+    // ── 2.2.14: keyring fails closed ──────────────────────────────────────────
+
+    #[test]
+    fn empty_keyring_fails_closed_before_any_request() {
+        // Nothing listens on this mirror: a transport error would mean the
+        // fetch was attempted.  The keyring error must come first.
+        let dir = TempDir::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let keys = PublicKeySet::load_dir(&dir.path().join("keys")).unwrap();
+        let repo = repo_with(vec![format!("http://127.0.0.1:{port}")], keys, &dir);
+        let err = repo.fetch_index().err().expect("must fail");
+        assert!(matches!(err, RepoError::Sign(crate::sign::SignError::EmptyKeyring { .. })), "{err}");
+        // The advice must name recoveries that work with no key: `jpkg
+        // install jonerix-keys` is refused by this same check.
+        let text = err.to_string();
+        assert!(text.contains("jpkg-local install <file>"), "the message names the fix: {text}");
+        assert!(text.contains("config/defaults/etc/jpkg/keys/jonerix.pub"), "{text}");
+        assert!(text.contains("Recovering an empty keyring"), "{text}");
+        // The read-only path is no different.
+        let err = repo.fetch_index_uncached_ok().err().expect("must fail");
+        assert!(matches!(err, RepoError::Sign(_)), "{err}");
+    }
+
+    #[test]
+    fn keyring_with_only_damaged_keys_fails_closed_and_names_them() {
+        // Audit PoC 7: one truncated *.pub used to disable verification.
+        let dir = TempDir::new().unwrap();
+        let keys_dir = dir.path().join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        std::fs::write(keys_dir.join("jonerix.pub"), b"short").unwrap();
+        let keys = PublicKeySet::load_dir(&keys_dir).unwrap();
+        assert!(keys.is_empty());
+
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/INDEX.zst".to_owned(), (200, compress(&index_at("evil", "9.9", Some(TS_NEW)))));
+        let srv = fake_http_server(Arc::new(routes));
+        let repo = repo_with(vec![url_of(&srv)], keys, &dir);
+        let err = repo.fetch_index().err().expect("unsigned INDEX must be refused");
+        let text = err.to_string();
+        assert!(matches!(err, RepoError::Sign(crate::sign::SignError::EmptyKeyring { .. })), "{text}");
+        assert!(text.contains("jonerix.pub"), "the skipped key file is named: {text}");
+        assert!(!dir.path().join("cache/INDEX").exists());
+    }
+
+    #[test]
+    fn from_rootfs_reports_an_unreadable_keyring() {
+        let _env = crate::test_env_lock();
+        // A keys path that is a file cannot be listed: that is an error at
+        // construction, never an empty keyring.
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("etc/jpkg")).unwrap();
+        std::fs::write(dir.path().join("etc/jpkg/keys"), b"not a directory").unwrap();
+        assert!(matches!(Repo::from_rootfs(dir.path(), "x86_64"), Err(RepoError::Sign(_))));
+    }
+
+    // ── 2.2.14: INDEX freshness ───────────────────────────────────────────────
+
+    #[test]
+    fn signed_index_without_timestamp_is_refused_when_signatures_are_required() {
+        let (sk, _kd, keys) = keyring();
+        let routes = signed_routes(&index_at("musl", "1.2.5", None), &sk);
+        let srv = fake_http_server_sequences(Arc::clone(&routes));
+        let dir = TempDir::new().unwrap();
+        let mut repo = repo_with(vec![url_of(&srv)], keys, &dir);
+        let err = repo.fetch_index().err().expect("no timestamp");
+        assert!(matches!(err, RepoError::IndexTimestamp { .. }), "{err}");
+        assert!(!dir.path().join("cache/INDEX").exists());
+
+        // A malformed one is no better.
+        publish(&routes, &index_at("musl", "1.2.5", Some("yesterday")), &sk);
+        let err = repo.fetch_index().err().expect("bad timestamp");
+        assert!(matches!(err, RepoError::IndexTimestamp { .. }), "{err}");
+
+        // signature_policy = "warn" keeps reading such an INDEX (and still
+        // verifies it); it just cannot be compared.
+        repo.signature_policy = SignaturePolicy::Warn;
+        repo.fetch_index().expect("warn policy accepts an undated INDEX");
+        assert_eq!(mark_of(&dir, &url_of(&srv)), None);
+    }
+
+    #[test]
+    fn older_signed_index_is_refused_and_the_newer_cache_is_kept() {
+        // Audit PoC 6: a validly signed but older INDEX replayed.
+        let (sk, _kd, keys) = keyring();
+        let routes = signed_routes(&index_at("openssl-like", "2.0", Some(TS_NEW)), &sk);
+        let srv = fake_http_server_sequences(Arc::clone(&routes));
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(vec![url_of(&srv)], keys, &dir);
+
+        let first = repo.fetch_index().expect("fresh root accepts the first INDEX");
+        assert_eq!(first.get("openssl-like", "x86_64").unwrap().version, "2.0");
+        assert_eq!(mark_of(&dir, &url_of(&srv)).as_deref(), Some(TS_NEW));
+
+        publish(&routes, &index_at("openssl-like", "1.0", Some(TS_OLD)), &sk);
+        let err = repo.fetch_index().err().expect("the replay must be refused");
+        match &err {
+            RepoError::IndexRollback { offered, seen, .. } => {
+                assert_eq!(offered, TS_OLD);
+                assert_eq!(seen, TS_NEW);
+            }
+            other => panic!("expected IndexRollback, got {other}"),
+        }
+        assert!(err.to_string().contains("JPKG_ALLOW_INDEX_ROLLBACK"));
+        // Cache and mark are those of the newer INDEX.
+        let cached = repo.load_cached_index().unwrap().unwrap();
+        assert_eq!(cached.get("openssl-like", "x86_64").unwrap().version, "2.0");
+        assert_eq!(mark_of(&dir, &url_of(&srv)).as_deref(), Some(TS_NEW));
+        // The read-only path refuses it too.
+        assert!(matches!(repo.fetch_index_uncached_ok(), Err(RepoError::IndexRollback { .. })));
+
+        // The same INDEX again, and a newer one, are fine.
+        publish(&routes, &index_at("openssl-like", "2.0", Some(TS_NEW)), &sk);
+        repo.fetch_index().expect("same timestamp is accepted");
+        publish(&routes, &index_at("openssl-like", "2.1", Some("2026-12-19T00:00:00Z")), &sk);
+        repo.fetch_index().expect("newer timestamp is accepted");
+        assert_eq!(mark_of(&dir, &url_of(&srv)).as_deref(), Some("2026-12-19T00:00:00Z"));
+    }
+
+    #[test]
+    fn rollback_override_accepts_the_older_index_and_lowers_the_mark() {
+        let (sk, _kd, keys) = keyring();
+        let routes = signed_routes(&index_at("pkg", "2.0", Some(TS_NEW)), &sk);
+        let srv = fake_http_server_sequences(Arc::clone(&routes));
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(vec![url_of(&srv)], keys, &dir);
+        repo.fetch_index().unwrap();
+        publish(&routes, &index_at("pkg", "1.0", Some(TS_OLD)), &sk);
+
+        // What JPKG_ALLOW_INDEX_ROLLBACK=1 turns on.
+        std::fs::create_dir_all(&repo.cache_dir).unwrap();
+        let index = repo
+            .index_from_mirror(&url_of(&srv), true, CacheWrite::Required, true)
+            .ok()
+            .expect("override accepts the older INDEX");
+        assert_eq!(index.get("pkg", "x86_64").unwrap().version, "1.0");
+        assert_eq!(mark_of(&dir, &url_of(&srv)).as_deref(), Some(TS_OLD));
+    }
+
+    #[test]
+    fn stale_mirror_is_skipped_for_the_next_one() {
+        let (sk, _kd, keys) = keyring();
+        let a_routes = signed_routes(&index_at("pkg", "2.0", Some(TS_NEW)), &sk);
+        let a = fake_http_server_sequences(Arc::clone(&a_routes));
+        let b_routes = signed_routes(&index_at("pkg", "2.0", Some(TS_NEW)), &sk);
+        let b = fake_http_server_sequences(Arc::clone(&b_routes));
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(vec![url_of(&a), url_of(&b)], keys, &dir);
+        repo.fetch_index().unwrap();
+        assert_eq!(mark_of(&dir, &url_of(&a)).as_deref(), Some(TS_NEW));
+
+        // Mirror A is rolled back; B moves on.
+        publish(&a_routes, &index_at("pkg", "1.0", Some(TS_OLD)), &sk);
+        publish(&b_routes, &index_at("pkg", "3.0", Some("2026-12-20T00:00:00Z")), &sk);
+        let index = repo.fetch_index().expect("the second mirror answers");
+        assert_eq!(index.get("pkg", "x86_64").unwrap().version, "3.0");
+        assert_eq!(mark_of(&dir, &url_of(&a)).as_deref(), Some(TS_NEW));
+        assert_eq!(mark_of(&dir, &url_of(&b)).as_deref(), Some("2026-12-20T00:00:00Z"));
+    }
+
+    /// Stop serving anything from the mirror behind `routes` (every request
+    /// gets a 404).
+    fn take_down(routes: &Routes) {
+        routes.lock().expect("routes lock").clear();
+    }
+
+    #[test]
+    fn a_failed_primary_does_not_let_an_older_index_in_through_a_secondary() {
+        // Review finding A1: the host accepted a December INDEX from A; A then
+        // stops answering and B, never used, serves a validly signed January
+        // INDEX.  B is judged against A's mark, because both are mirrors of
+        // the same list.
+        let (sk, _kd, keys) = keyring();
+        let a_routes = signed_routes(&index_at("pkg", "2.0", Some(TS_NEW)), &sk);
+        let a = fake_http_server_sequences(Arc::clone(&a_routes));
+        let b_routes = signed_routes(&index_at("pkg", "1.0", Some(TS_OLD)), &sk);
+        let b = fake_http_server_sequences(Arc::clone(&b_routes));
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(vec![url_of(&a), url_of(&b)], keys, &dir);
+        let (_, from) = repo.fetch_index_and_mirror().unwrap();
+        assert_eq!(from, url_of(&a));
+
+        take_down(&a_routes);
+        let err = repo.fetch_index().err().expect("the older INDEX from B must be refused");
+        match &err {
+            RepoError::IndexRollback { mirror, offered, seen, from } => {
+                assert_eq!(mirror, &url_of(&b));
+                assert_eq!(offered, TS_OLD);
+                assert_eq!(seen, TS_NEW);
+                assert_eq!(from, &url_of(&a));
+            }
+            other => panic!("expected IndexRollback, got {other}"),
+        }
+        assert!(err.to_string().contains("another mirror of the same list"), "{err}");
+        let cached = repo.load_cached_index().unwrap().unwrap();
+        assert_eq!(cached.get("pkg", "x86_64").unwrap().version, "2.0");
+        assert_eq!(mark_of(&dir, &url_of(&b)), None, "a refused INDEX records nothing");
+        assert!(matches!(repo.fetch_index_uncached_ok(), Err(RepoError::IndexRollback { .. })));
+
+        // B catching up is accepted, and the supplier is reported as B.
+        publish(&b_routes, &index_at("pkg", "2.0", Some(TS_NEW)), &sk);
+        let (index, from) = repo.fetch_index_and_mirror().expect("B at the same INDEX");
+        assert_eq!(index.get("pkg", "x86_64").unwrap().version, "2.0");
+        assert_eq!(from, url_of(&b));
+        assert_eq!(mark_of(&dir, &url_of(&b)).as_deref(), Some(TS_NEW));
+    }
+
+    #[test]
+    fn a_refusal_on_one_mirror_does_not_fall_through_to_an_unmarked_one() {
+        // Review finding A2: A replays the old INDEX (refused) and B serves the
+        // same old INDEX; trying B must not change the answer.
+        let (sk, _kd, keys) = keyring();
+        let a_routes = signed_routes(&index_at("pkg", "2.0", Some(TS_NEW)), &sk);
+        let a = fake_http_server_sequences(Arc::clone(&a_routes));
+        let b_routes: Routes = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let b = fake_http_server_sequences(Arc::clone(&b_routes));
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(vec![url_of(&a), url_of(&b)], keys, &dir);
+        repo.fetch_index().unwrap();
+
+        let old = index_at("pkg", "1.0", Some(TS_OLD));
+        publish(&a_routes, &old, &sk);
+        publish(&b_routes, &old, &sk);
+        let err = repo.fetch_index().err().expect("refused on both mirrors");
+        match &err {
+            // The first refusal is reported: A's own mark.
+            RepoError::IndexRollback { mirror, from, .. } => {
+                assert_eq!(mirror, &url_of(&a));
+                assert_eq!(from, &url_of(&a));
+            }
+            other => panic!("expected IndexRollback, got {other}"),
+        }
+        assert_eq!(repo.load_cached_index().unwrap().unwrap().get("pkg", "x86_64").unwrap().version, "2.0");
+        assert_eq!(mark_of(&dir, &url_of(&b)), None);
+    }
+
+    #[test]
+    fn rollback_override_lowers_every_mark_of_the_list() {
+        let (sk, _kd, keys) = keyring();
+        let a_routes = signed_routes(&index_at("pkg", "2.0", Some(TS_NEW)), &sk);
+        let a = fake_http_server_sequences(Arc::clone(&a_routes));
+        let b_routes = signed_routes(&index_at("pkg", "1.0", Some(TS_OLD)), &sk);
+        let b = fake_http_server_sequences(Arc::clone(&b_routes));
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(vec![url_of(&a), url_of(&b)], keys, &dir);
+        repo.fetch_index().unwrap();
+        take_down(&a_routes);
+
+        let index = repo
+            .index_from_mirror(&url_of(&b), true, CacheWrite::Required, true)
+            .ok()
+            .expect("override accepts the older INDEX");
+        assert_eq!(index.get("pkg", "x86_64").unwrap().version, "1.0");
+        assert_eq!(mark_of(&dir, &url_of(&a)).as_deref(), Some(TS_OLD));
+        assert_eq!(mark_of(&dir, &url_of(&b)).as_deref(), Some(TS_OLD));
+        // The next run accepts the same INDEX without the override.
+        repo.fetch_index().expect("same INDEX after the override");
+    }
+
+    #[test]
+    fn a_pinned_tag_neither_holds_back_nor_is_held_back_by_the_configured_list() {
+        // jpkg conform pins a release tag with JPKG_MIRROR; the tag's INDEX is
+        // regenerated after the rolling one, so its mark is newer.  The
+        // configured list does not look at it, and the pin does not look at
+        // the list's marks.
+        let (sk, _kd, keys) = keyring();
+        let rolling = fake_http_server_sequences(signed_routes(&index_at("pkg", "2.0", Some(TS_OLD)), &sk));
+        let tag = fake_http_server_sequences(signed_routes(&index_at("pkg", "2.0", Some(TS_NEW)), &sk));
+        let dir = TempDir::new().unwrap();
+        let pinned = repo_with(vec![url_of(&tag)], keys.clone(), &dir);
+        pinned.fetch_index().unwrap();
+        let configured = repo_with(vec![url_of(&rolling)], keys.clone(), &dir);
+        configured.fetch_index().expect("an older rolling INDEX than the pinned tag's is fine");
+        assert_eq!(mark_of(&dir, &url_of(&rolling)).as_deref(), Some(TS_OLD));
+        assert_eq!(mark_of(&dir, &url_of(&tag)).as_deref(), Some(TS_NEW));
+    }
+
+    #[test]
+    fn marks_are_per_mirror_url() {
+        // A root moved to another mirror list, and a release tag pinned with
+        // JPKG_MIRROR: each list compares only its own URLs' marks, so an
+        // older INDEX from a URL of a list never used before is accepted.
+        let (sk, _kd, keys) = keyring();
+        let rolling = fake_http_server_sequences(signed_routes(&index_at("pkg", "2.0", Some(TS_NEW)), &sk));
+        let tag = fake_http_server_sequences(signed_routes(&index_at("pkg", "1.0", Some(TS_OLD)), &sk));
+        let dir = TempDir::new().unwrap();
+
+        let repo = repo_with(vec![url_of(&rolling)], keys.clone(), &dir);
+        repo.fetch_index().unwrap();
+
+        let pinned = repo_with(vec![url_of(&tag)], keys.clone(), &dir);
+        let index = pinned.fetch_index().expect("a mirror seen for the first time has no mark");
+        assert_eq!(index.get("pkg", "x86_64").unwrap().version, "1.0");
+        assert_eq!(mark_of(&dir, &url_of(&tag)).as_deref(), Some(TS_OLD));
+        assert_eq!(mark_of(&dir, &url_of(&rolling)).as_deref(), Some(TS_NEW));
+
+        // Back on the rolling mirror nothing was lost.
+        repo.fetch_index().expect("rolling mirror still at its mark");
+
+        // A trailing slash is the same mirror.
+        let slash = repo_with(vec![format!("{}/", url_of(&rolling))], keys, &dir);
+        slash.fetch_index().unwrap();
+        let (state, _) = IndexState::load(&dir.path().join("db"));
+        assert_eq!(state.len(), 2, "{state:?}");
+    }
+
+    #[test]
+    fn clock_is_never_a_reason_to_refuse() {
+        // An INDEX from years ago on a fresh root (pinned old release, or a
+        // machine whose clock is far ahead) and one dated in the future (a
+        // machine whose clock is behind) are both accepted: the age check
+        // only warns.
+        let (sk, _kd, keys) = keyring();
+        for ts in ["2021-01-01T00:00:00Z", "2099-01-01T00:00:00Z"] {
+            let srv = fake_http_server_sequences(signed_routes(&index_at("pkg", "1.0", Some(ts)), &sk));
+            let dir = TempDir::new().unwrap();
+            let repo = repo_with(vec![url_of(&srv)], keys.clone(), &dir);
+            repo.fetch_index().unwrap_or_else(|e| panic!("{ts}: {e}"));
+            assert_eq!(mark_of(&dir, &url_of(&srv)).as_deref(), Some(ts));
+        }
+    }
+
+    #[test]
+    fn corrupt_state_file_does_not_block_updates() {
+        let (sk, _kd, keys) = keyring();
+        let srv = fake_http_server_sequences(signed_routes(&index_at("pkg", "2.0", Some(TS_NEW)), &sk));
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("db");
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(db.join(index_state::STATE_FILE), b"\xff\xfe not toml [[[").unwrap();
+
+        let repo = repo_with(vec![url_of(&srv)], keys, &dir);
+        repo.fetch_index().expect("a damaged state file must not stop jpkg update");
+        // The damaged file is kept for inspection and a good one replaces it.
+        assert!(db.join(index_state::CORRUPT_FILE).exists());
+        assert_eq!(mark_of(&dir, &url_of(&srv)).as_deref(), Some(TS_NEW));
+    }
+
+    #[test]
+    fn concurrent_updates_leave_a_valid_state() {
+        let (sk, _kd, keys) = keyring();
+        let index = index_at("pkg", "2.0", Some(TS_NEW));
+        let compressed = compress(&index);
+        let sig = sign_detached(&sk, &compressed).to_vec();
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/INDEX.zst".to_owned(), (200, compressed));
+        routes.insert("/INDEX.zst.sig".to_owned(), (200, sig));
+        let srv = fake_http_server(Arc::new(routes));
+        let dir = TempDir::new().unwrap();
+        let url = url_of(&srv);
+
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let repo = repo_with(vec![url.clone()], keys.clone(), &dir);
+            handles.push(thread::spawn(move || repo.fetch_index().map(|_| ()).map_err(|e| e.to_string())));
+        }
+        for h in handles {
+            h.join().unwrap().expect("every concurrent update of the same INDEX succeeds");
+        }
+        assert_eq!(mark_of(&dir, &url).as_deref(), Some(TS_NEW));
+        let cached = repo_with(vec![], keys, &dir).load_cached_index().unwrap().unwrap();
+        assert_eq!(cached.timestamp.as_deref(), Some(TS_NEW));
+    }
+
+    #[test]
+    fn signature_comes_from_the_mirror_that_served_the_index() {
+        // Mirror A serves an INDEX with no signature; mirror B serves
+        // another one with its signature.  A's INDEX must never be paired
+        // with B's signature, and B's INDEX is what is returned.
+        let (sk, _kd, keys) = keyring();
+        let mut a_routes = std::collections::HashMap::new();
+        a_routes.insert("/INDEX.zst".to_owned(), (200, compress(&index_at("from-a", "1.0", Some(TS_NEW)))));
+        let a = fake_http_server(Arc::new(a_routes));
+        let b = fake_http_server_sequences(signed_routes(&index_at("from-b", "1.0", Some(TS_NEW)), &sk));
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(vec![url_of(&a), url_of(&b)], keys, &dir);
+        let index = repo.fetch_index().expect("mirror B verifies");
+        assert!(index.get("from-b", "x86_64").is_some());
+        assert!(index.get("from-a", "x86_64").is_none());
+        assert_eq!(mark_of(&dir, &url_of(&a)), None);
+    }
+
+    // ── 2.2.14: size limits ───────────────────────────────────────────────────
+
+    #[test]
+    fn oversized_signature_is_a_signature_failure() {
+        let (sk, _kd, keys) = keyring();
+        let index = index_at("pkg", "1.0", Some(TS_NEW));
+        let compressed = compress(&index);
+        let mut sig = sign_detached(&sk, &compressed).to_vec();
+        sig.extend_from_slice(&[0u8; 4096]);
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/INDEX.zst".to_owned(), (200, compressed));
+        routes.insert("/INDEX.zst.sig".to_owned(), (200, sig));
+        let srv = fake_http_server(Arc::new(routes));
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(vec![url_of(&srv)], keys, &dir);
+        std::fs::create_dir_all(&repo.cache_dir).unwrap();
+        assert!(matches!(
+            repo.index_from_mirror(&url_of(&srv), true, CacheWrite::Required, false),
+            Err(MirrorFailure::Signature)
+        ));
+    }
+
+    #[test]
+    fn the_signature_download_stops_at_64_bytes() {
+        // Review finding: a signature limit raised to megabytes went
+        // unnoticed, because an oversized signature fails verification
+        // anyway.  The download itself must stop.
+        assert_eq!(MAX_SIGNATURE_BYTES, 64);
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/a/INDEX.zst.sig".to_owned(), (200, vec![7u8; 64]));
+        routes.insert("/b/INDEX.zst.sig".to_owned(), (200, vec![7u8; 65]));
+        let srv = fake_http_server(Arc::new(routes));
+        let base = url_of(&srv);
+        assert_eq!(download_index_signature(&format!("{base}/a")).unwrap().len(), 64);
+        match download_index_signature(&format!("{base}/b")) {
+            Err(FetchError::TooLarge { limit, .. }) => assert_eq!(limit, 64),
+            other => panic!("a 65-byte signature must be cut off: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn index_decompression_is_bounded() {
+        let big = vec![b'#'; 1 << 20];
+        let compressed = zstd::encode_all(&big[..], 3).unwrap();
+        assert!(compressed.len() < 4096, "a megabyte of one byte compresses to almost nothing");
+        assert!(zstd_decompress_limited(&compressed, 1 << 20).is_ok());
+        let err = zstd_decompress_limited(&compressed, (1 << 20) - 1).err().expect("over the limit");
+        assert!(err.to_string().contains("more than"), "{err}");
+    }
+
+    // ── 2.2.14: names that become paths ───────────────────────────────────────
+
+    #[test]
+    fn fetch_package_refuses_strings_that_change_the_path() {
+        let _env = crate::test_env_lock();
+        // Audit PoC 8.
+        let dir = TempDir::new().unwrap();
+        let cache = dir.path().join("a/b/c/cache");
+        let repo = Repo::new(
+            vec!["http://127.0.0.1:9".to_owned()],
+            PublicKeySet::empty(),
+            cache.clone(),
+            "x86_64".to_owned(),
+        );
+        for (name, version) in [
+            ("foo", "x/../../../ESCAPED/evil"),
+            ("../../../ESCAPED", "1.0"),
+            ("foo", "1.0/../../x"),
+            ("", "1.0"),
+            ("foo", ""),
+        ] {
+            let err = repo.fetch_package(name, version).err().expect("must be refused");
+            assert!(matches!(err, RepoError::Invalid(_)), "{name:?} {version:?}: {err}");
+        }
+        assert!(!dir.path().join("a/ESCAPED").exists());
+        assert!(!cache.exists(), "refused before the cache directory is touched");
+
+        let bad_arch = Repo::new(vec![], PublicKeySet::empty(), cache, "../x".to_owned());
+        assert!(matches!(bad_arch.fetch_package("foo", "1.0"), Err(RepoError::Invalid(_))));
+        assert!(matches!(Repo::from_rootfs(dir.path(), "x86/../.."), Err(RepoError::Invalid(_))));
+    }
+
+    #[test]
+    fn package_download_stops_at_the_size_the_index_gives() {
+        let body = vec![7u8; 4096];
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/pkg-1.0-x86_64.jpkg".to_owned(), (200, body.clone()));
+        let srv = fake_http_server(Arc::new(routes));
+        let dir = TempDir::new().unwrap();
+        let repo = repo_with(vec![url_of(&srv)], PublicKeySet::empty(), &dir);
+
+        // The size error is logged per mirror; the caller sees that no
+        // mirror delivered the package.
+        assert!(repo.fetch_package_sized("pkg", "1.0", 4095).is_err(), "larger than announced");
+        let leftovers: Vec<_> = std::fs::read_dir(&repo.cache_dir).unwrap().flatten().collect();
+        assert!(leftovers.is_empty(), "no partial file is left: {leftovers:?}");
+
+        let path = repo.fetch_package_sized("pkg", "1.0", 4096).expect("exact size");
+        assert_eq!(std::fs::read(path).unwrap(), body);
+    }
+
+    // ── 2.2.14: JPKG_MIRROR ───────────────────────────────────────────────────
+
+    #[test]
+    fn mirror_override_replaces_the_configured_list() {
+        let _env = crate::test_env_lock();
+        assert!(parse_mirror_env("").is_empty());
+        assert!(parse_mirror_env("  \n").is_empty());
+        assert_eq!(
+            parse_mirror_env(" https://a.example/x \t https://b.example/y\n"),
+            vec!["https://a.example/x", "https://b.example/y"]
+        );
+
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("etc/jpkg/keys")).unwrap();
+        std::fs::write(dir.path().join("etc/jpkg/mirrors.conf"), "https://example.invalid/configured\n").unwrap();
+        std::env::set_var("JPKG_MIRROR", "https://example.invalid/v1.2.5");
+        let repo = Repo::from_rootfs(dir.path(), "aarch64");
+        std::env::remove_var("JPKG_MIRROR");
+        assert_eq!(repo.expect("repo").mirrors, vec!["https://example.invalid/v1.2.5"]);
+        // The file was not touched and is what the next run uses.
+        let repo = Repo::from_rootfs(dir.path(), "aarch64").expect("repo");
+        assert_eq!(repo.mirrors, vec!["https://example.invalid/configured"]);
+        assert_eq!(repo.state_dir, dir.path().join("var/db/jpkg"));
     }
 }

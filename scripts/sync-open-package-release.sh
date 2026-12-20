@@ -7,8 +7,7 @@
 #
 # When no active state asset exists this script is a no-op. When a tag is open,
 # the selected package assets are uploaded to that tag, then the tag's INDEX is
-# regenerated, stale superseded package assets are deleted, and INDEX.zst is
-# signed.
+# regenerated and signed. Retire old packages only after the upload succeeds.
 
 set -eu
 
@@ -95,26 +94,24 @@ fi
 
 active_dir="$tmp/active"
 mkdir -p "$active_dir"
+# Opening without a seed is valid. A failed fetch of a nonempty release
+# must never turn into a signed empty or partial index.
+assets=$(gh release view "$active_tag" --repo "$repo" --json assets \
+    --jq '.assets[] | select(.name | endswith(".jpkg")) | .name')
+if [ -z "$assets" ]; then
+    echo "Open release $active_tag has no packages to index yet."
+    exit 0
+fi
 gh release download "$active_tag" \
     --repo "$repo" \
     --pattern "*.jpkg" \
-    --dir "$active_dir" >/dev/null 2>&1 || true
+    --dir "$active_dir"
 
 PKG_DIR="$active_dir" \
 OUT_INDEX="$active_dir/INDEX" \
 STALE_LIST="$active_dir/.stale-assets" \
 RECIPES_ROOT="$recipes_root" \
     "$workspace/scripts/gen-index.sh"
-
-if [ -s "$active_dir/.stale-assets" ]; then
-    while read -r asset; do
-        [ -n "$asset" ] || continue
-        for stale_asset in "$asset" "$asset.sig"; do
-            echo "Deleting stale asset from $active_tag: $stale_asset"
-            gh release delete-asset "$active_tag" "$stale_asset" --yes --repo "$repo" || true
-        done
-    done < "$active_dir/.stale-assets"
-fi
 
 zstd -19 -f -o "$active_dir/INDEX.zst" "$active_dir/INDEX"
 
@@ -142,5 +139,15 @@ gh release upload "$active_tag" \
     --clobber \
     "$active_dir/INDEX.zst" \
     "$active_dir/INDEX.zst.sig"
+
+if [ -s "$active_dir/.stale-assets" ]; then
+    while read -r asset; do
+        [ -n "$asset" ] || continue
+        for stale_asset in "$asset" "$asset.sig"; do
+            echo "Deleting stale asset from $active_tag: $stale_asset"
+            gh release delete-asset "$active_tag" "$stale_asset" --yes --repo "$repo" || true
+        done
+    done < "$active_dir/.stale-assets"
+fi
 
 echo "Open package release $active_tag INDEX refreshed."

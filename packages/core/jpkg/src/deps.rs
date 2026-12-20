@@ -62,6 +62,9 @@ pub enum DepsError {
     UnknownPackage { name: String, arch: String },
     /// A dependency of `dependent` is not in the index (and not installed).
     UnknownDependency { dependent: String, missing: String },
+    /// `package` cannot be removed: the installed package `required_by`
+    /// depends on it and is not being removed.
+    RequiredBy { package: String, required_by: String },
 }
 
 impl std::fmt::Display for DepsError {
@@ -78,6 +81,12 @@ impl std::fmt::Display for DepsError {
                 write!(
                     f,
                     "dependency '{missing}' required by '{dependent}' not found in index"
+                )
+            }
+            DepsError::RequiredBy { package, required_by } => {
+                write!(
+                    f,
+                    "cannot remove {package}: required by installed package {required_by}"
                 )
             }
         }
@@ -294,8 +303,7 @@ pub fn resolve_install(
 ///      appends orphaned dependencies — which is already "rev-dep first" for the
 ///      single-package case.  We replicate that ordering here.
 ///   4. If a target has live reverse-dependents NOT in the removal set, return
-///      `Err::UnknownDependency` (used as "blocked by rev-dep" — matches the
-///      task contract).
+///      `Err::RequiredBy` naming the first of them.
 pub fn resolve_remove(
     targets: &[String],
     db: &InstalledDb,
@@ -329,9 +337,9 @@ pub fn resolve_remove(
         if let Some(rdeps) = rev_deps.get(target) {
             let live: Vec<&String> = rdeps.iter().filter(|r| !removal_set.contains(*r)).collect();
             if !live.is_empty() {
-                return Err(DepsError::UnknownDependency {
-                    dependent: live[0].clone(),
-                    missing: target.clone(),
+                return Err(DepsError::RequiredBy {
+                    package: target.clone(),
+                    required_by: live[0].clone(),
                 });
             }
         }
@@ -483,7 +491,7 @@ mod tests {
             let key = format!("{}-x86_64", name);
             entries.insert(key, make_entry(deps.clone()));
         }
-        Index { entries }
+        Index { entries, timestamp: None }
     }
 
     /// Build a tempdir-backed [`InstalledDb`] populated with the given packages
@@ -770,12 +778,15 @@ mod tests {
         let (_tmp, db) = make_db_with_deps(&[("a", vec!["b"]), ("b", vec![])]);
         let err = resolve_remove(&[String::from("b")], &db, OrphanMode::KeepOrphans)
             .expect_err("expected error: b is needed by a");
+        // The message names the installed dependent, not a missing INDEX
+        // entry (`jpkg remove jonerix-keys` while jpkg needs it).
+        assert_eq!(err.to_string(), "cannot remove b: required by installed package a");
         match err {
-            DepsError::UnknownDependency { dependent, missing } => {
-                assert_eq!(dependent, "a", "dependent should be a");
-                assert_eq!(missing, "b", "missing should be b");
+            DepsError::RequiredBy { package, required_by } => {
+                assert_eq!(required_by, "a", "dependent should be a");
+                assert_eq!(package, "b", "blocked package should be b");
             }
-            other => panic!("expected UnknownDependency, got: {other:?}"),
+            other => panic!("expected RequiredBy, got: {other:?}"),
         }
     }
 

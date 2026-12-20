@@ -1,0 +1,23 @@
+xsendfile_len: a failed write is an error for whole-file copies too.
+
+Backport of upstream toybox 0f5e2f0ace34 ("xsendfile_len() to exit with
+error if underlying write fails", first released in 0.8.13).  When the
+caller asked for the whole input (cp, tail -c, sed's r command,
+replace_tempfile()), a write error such as ENOSPC was dropped and the
+command exited 0 with a short output file.  It now exits 1 and names the
+error.
+
+--- a/lib/xwrap.c
++++ b/lib/xwrap.c
+@@ -866,9 +866,9 @@
+ {
+   long long len = sendfile_len(in, out, bytes, 0);
+ 
+-  if (bytes != -1 && bytes != len) {
++  if (len == -1 || (bytes != -1 && bytes != len)) {
+     if (out == 1 && len<0) xexit();
+-    error_exit("short %s", (len<0) ? "write" : "read");
++    perror_exit("short %s", (len<0) ? "write" : "read");
+   }
+ 
+   return len;

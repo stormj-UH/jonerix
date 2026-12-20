@@ -3,11 +3,11 @@
 # Dependency rules:
 #   musl      → (no deps, must be first)
 #   ncurses   → (no deps)
-#   libressl   → musl
+#   libressl  → libressl-libs, musl
 #   zstd      → musl
 #   libarchive→ musl, libressl, zstd, lz4, xz
 #   bsdtar    → libarchive
-#   curl      → musl, libressl
+#   curl      → libcurl, libressl, libressl-libs, zlib, libnghttp2, musl
 #   python3   → musl, libressl
 #   unbound   → musl, libressl
 #   nodejs    → musl, zlib
@@ -21,7 +21,7 @@
 #   llvm      → libllvm, clang, lld (metapackage)
 #   llvm-extra→ libllvm, clang, lld, cmake, samurai, libcxx (long tail:
 #               clang-tools-extra, lldb, sanitizers — replaces llvm-all)
-#   rust      → musl, libllvm, rust (prebuilt)
+#   rust      → musl, libcxx, curl, libcurl, libressl, libressl-libs, clang, lld
 #   ripgrep   → musl, rust
 #   uutils    → musl, rust
 #   reforger     → musl, rust
@@ -79,6 +79,7 @@ mandoc
 onetrueawk
 xz
 zstd
+libressl-libs
 libressl
 expat
 openssh-sftp-server
@@ -105,6 +106,7 @@ unbound
 libnghttp2
 libnghttp3
 libngtcp2
+libcurl
 curl
 perl
 python3
@@ -175,6 +177,8 @@ uutils
 ripgrep
 jfsck
 reforger
+# The public keyring is a runtime dependency of jpkg 2.2.14.
+jonerix-keys
 # jpkg 2.0 — Rust port of jpkg.  Listed at this tier because cargo build
 # needs the from-source rust toolchain.  The C jpkg 1.1.5 series shipped
 # from packages/jpkg/{src,build.ninja} as C; that tree was retired when

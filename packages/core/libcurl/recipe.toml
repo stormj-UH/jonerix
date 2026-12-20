@@ -1,0 +1,82 @@
+[package]
+name = "libcurl"
+version = "8.24.0"
+license = "MIT"
+description = "Shared libcurl with HTTP/2 and LibreSSL 4.4"
+# Move the shared object out of curl. Even jpkg 2.2.13 now pulls it in
+# on a targeted Cargo upgrade, avoiding a mix of two LibreSSL ABIs.
+replaces = ["curl"]
+
+[source]
+url = "https://curl.se/download/curl-8.24.0.tar.gz"
+sha256 = "879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4"
+
+[build]
+system = "cmake"
+configure = """set -e
+cmake -B build -G Ninja \
+  -DCURL_USE_OPENSSL=ON \
+  -DOPENSSL_ROOT_DIR=/ \
+  -DOPENSSL_INCLUDE_DIR=/include \
+  -DOPENSSL_SSL_LIBRARY=/lib/libssl.so \
+  -DOPENSSL_CRYPTO_LIBRARY=/lib/libcrypto.so \
+  -DUSE_NGHTTP2=ON \
+  -DNGHTTP2_INCLUDE_DIR=/include \
+  -DNGHTTP2_LIBRARY=/lib/libnghttp2.so \
+  -DUSE_NGTCP2=OFF \
+  -DCURL_ZLIB=ON \
+  -DZLIB_INCLUDE_DIR=/include \
+  -DZLIB_LIBRARY=/lib/libz.so \
+  -DCURL_ZSTD=OFF \
+  -DCURL_BROTLI=OFF \
+  -DUSE_LIBIDN2=OFF \
+  -DCURL_USE_LIBPSL=OFF \
+  -DCURL_USE_LIBSSH2=OFF \
+  -DCURL_USE_LIBSSH=OFF \
+  -DCURL_USE_GSSAPI=OFF \
+  -DCURL_DISABLE_LDAP=ON \
+  -DCURL_CA_BUNDLE=/etc/ssl/cert.pem \
+  -DCURL_CA_PATH=none \
+  -DBUILD_SHARED_LIBS=ON \
+  -DBUILD_STATIC_LIBS=OFF \
+  -DBUILD_CURL_EXE=OFF \
+  -DBUILD_TESTING=OFF \
+  -DBUILD_EXAMPLES=OFF \
+  -DCMAKE_INSTALL_PREFIX=/ \
+  -DCMAKE_INSTALL_LIBDIR=lib \
+  -DCMAKE_PREFIX_PATH=/ \
+  -DCMAKE_C_COMPILER=clang \
+  -DCMAKE_BUILD_TYPE=Release
+h=build/lib/curl_config.h
+for want in '#define USE_OPENSSL 1' '#define USE_NGHTTP2 1' '#define CURL_CA_BUNDLE "/etc/ssl/cert.pem"'; do
+  grep -qF "$want" "$h" || { echo "curl: configure did not give: $want" >&2; exit 1; }
+done
+if grep -q -e '^#define CURL_CA_PATH ' -e '^#define HAVE_LIBIDN2 1' -e '^#define USE_LIBPSL 1' "$h"; then
+  echo "curl: configure enabled a CA path, libidn2 or libpsl" >&2; exit 1
+fi
+"""
+build = "samu -C build -j$(nproc)"
+install = """set -e
+stage=$PWD/runtime
+DESTDIR="$stage" samu -C build install
+dir=$stage/lib
+if [ -d "$stage/usr/lib" ]; then dir=$stage/usr/lib; fi
+real=$(readlink "$dir/libcurl.so.4")
+case "$real" in
+    */*) exit 1 ;;
+    libcurl.so.4.*) ;;
+    *) echo "libcurl: unexpected library name $real" >&2; exit 1 ;;
+esac
+deps=$(llvm-readelf -d "$dir/$real")
+for lib in libssl.so.60 libcrypto.so.57 libnghttp2.so.14 libz.so.1; do
+    echo "$deps" | grep -F "[$lib]" >/dev/null || exit 1
+done
+install -d "$DESTDIR/lib"
+install -m755 "$dir/$real" "$DESTDIR/lib/$real"
+llvm-strip --strip-unneeded "$DESTDIR/lib/$real"
+ln -s "$real" "$DESTDIR/lib/libcurl.so.4"
+"""
+
+[depends]
+runtime = ["musl", "libressl-libs", "zlib", "libnghttp2"]
+build = ["clang", "cmake", "samurai", "libressl-libs", "libressl", "zlib", "libnghttp2"]

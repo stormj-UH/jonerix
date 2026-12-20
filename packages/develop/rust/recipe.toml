@@ -1,25 +1,30 @@
 [package]
 name = "rust"
-version = "1.95.0"
+version = "1.100.1"
 license = "MIT"
 description = "Systems programming language (jonerix-linux-musl triple, no GNU runtime)"
 
-# No [source] section: the build step consumes the arch-appropriate
-# vendored dist tarball (self-built, jonerix-linux-musl triple) and
-# verifies its sha256.
-# 1.95.0 dist tarballs are built by .github/workflows/rust-dist.yml,
-# uploaded to the source-rust-v1.95.0 release, and vendored into
-# sources/ for offline-CI consumption. Build config: link-shared in-tree
-# LLVM (rustc ships its own libLLVM.so.22.1-rust-1.95.0-stable; it does not
-# link the libllvm jpkg), llvm-libunwind = system, -fuse-ld=lld,
-# --rtlib=compiler-rt, --unwindlib=libunwind, -stdlib=libc++. Zero
-# GCC runtime dependency in the produced rustc/cargo. Developer tools that are
-# useful but not required for compiler-only installs are split into sibling
-# packages: rustdoc, rustfmt, and rustup.
+# 1.100.1: cargo CVE-2026-5222 and CVE-2026-5223 (1.96.0); libssh2 in
+# cargo: CVE-2026-55200, CVE-2026-55199, CVE-2025-15661 (1.96.1) and
+# CVE-2026-66035, -66033, -66032, -66034, CVE-2026-7598 (1.100.0);
+# libgit2 1.9.6 and tar 0.4.46 in cargo; miscompilations fixed in
+# 1.96.1, 1.97.1, 1.98.1 and 1.99.1.
+#
+# The build step verifies the native archive from dist/build-dist.sh
+# using the pins below. Keep any source mirror byte-identical to the
+# tested archives in sources/.
+#
+# The tarball holds rustc with its own libLLVM 23.1.5 (the libllvm
+# package is not used), cargo linked to the system libssl, libcrypto,
+# libcurl and libz, and the musl libc.a of the builder image, which
+# every static Rust program embeds: rebuild the dist after a musl update
+# or a soname change of LibreSSL, curl or zlib.  rustc links through
+# /bin/cc (clang with lld).  rustdoc, rustfmt and rustup are separate
+# packages.
 
 [build]
 system = "custom"
-build = """
+build = """set -e
 find_vendored_file() {
     want=$1
     oldifs=$IFS
@@ -41,23 +46,15 @@ find_vendored_file() {
     return 1
 }
 
+# rustdoc and rustfmt pin these same two native archives.
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
-  FILE="rust-1.95.0-aarch64-jonerix-linux-musl.tar.gz"
-  # 800cb1c2... = the patched 1.95.0 build that registers
-  # aarch64-jonerix-linux-musl as a builtin target (so stable rustc
-  # doesn't bail on "could not find specification for target") and
-  # ships the "(jonerix)" version tag instead of the upstream default
-  # "(built from a source tarball)".  See rust-dist.yml commits
-  # 4c94edb5 (target patch + description) + 00413512 (deny-warnings).
-  SHA="800cb1c2a0fb59a3843f1e6e284cd93f31dbbc8ac21b1a0c98296cdb2c166e08"
+  FILE="rust-1.100.1-aarch64-jonerix-linux-musl.tar.gz"
+  SHA="8433ca47b6515534dfd87120c1be5211f23fa2f0ca2e31a8039855b8b1aaa499"
   TRIPLE="aarch64-jonerix-linux-musl"
 else
-  FILE="rust-1.95.0-x86_64-jonerix-linux-musl.tar.gz"
-  # 111b75d1... = the patched 1.95.0 build, matching aarch64's
-  # 800cb1c2... above.  See recipe.toml history + rust-dist commits
-  # 4c94edb5 + 00413512.
-  SHA="111b75d1a0bb41a30abcc45a44e38dfa577c27f12c91361f16a40246a437f2fe"
+  FILE="rust-1.100.1-x86_64-jonerix-linux-musl.tar.gz"
+  SHA="a16d8052dc4be22c49a3900c4ab610ed0a13bb96534a6f267696ee81b3485f64"
   TRIPLE="x86_64-jonerix-linux-musl"
 fi
 
@@ -74,7 +71,8 @@ tar xf rust.tar.gz --strip-components=1
 # back to the pure-mksh manual loop when brash hasn't built yet (first-
 # pass bootstrap). The fallback mirrors install.sh: it copies bin/, lib/,
 # etc/ and share/ from each component into DESTDIR.
-if [ -x /bin/bash ] && [ -x install.sh ]; then
+# Bootstrap and brash removal may leave /bin/bash pointing to mksh.
+if [ -x /bin/bash ] && /bin/bash -c 'test -n "$BASH_VERSION"' 2>/dev/null && [ -x install.sh ]; then
     echo "rust: installing via upstream install.sh under brash (/bin/bash)"
     /bin/bash ./install.sh \
         --prefix="$DESTDIR" \
@@ -125,7 +123,7 @@ cat > "$DESTDIR/etc/cargo/config.toml" <<'CFG'
 # every `cargo fetch` errors with:
 #   [60] SSL peer certificate or SSH remote key was not OK
 #     (SSL certificate problem: unable to get local issuer certificate)
-# because cargo's bundled libcurl has no compiled-in CA path.
+# when the configured CA bundle is missing.
 cainfo = "/etc/ssl/certs/ca-certificates.crt"
 
 [net]
@@ -175,9 +173,8 @@ chmod 0644 "$DESTDIR/etc/profile.d/cargo.sh"
 # --- per-user cargo config: include the system-wide file, no more ---
 # Cargo's config-file walk reaches user $HOME/.cargo/config.toml but
 # not /etc/cargo/config.toml. Each per-user config is a one-liner that
-# pulls in the system defaults via cargo's `include` directive
-# (stabilised in cargo 1.84 — well below our 1.94 floor). Users can
-# add their own overrides AFTER the include so user config wins.
+# pulls in the system defaults via cargo's `include` directive. Users
+# can add their own overrides AFTER the include so user config wins.
 install -d "$DESTDIR/root/.cargo"
 cat > "$DESTDIR/root/.cargo/config.toml" <<'CFG'
 # /root/.cargo/config.toml — shipped by the rust jpkg.
@@ -260,5 +257,6 @@ fi
 exit 0"""
 
 [depends]
-runtime = ["musl", "libcxx", "libllvm"]
+# Explicit ABI dependencies are required for jpkg 2.2.13 targeted upgrades.
+runtime = ["musl", "libcxx", "zlib", "libressl", "libressl-libs", "curl", "libcurl", "ca-certificates", "clang", "lld"]
 build = []

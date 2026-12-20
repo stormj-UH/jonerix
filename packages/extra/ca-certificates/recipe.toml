@@ -1,17 +1,21 @@
 [package]
 name = "ca-certificates"
-version = "20261020"
+version = "20261203"
 license = "MPL-2.0"
-description = "Mozilla CA certificate bundle for TLS verification (sourced from curl.se)"
-# 20261020 (jonerix 1.2.4e): curl.se cacert-2026-10-20.pem, Mozilla's
-# server-auth roots as of NSS 3.131.1 (118 certificates).  NSS 3.131.1
-# removes emSign ECC Root CA - G3, the root that eight eMudhra
-# intermediates with compromised keys chain to (Mozilla bug 2083449),
-# plus eMudhra's retired C1 and C3 roots.  The previous bundle (Mozilla
-# data of 2026-02-11, 145 roots) also loses 28 roots Mozilla removed since
-# then (DigiCert Global Root CA, the Entrust roots, ...) and gains 4.
-# The build now refuses any bundle that still holds a root those
-# compromised chains reach (see DISTRUSTED below).
+description = "Mozilla CA certificate bundle for TLS verification (sourced from curl.se, without the roots jonerix distrusts)"
+# 20261203 (jonerix 1.2.5): curl.se cacert-2026-12-03.pem, Mozilla's
+# server-auth roots as of NSS 3.134 (113 certificates), shipped without
+# emSign Root CA - G1: 112 roots.  NSS 3.134 removes Buypass Class 2 and
+# Class 3 Root CA and takes the websites trust bit from Certigna Root CA
+# and QuoVadis Root CA 1 G3 and 3 G3 (Mozilla bugs 2085917, 2085928,
+# 2088266), so the bundle loses those five.  It still lists emSign Root
+# CA - G1 because NSS distrusts that root by date only (server
+# certificates issued after 2026-11-16, bug 2089115, following the
+# eMudhra key compromise of bug 2083449), and a PEM file cannot carry a
+# date.  The build leaves that root out (LEFT_OUT below) and keeps
+# refusing any bundle that holds a root the compromised chains reach
+# (DISTRUSTED below).  libressl ships the same file as /etc/ssl/cert.pem:
+# change both recipes together.
 # r3: single owner for /etc/ssl/cert.pem. libressl installs its own
 # bundled cert.pem at that path and this package installs a symlink to
 # the Mozilla bundle there; with both installed each manifest listed the
@@ -64,19 +68,18 @@ find_vendored_file() {
 # Pinned upstream hash — bump both this and [package].version when
 # Mozilla's CA list changes.  Vendor curl.se's dated copy
 # (cacert-YYYY-MM-DD.pem): cacert.pem is updated in place.
-PEM_NAME="cacert-2026-10-20.pem"
-PEM_SHA256="796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe"
+PEM_NAME="cacert-2026-12-03.pem"
+PEM_SHA256="e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12"
+# The file this package ships: $PEM_NAME without the LEFT_OUT roots.
+# libressl's recipe pins the same hash for its /etc/ssl/cert.pem.
+OUT_SHA256="e324219fe3052d7acb1162000bec2a8a7d8e5459fac38d96601b35173e19a347"
 PEM_SRC=$(find_vendored_file "$PEM_NAME") || {
     echo "ca-certificates: missing vendored $PEM_NAME" >&2
     exit 1
 }
-cp "$PEM_SRC" cacert.pem
+cp "$PEM_SRC" cacert-upstream.pem
 # No awk here: the jonerix builder image does not ship one.
-if command -v sha256sum >/dev/null 2>&1; then
-    GOT=$(sha256sum cacert.pem | cut -d' ' -f1)
-else
-    GOT=$(openssl dgst -sha256 cacert.pem | sed 's/.* //')
-fi
+GOT=$(sha256sum cacert-upstream.pem | cut -d' ' -f1)
 if [ "$GOT" != "$PEM_SHA256" ]; then
     echo "ca-certificates: sha256 mismatch" >&2
     echo "  expected: $PEM_SHA256" >&2
@@ -86,8 +89,8 @@ fi
 # Sanity: the file must contain the curl.se PEM banner somewhere
 # in the first few lines. Actual layout is `##` on line 1 then
 # `## Bundle of CA Root Certificates` on line 2.
-head -5 cacert.pem | grep -q "Bundle of CA Root Certificates" || \
-    { echo "ca-certificates: unexpected header"; head -5 cacert.pem; exit 1; }
+head -5 cacert-upstream.pem | grep -q "Bundle of CA Root Certificates" || \
+    { echo "ca-certificates: unexpected header"; head -5 cacert-upstream.pem; exit 1; }
 # DER SHA-256 of roots that must never be trusted again (Mozilla bug
 # 2083449): emSign ECC Root CA - G3; AAA Certificate Services, which
 # cross-signed the same compromised keys (not a TLS anchor in NSS, but in
@@ -101,21 +104,36 @@ d7a7a0fb5d7e2731d771e9484ebcdef71d5f0c3e0a2948782bc83ee0ea699ef4
 3094025792039a68af6e553686410bdab7c0d4a36b9084cba64202e35d6ebbdd
 f2edaaff3d9b701fb4d14c9f285f8c0bad90fc3bcc1fa07d47f4718edaba34a5
 7137fa71ad46ba686f746d1014ac57e8e6c6e9af4aa2f73c0c44a5cf27debb59"
+# Roots Mozilla still lists but trusts only for certificates issued up
+# to a date, which a PEM bundle cannot express: they are left out of the
+# shipped file, with a note in their place.  emSign Root CA - G1: NSS
+# 3.134 distrusts its server certificates issued after 2026-11-16 (bug
+# 2089115).  Same hashing as above.
+LEFT_OUT="40f6af0346a99aa1cd1d555a4e9cce62c7f9634603ee406615833dc8c8d00367"
 # The pipe below reports only cut's status: a missing or failing base64
 # would hash empty input for every certificate and match nothing.
 command -v base64 >/dev/null 2>&1 || { echo "ca-certificates: base64 not found" >&2; exit 1; }
 EMPTY_SHA256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 certs=0
+kept=0
+left_out=0
 inside=0
+title=""
 : > cert.b64
+# block.txt holds the lines since the last certificate: its title,
+# underline and fingerprint lines, then the certificate itself.
+: > block.txt
+: > cacert.pem
 while IFS= read -r line; do
     case "$line" in
         "-----BEGIN CERTIFICATE-----")
             inside=1
             : > cert.b64
+            printf '%s\n' "$line" >> block.txt
             ;;
         "-----END CERTIFICATE-----")
             inside=0
+            printf '%s\n' "$line" >> block.txt
             certs=$((certs + 1))
             fp=$(base64 -d < cert.b64 | sha256sum | cut -d' ' -f1)
             if [ -z "$fp" ] || [ "$fp" = "$EMPTY_SHA256" ]; then
@@ -126,17 +144,41 @@ while IFS= read -r line; do
                 echo "ca-certificates: the bundle still trusts distrusted root $fp" >&2
                 exit 1
             fi
+            if printf '%s\n' "$LEFT_OUT" | grep -qx "$fp"; then
+                left_out=$((left_out + 1))
+                echo "ca-certificates: leaving out $title ($fp)"
+                printf '\n## %s: left out by jonerix, see the ca-certificates recipe\n' "$title" >> cacert.pem
+            else
+                kept=$((kept + 1))
+                cat block.txt >> cacert.pem
+            fi
+            : > block.txt
+            title=""
             ;;
         *)
             if [ "$inside" -eq 1 ]; then
                 printf '%s\n' "$line" >> cert.b64
+            elif [ -z "$title" ]; then
+                case "$line" in
+                    ""|"#"*) ;;
+                    *) title=$line ;;
+                esac
             fi
+            printf '%s\n' "$line" >> block.txt
             ;;
     esac
-done < cacert.pem
-rm -f cert.b64
-if [ "$certs" -ne 118 ]; then
-    echo "ca-certificates: expected 118 certificates in $PEM_NAME, found $certs" >&2
+done < cacert-upstream.pem
+cat block.txt >> cacert.pem
+echo "ca-certificates: $PEM_NAME holds $certs certificates, $left_out left out, $kept shipped"
+if [ "$certs" -ne 113 ] || [ "$left_out" -ne 1 ] || [ "$kept" -ne 112 ]; then
+    echo "ca-certificates: expected 113 certificates in $PEM_NAME, 1 left out and 112 shipped" >&2
+    exit 1
+fi
+GOT=$(sha256sum cacert.pem | cut -d' ' -f1)
+if [ "$GOT" != "$OUT_SHA256" ]; then
+    echo "ca-certificates: the shipped bundle is not the pinned one" >&2
+    echo "  expected: $OUT_SHA256" >&2
+    echo "  got:      $GOT" >&2
     exit 1
 fi
 """

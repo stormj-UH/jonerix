@@ -552,6 +552,7 @@ mod tests {
 
     #[test]
     fn verify_correct_file_exits_zero() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -577,6 +578,7 @@ mod tests {
 
     #[test]
     fn verify_corrupted_file_exits_one() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -602,6 +604,7 @@ mod tests {
 
     #[test]
     fn verify_missing_file_exits_one() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -621,6 +624,7 @@ mod tests {
 
     #[test]
     fn verify_unknown_package_exits_two() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
         InstalledDb::open(rootfs).unwrap();
@@ -633,6 +637,7 @@ mod tests {
 
     #[test]
     fn verify_all_empty_db_exits_zero() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
         InstalledDb::open(rootfs).unwrap();
@@ -645,6 +650,7 @@ mod tests {
 
     #[test]
     fn verify_symlink_correct_exits_zero() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -687,6 +693,7 @@ mod tests {
 
     #[test]
     fn verify_symlink_wrong_target_exits_one() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -729,6 +736,7 @@ mod tests {
 
     #[test]
     fn verify_changed_config_is_informational_but_missing_config_fails() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
         std::fs::create_dir_all(rootfs.join("etc")).unwrap();

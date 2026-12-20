@@ -290,6 +290,7 @@ mod tests {
 
     #[test]
     fn audit_all_permissive_exits_zero() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -305,6 +306,7 @@ mod tests {
 
     #[test]
     fn audit_non_permissive_exits_one() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -320,6 +322,7 @@ mod tests {
 
     #[test]
     fn audit_empty_db_exits_zero() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
         InstalledDb::open(rootfs).unwrap();
@@ -332,6 +335,7 @@ mod tests {
 
     #[test]
     fn audit_unknown_license_exits_zero_with_warning() {
+        let _env = crate::test_env_lock();
         // C returns 0 for unknown (not a hard failure).
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
@@ -347,6 +351,7 @@ mod tests {
 
     #[test]
     fn audit_verbose_flag_accepted() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 

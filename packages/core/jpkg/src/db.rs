@@ -163,6 +163,15 @@ pub enum DbError {
         line: u64,
         content: String,
     },
+    /// A package name that failed [`crate::validate`]: it would not stay
+    /// inside `installed/` as a directory name.
+    Invalid(crate::validate::Invalid),
+}
+
+impl From<crate::validate::Invalid> for DbError {
+    fn from(e: crate::validate::Invalid) -> Self {
+        DbError::Invalid(e)
+    }
 }
 
 impl std::fmt::Display for DbError {
@@ -178,6 +187,7 @@ impl std::fmt::Display for DbError {
             DbError::BadManifestLine { line, content } => {
                 write!(f, "bad manifest line {line}: {content:?}")
             }
+            DbError::Invalid(e) => write!(f, "{e}"),
         }
     }
 }
@@ -348,20 +358,13 @@ fn find_arrow(s: &str) -> Option<usize> {
 
 // ─── Atomic write helper ─────────────────────────────────────────────────────
 
-/// Write `data` to `path` atomically: write to `<path>.tmp`, then rename.
+/// Write `data` to `path` atomically: write to a randomly named temporary
+/// file in the same directory, then rename.
 ///
 /// The record is chmod'ed to 0644 explicitly (not left to the umask) so
 /// unprivileged readers can always query the database.
 fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp_path = path.with_extension("tmp");
-    {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(data)?;
-        f.flush()?;
-        f.set_permissions(fs::Permissions::from_mode(0o644))?;
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    crate::util::atomic_write_chunks(path, 0o644, &[data])
 }
 
 // ─── Ownership index ─────────────────────────────────────────────────────────
@@ -525,7 +528,12 @@ impl InstalledDb {
     ///
     /// Returns `Ok(None)` if the package directory is missing.
     /// Returns `Err` on parse failure.
+    ///
+    /// `name` becomes a directory name below `installed/`: it must pass
+    /// [`crate::validate::package_name`], here and in every other method
+    /// that takes a package name.
     pub fn get(&self, name: &str) -> Result<Option<InstalledPkg>, DbError> {
+        crate::validate::package_name(name)?;
         let pkg_dir = self.installed_dir.join(name);
         if !pkg_dir.exists() {
             return Ok(None);
@@ -555,7 +563,8 @@ impl InstalledDb {
     ///
     /// Writes `metadata.toml` and `files` atomically (write to `.tmp`, rename).
     pub fn insert(&self, pkg: &InstalledPkg) -> Result<(), DbError> {
-        let name = pkg.metadata.package.name.as_deref().unwrap_or("(unnamed)");
+        let name = pkg.metadata.package.name.as_deref().unwrap_or("");
+        crate::validate::package_name(name)?;
         let pkg_dir = self.installed_dir.join(name);
         fs::create_dir_all(&pkg_dir)?;
 
@@ -575,6 +584,7 @@ impl InstalledDb {
     /// Returns the removed record so the caller can iterate `files` and unlink them.
     /// Returns `Ok(None)` if the package is not recorded.
     pub fn remove(&self, name: &str) -> Result<Option<InstalledPkg>, DbError> {
+        crate::validate::package_name(name)?;
         let pkg = self.get(name)?;
         if pkg.is_none() {
             return Ok(None);
@@ -613,6 +623,7 @@ impl InstalledDb {
     /// The `to` package is expected to have already been inserted with its
     /// complete file list — this function only scrubs entries from `from`.
     pub fn transfer_ownership(&self, from: &str, _to: &str, paths: &[&str]) -> Result<(), DbError> {
+        crate::validate::package_name(from)?;
         let mut from_pkg = match self.get(from)? {
             Some(p) => p,
             None => return Ok(()), // nothing to transfer

@@ -15,18 +15,21 @@ on:
         required: true
         type: string
 
+# The rolling publisher can also mirror into the open tag. Serialize
+# all INDEX writers, including opening a release and manual regeneration.
 concurrency:
-  group: regen-tag-index-${{ inputs.tag }}
-  cancel-in-progress: false
+  group: jpkg-index-writers
+  queue: max
 
 jobs:
   regen:
     name: Regenerate INDEX for ${{ inputs.tag }}
     runs-on: ubuntu-latest
-    container:
-      image: alpine:3.22
     permissions:
       contents: write
+      packages: read
+    env:
+      TAG: ${{ inputs.tag }}
     steps:
       # The INDEX takes runtime depends and the arch/version cross-checks
       # from the checked-out recipes, so only main may bless a release INDEX.
@@ -39,41 +42,72 @@ jobs:
             exit 1
           fi
 
-      - name: Install tools
-        run: apk add --no-cache git github-cli zstd coreutils cargo rust python3
-
       - name: Checkout source
         uses: actions/checkout@v7
+        with:
+          lfs: false
 
-      - name: Mark workspace safe for git
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+
+      - name: Log in to GHCR for jpkg signer
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build jpkg signer from the checked-out sources
+        run: sh "$GITHUB_WORKSPACE/scripts/ci-build-jpkg-signer.sh"
 
       - name: Download all packages from ${{ inputs.tag }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p /var/cache/jpkg
-          gh release download "${{ inputs.tag }}" \
+          mkdir -p /tmp/jpkg-index
+          gh release download "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "*.jpkg" \
-            --dir /var/cache/jpkg
+            --dir /tmp/jpkg-index
           echo "Downloaded packages:"
-          ls -lh /var/cache/jpkg/*.jpkg | wc -l
+          set -- /tmp/jpkg-index/*.jpkg
+          test -f "$1"
+          echo "$#"
 
       - name: Regenerate INDEX.zst
         env:
-          PKG_DIR: /var/cache/jpkg
-          OUT_INDEX: /var/cache/jpkg/INDEX
-          STALE_LIST: /var/cache/jpkg/.stale-assets
+          PKG_DIR: /tmp/jpkg-index
+          OUT_INDEX: /tmp/jpkg-index/INDEX
+          STALE_LIST: /tmp/jpkg-index/.stale-assets
           RECIPES_ROOT: ${{ github.workspace }}/packages
         run: |
           set -e
           "$GITHUB_WORKSPACE/scripts/gen-index.sh"
           echo "INDEX preview (first 40 lines):"
           head -40 "$OUT_INDEX"
-          INDEX_ZST=/var/cache/jpkg/INDEX.zst
+          INDEX_ZST=/tmp/jpkg-index/INDEX.zst
           zstd -19 -f -o "$INDEX_ZST" "$OUT_INDEX"
-          echo "INDEX.zst size: $(ls -lh "$INDEX_ZST" | awk '{print $5}')"
+          echo "INDEX.zst bytes: $(wc -c < "$INDEX_ZST")"
+
+      - name: Sign INDEX.zst
+        env:
+          JPKG_SIGNING_KEY: ${{ secrets.JPKG_SIGNING_KEY }}
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s' "$JPKG_SIGNING_KEY" | base64 -d > "$tmp/jpkg-sign.sec"
+          chmod 600 "$tmp/jpkg-sign.sec"
+          jpkg sign /tmp/jpkg-index/INDEX.zst --key "$tmp/jpkg-sign.sec"
+          echo "INDEX.zst.sig: $(wc -c < /tmp/jpkg-index/INDEX.zst.sig) bytes"
+
+      - name: Upload INDEX.zst and signature to ${{ inputs.tag }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber \
+            /tmp/jpkg-index/INDEX.zst \
+            /tmp/jpkg-index/INDEX.zst.sig
+          echo "INDEX.zst and INDEX.zst.sig uploaded to $TAG."
 
       - name: Delete stale (superseded) release assets
         # Only after gen-index succeeded: when it refuses the INDEX (a
@@ -81,50 +115,14 @@ jobs:
         # either, and the losers it names may be the builds main can make.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          STALE_LIST: /var/cache/jpkg/.stale-assets
+          STALE_LIST: /tmp/jpkg-index/.stale-assets
         run: |
           if [ ! -s "$STALE_LIST" ]; then
             echo "No stale assets to delete."
             exit 0
           fi
-          while read -r asset; do
+          while IFS= read -r asset; do
             [ -n "$asset" ] || continue
-            echo "Deleting stale asset from ${{ inputs.tag }}: $asset"
-            gh release delete-asset "${{ inputs.tag }}" "$asset" --yes --repo "$GITHUB_REPOSITORY" || true
+            echo "Deleting stale asset from $TAG: $asset"
+            gh release delete-asset "$TAG" "$asset" --yes --repo "$GITHUB_REPOSITORY" || true
           done < "$STALE_LIST"
-
-      - name: Build jpkg from source for signing
-        run: |
-          cd "$GITHUB_WORKSPACE/packages/core/jpkg"
-          # jpkg 2.0 = Rust port. --target $HOST_TRIPLE keeps proc-macros
-          # building host-side without crt-static; same pattern as the
-          # Dockerfiles + wsl-rootfs + publish-pi5-image.
-          TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
-          RUSTFLAGS="-C strip=symbols -C target-feature=+crt-static" \
-            cargo build --release --frozen --target "$TRIPLE" --bin jpkg --bin jpkg-local
-          install -m 755 "target/$TRIPLE/release/jpkg" jpkg
-          # Null-pad /lib64 refs (audit_layout_tree gate; sed can't emit NUL).
-          python3 -c "import sys; p=sys.argv[1]; d=open(p,'rb').read(); n=d.count(b'/lib64'); open(p,'wb').write(d.replace(b'/lib64', b'/lib\x00\x00')); print(f'{p}: {n} /lib64 refs nulled')" jpkg
-          install -m 755 jpkg /usr/local/bin/jpkg
-          jpkg --version || true
-
-      - name: Sign INDEX.zst
-        env:
-          JPKG_SIGNING_KEY: ${{ secrets.JPKG_SIGNING_KEY }}
-        run: |
-          printf '%s' "$JPKG_SIGNING_KEY" | base64 -d > /tmp/jpkg-sign.sec
-          chmod 600 /tmp/jpkg-sign.sec
-          jpkg sign /var/cache/jpkg/INDEX.zst --key /tmp/jpkg-sign.sec
-          rm -f /tmp/jpkg-sign.sec
-          echo "INDEX.zst.sig: $(wc -c < /var/cache/jpkg/INDEX.zst.sig) bytes"
-
-      - name: Upload INDEX.zst and signature to ${{ inputs.tag }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "${{ inputs.tag }}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber \
-            /var/cache/jpkg/INDEX.zst \
-            /var/cache/jpkg/INDEX.zst.sig
-          echo "INDEX.zst and INDEX.zst.sig uploaded to ${{ inputs.tag }}."

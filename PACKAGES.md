@@ -1,6 +1,6 @@
 # jonerix package inventory
 
-Generated from tracked `packages/**/recipe.toml` -- **145 recipes**. All jonerix-built userland packages are permissively licensed (MIT / BSD / Apache-2.0 / ISC / 0BSD / Zlib / PSF-2.0 / MirOS). The sole exception is `linux` (GPL-2.0-only), which is explicitly blocked by jpkg's license gate and built out-of-band via `scripts/build-kernel.sh`.
+Generated from tracked `packages/**/recipe.toml` -- **148 recipes**. All jonerix-built userland packages are permissively licensed (MIT / BSD / Apache-2.0 / ISC / 0BSD / Zlib / PSF-2.0 / MirOS). The sole exception is `linux` (GPL-2.0-only), which is explicitly blocked by jpkg's license gate and built out-of-band via `scripts/build-kernel.sh`.
 
 ## Folders
 
@@ -32,14 +32,14 @@ Generated from tracked `packages/**/recipe.toml` -- **145 recipes**. All jonerix
 | **`buildkit`** | `extra` | 0.20.2-r1 | Apache-2.0 | any | `musl`, `containerd`, `runc` | `go` | BuildKit — high-performance OCI image build backend (buildkitd + buildctl) used by `docker build` |
 | **`byacc`** | `develop` | 20241231-r1 | public domain | any | `musl` | `clang`, `make`, `exproxide` | Berkeley Yacc parser generator |
 | **`bzip2`** | `extra` | 1.0.8-r2 | bzip2-1.0.6 | any | `musl` | `clang`, `make` | Block-sorting file compressor (bzip2 + libbz2, clang/musl build, no GNU) |
-| **`ca-certificates`** | `extra` | 20261020 | MPL-2.0 | any | - | - | Mozilla CA certificate bundle for TLS verification (sourced from curl.se) |
+| **`ca-certificates`** | `extra` | 20261203 | MPL-2.0 | any | - | - | Mozilla CA certificate bundle for TLS verification (sourced from curl.se, without the roots jonerix distrusts) |
 | **`cage`** | `extra` | 0.3.0-r1 | MIT | any | `musl`, `wlroots`, `wayland`, `wayland-protocols`, `libxkbcommon`, `libinput`, `pixman`, `mesa`, `libdrm`, `libudev-zero`, `seatd`, `hwdata-stub`, `libdisplay-info` | `clang`, `meson`, `samurai`, `pkgconf`, `wlroots`, `wayland`, `wayland-protocols`, `libxkbcommon`, `libinput`, `pixman`, `mesa`, `libdrm`, `libudev-zero`, `seatd`, `hwdata-stub`, `libdisplay-info`, `jonerix-headers` | Minimal Wayland kiosk compositor — runs a single fullscreen client. Permissive top-to-bottom (no cairo / pango / LGPL deps) |
 | **`clang`** | `develop` | 21.1.2-r1 | Apache-2.0 | any | `musl`, `libllvm`, `libcxx` | `libllvm`, `cmake`, `samurai`, `python3`, `libcxx` | Clang compiler + compiler-rt builtins + /etc/clang config files (out-of-tree build against libllvm) |
 | **`clang22`** | `develop` | 22.1.5 | Apache-2.0 | any | `musl`, `libllvm22`, `libcxx22` | `libllvm22`, `cmake`, `samurai`, `python3`, `libcxx22` | Parallel Clang 22 under `/lib/llvm22`; exposes `/bin/clang-22` and `/bin/clang++-22` without replacing `/bin/clang` |
 | **`cmake`** | `develop` | 4.1.0 | BSD-3-Clause | any | `musl` | `clang`, `python3`, `samurai` | Cross-platform build system generator |
 | **`cni-plugins`** | `extra` | 1.9.1 | Apache-2.0 | any | `musl` | `go` | CNI network plugins for container networking |
 | **`containerd`** | `extra` | 2.2.2-r2 | Apache-2.0 | any | `musl` | `go` | Industry-standard container runtime |
-| **`curl`** | `core` | 8.11.1-r6 | MIT | any | `musl`, `libressl`, `zlib`, `libnghttp2` | `clang`, `cmake`, `samurai`, `libressl`, `zlib`, `libnghttp2` | Command-line tool and library for transferring data with URLs |
+| **`curl`** | `core` | 8.24.0 | MIT | any | `musl`, `libcurl`, `libressl`, `libressl-libs`, `zlib`, `libnghttp2` | `clang`, `cmake`, `samurai`, `libressl-libs`, `libressl`, `zlib`, `libnghttp2` | Command-line URL transfer tool and libcurl development files |
 | **`derper`** | `extra` | 1.96.5 | BSD-3-Clause | any | `musl` | `go` | Tailscale DERP relay server |
 | **`dhcpcd`** | `core` | 10.1.0-r10 | BSD-2-Clause | any | `musl`, `openrc` | `clang`, `make`, `jonerix-headers` | RFC2131-compliant DHCP client daemon |
 | **`docker`** | `extra` | 27.5.1-r4 | Apache-2.0 | any | `musl`, `containerd`, `runc`, `cni-plugins`, `tini`, `iproute-go`, `stormwall >= 1.1.0` | `go` | Docker daemon (dockerd + docker-proxy) — container engine backed by containerd; ships OpenRC service and default daemon.json |
@@ -70,6 +70,7 @@ Generated from tracked `packages/**/recipe.toml` -- **145 recipes**. All jonerix
 | **`jonerix-autotools-vendor`** | `develop` | 1.0.1 | 0BSD | any | - | - | Autotools build/host triple identifies as jonerix (CONFIG_SITE /etc/jonerix-config.site + opt-in patched config.guess/config.sub in /share/jonerix/build-aux/). Drags in via libllvm runtime dep for everyone on the toolchain. build-aux files ride along under their upstream Autoconf-exception-3.0. |
 | **`jonerix-ext4-rescue`** | `extra` | 0.1.0-r1 | 0BSD | any | - | `rust` | Reset a corrupted ext4 inode's extent header so the file can be rm'd |
 | **`jonerix-headers`** | `develop` | 4.19.88-r3 | 0BSD AND BSD-3-Clause | any | - | - | Linux UAPI kernel headers for jonerix package builds + BSD sys/queue.h compat |
+| **`jonerix-keys`** | `core` | 20261218 | 0BSD | any | - | - | Public keys jpkg verifies the jonerix repository INDEX and every package against (/etc/jpkg/keys) |
 | **`jonerix-logrotate`** | `core` | 1.0.0 | MIT | any | `mksh`, `toybox`, `pigz` | `mksh` | Hourly size-capped copytruncate rotation of /var/log/*.log (POSIX sh + snooze cron.d job) |
 | **`jonerix-mlfq`** | `extra` | 0.1.1 | MIT | any | `musl` | `rust` | MLFQ scheduler with macOS-style interactivity heuristics for Linux sched_ext |
 | **`jonerix-netutils`** | `core` | 0.2.0-r2 | BSD-3-Clause AND MIT | any | `musl` | `go` | Network userspace tools (ip, brctl, netstat, arp, arping, ifconfig, route, iptunnel, tunctl, ss, ethtool) — Go implementations, replaces iproute-go + toybox network applets |
@@ -77,9 +78,10 @@ Generated from tracked `packages/**/recipe.toml` -- **145 recipes**. All jonerix
 | **`jonerix-os-info`** | `extra` | 1.0.0 | 0BSD | any | `toybox` | - | Legacy distro-marker files (/etc/lsb-release, /etc/jonerix-release, /etc/system-release{,-cpe}, /etc/issue, /etc/issue.net) regenerated from /etc/os-release at install/upgrade time |
 | **`jonerix-raspi5-fixups`** | `extra` | 1.6.35 | 0BSD | aarch64 | `musl`, `openrc`, `python3`, `shadow`, `toybox` | `rust` | Hardware fixups for jonerix on Raspberry Pi 5 (EEE, fan, onboard WiFi, OpenRC-backed reboot, cold-reboot, wake-on-power, RTC coin-cell monitor) + adduser safety + legacy bootstrap cleanup + fstab rescue + errors=remount-ro |
 | **`jonerix-util`** | `extra` | 0.1.1-r0 | 0BSD | any | `musl` | `clang`, `rust` | Clean-room permissive-licensed replacement for parts of util-linux (lscpu, hwclock, ionice, nsenter, chsh) |
-| **`jpkg`** | `core` | 2.2.13 | 0BSD | any | `musl`, `mksh` | `rust` | jonerix package manager (Rust 2.0 — supersedes the C jpkg 1.1.5) |
+| **`jpkg`** | `core` | 2.2.14 | 0BSD | any | `musl`, `mksh`, `jonerix-keys` | `rust` | jonerix package manager (Rust 2.0 — supersedes the C jpkg 1.1.5) |
 | **`jq`** | `core` | 1.8.1 | MIT | any | `musl` | `clang`, `make`, `exproxide`, `jonerix-headers` | Lightweight and flexible command-line JSON processor |
 | **`libarchive`** | `core` | 3.8.6-r5 | Apache-2.0 | any | `musl`, `zlib`, `xz`, `zstd`, `lz4`, `libressl` | `clang`, `cmake`, `samurai`, `libressl`, `zlib`, `xz`, `zstd`, `lz4` | Multi-format archive and compression library with bsdtar |
+| **`libcurl`** | `core` | 8.24.0 | MIT | any | `musl`, `libressl-libs`, `zlib`, `libnghttp2` | `clang`, `cmake`, `samurai`, `libressl-libs`, `libressl`, `zlib`, `libnghttp2` | Shared libcurl with HTTP/2 and LibreSSL 4.4 |
 | **`libcxx`** | `develop` | 21.1.2-r1 | Apache-2.0 | any | `musl` | `clang`, `cmake`, `samurai`, `python3` | LLVM libc++, libc++abi, and libunwind runtime with corrected libunwind SONAME |
 | **`libcxx22`** | `develop` | 22.1.5 | Apache-2.0 | any | `musl` | `clang`, `cmake`, `samurai`, `python3` | Parallel LLVM 22 libc++, libc++abi, and libunwind runtime under `/lib/llvm22`; does not replace system libc++ |
 | **`libdisplay-info`** | `extra` | 0.3.0 | MIT | any | `musl` | `clang`, `meson`, `samurai`, `pkgconf`, `python3`, `hwdata-stub` | Parse EDID / DisplayID monitor metadata (libdisplay-info, di-edid-decode) |
@@ -90,11 +92,12 @@ Generated from tracked `packages/**/recipe.toml` -- **145 recipes**. All jonerix
 | **`libinput`** | `extra` | 1.31.2 | MIT | any | `musl`, `libevdev`, `mtdev`, `libudev-zero` | `clang`, `meson`, `samurai`, `pkgconf`, `python3`, `libevdev`, `mtdev`, `libudev-zero`, `jonerix-headers` | Input handling for Wayland compositors and X.Org evdev driver (path backend only — no udev/libwacom). Acceleration, gestures, tap-to-click, palm rejection. |
 | **`libllvm`** | `develop` | 21.1.2-r2 | Apache-2.0 | any | `musl`, `libcxx`, `zstd`, `zlib`, `jonerix-autotools-vendor` | `clang`, `cmake`, `samurai`, `python3`, `libcxx` | LLVM core: libLLVM-21.so, headers, cmake configs, llvm-config, core llvm-* tools |
 | **`libllvm22`** | `develop` | 22.1.5 | Apache-2.0 | any | `musl`, `libcxx22`, `zstd`, `zlib`, `jonerix-autotools-vendor` | `clang`, `cmake`, `samurai`, `python3`, `libcxx22` | Parallel LLVM 22 core under `/lib/llvm22`; exposes suffixed `/bin/llvm-*-22` commands only |
-| **`libnghttp2`** | `extra` | 1.69.0-r1 | MIT | any | `musl` | `clang`, `make`, `pkgconf` | HTTP/2 C library and tools (nghttp2) |
+| **`libnghttp2`** | `extra` | 1.71.0 | MIT | any | `musl` | `clang`, `make`, `pkgconf`, `onetrueawk` | HTTP/2 C library (libnghttp2), used by curl for HTTP/2 |
 | **`libnghttp3`** | `extra` | 1.13.0-r1 | MIT | any | `musl` | `clang`, `make`, `pkgconf` | HTTP/3 C library (nghttp3) — implements RFC 9114 framing and QPACK |
 | **`libngtcp2`** | `extra` | 1.18.0-r1 | MIT | any | `musl`, `libressl` | `clang`, `make`, `pkgconf`, `libressl` | QUIC C library (ngtcp2) — implements RFC 9000 / 9001 |
 | **`libpng`** | `extra` | 1.6.45 | libpng-2.0 | any | `musl`, `zlib` | `clang`, `cmake`, `samurai`, `zlib` | Reference PNG codec (libpng + pngfix + pnginfo + pngtest) |
-| **`libressl`** | `core` | 4.0.0-r1 | ISC | any | `musl` | `clang`, `cmake`, `samurai` | Free TLS/crypto stack from OpenBSD (provides libssl, libcrypto, libtls) |
+| **`libressl`** | `core` | 4.4.1 | ISC | any | `musl`, `libressl-libs` | `clang`, `cmake`, `samurai` | LibreSSL headers, linker links, trust bundle and temporary 4.0 compatibility libraries |
+| **`libressl-libs`** | `core` | 4.4.1 | ISC | any | `musl` | `clang`, `cmake`, `samurai` | LibreSSL shared libraries for the libcrypto 57, libssl 60 and libtls 33 ABIs |
 | **`libudev-zero`** | `extra` | 1.0.3 | ISC | any | `musl` | `clang`, `make`, `jonerix-headers` | Drop-in libudev ABI stub (no systemd / no eudev). libinput + Mesa link cleanly; device enumeration returns empty. Compositors use libinput's path backend instead of udev-enumerated devices |
 | **`libxkbcommon`** | `extra` | 1.9.2 | MIT | any | `musl`, `xkeyboard-config` | `clang`, `meson`, `samurai`, `pkgconf`, `byacc`, `wayland`, `wayland-protocols` | XKB keymap handling library for Wayland clients and compositors (libxkbcommon + xkbcli) |
 | **`libyaml`** | `core` | 0.2.5 | MIT | any | `musl` | `libllvm`, `clang`, `lld`, `make` | YAML 1.1 parser and emitter library |
@@ -114,7 +117,7 @@ Generated from tracked `packages/**/recipe.toml` -- **145 recipes**. All jonerix
 | **`mesa`** | `extra` | 25.0.7-r1 | MIT | any | `musl`, `libcxx`, `libdrm`, `wayland`, `libxkbcommon`, `libllvm`, `libudev-zero`, `expat`, `zlib`, `zstd` | `clang`, `meson`, `samurai`, `pkgconf`, `python3`, `byacc`, `flex`, `m4oxide`, `wayland`, `wayland-protocols`, `libxkbcommon`, `libdrm`, `libudev-zero`, `libcxx`, `libllvm`, `expat`, `zlib`, `zstd`, `jonerix-headers` | Mesa 3D graphics library — OpenGL / OpenGL ES / EGL / GBM / Vulkan. Pi 5 (v3d + broadcom Vulkan) + WSL2 (d3d12) + llvmpipe CPU fallback |
 | **`mksh`** | `core` | R59c-r3 | MirOS | any | `musl`, `toybox` | `clang` | MirBSD Korn Shell — POSIX shell for /bin/sh |
 | **`mtdev`** | `extra` | 1.1.7 | MIT | any | `musl` | `clang`, `make`, `onetrueawk`, `jonerix-headers` | Multitouch protocol translation library (kernel type-A → type-B slot protocol) used by libinput |
-| **`musl`** | `core` | 1.2.6-r3 | MIT | any | - | `clang`, `make` | Lightweight, fast, and standards-conformant C library |
+| **`musl`** | `core` | 1.2.6-r4 | MIT | any | - | `clang`, `make` | Lightweight, fast, and standards-conformant C library |
 | **`ncurses`** | `core` | 6.5-r5 | MIT | any | - | `clang`, `make` | Terminal handling library |
 | **`nerdctl`** | `extra` | 2.2.1-r1 | Apache-2.0 | any | `musl`, `containerd`, `runc`, `cni-plugins` | `go` | Docker-compatible CLI for containerd — lighter alternative to docker-cli; installs `/bin/nerdctl` (and `/bin/docker` symlink unless docker-cli is present) |
 | **`nginx`** | `extra` | 1.28.3-r3 | BSD-2-Clause | any | `musl`, `libressl`, `zlib`, `pcre2` | `clang`, `make`, `mksh`, `libressl`, `zlib`, `pcre2` | High-performance HTTP server and reverse proxy |
@@ -140,9 +143,9 @@ Generated from tracked `packages/**/recipe.toml` -- **145 recipes**. All jonerix
 | **`ripgrep`** | `core` | 15.1.0-r1 | MIT | any | `musl` | `rust` | Fast line-oriented search tool (grep replacement) |
 | **`ruby`** | `extra` | 3.4.3-r1 | BSD-2-Clause AND Ruby | any | `musl`, `libressl`, `zlib` | `clang`, `jmake`, `onetrueawk`, `mksh` | Ruby programming language interpreter |
 | **`runc`** | `extra` | 1.4.1-r3 | Apache-2.0 | any | `musl` | `go` | OCI container runtime |
-| **`rust`** | `develop` | 1.95.0 | MIT | any | `musl`, `libcxx`, `libllvm` | - | Systems programming language (jonerix-linux-musl triple, no GNU runtime; compiler, cargo, std, and system cargo defaults) |
-| **`rustdoc`** | `develop` | 1.95.0 | MIT OR Apache-2.0 | any | `rust` | - | Rust documentation generator and doctest runner split from the base compiler package |
-| **`rustfmt`** | `develop` | 1.95.0 | MIT OR Apache-2.0 | any | `rust` | - | Rust source formatter plus `cargo fmt` integration |
+| **`rust`** | `develop` | 1.100.1 | MIT | any | `musl`, `libcxx`, `zlib`, `libressl`, `libressl-libs`, `curl`, `libcurl`, `ca-certificates`, `clang`, `lld` | - | Systems programming language (jonerix-linux-musl triple, no GNU runtime) |
+| **`rustdoc`** | `develop` | 1.100.1 | MIT OR Apache-2.0 | any | `rust`, `musl`, `libcxx` | - | Rust documentation generator and doctest runner split from the base compiler package |
+| **`rustfmt`** | `develop` | 1.100.1 | MIT OR Apache-2.0 | any | `rust`, `musl`, `libcxx` | - | Rust source formatter plus `cargo fmt` integration |
 | **`rustup`** | `develop` | 1.29.0-r1 | MIT OR Apache-2.0 | any | `musl` | - | Rust toolchain manager installed without replacing jpkg-owned rustc/cargo/rustdoc/rustfmt proxies |
 | **`samurai`** | `develop` | 1.2 | Apache-2.0 | any | `musl` | `clang`, `make` | ninja-compatible build tool written in C |
 | **`seatd`** | `extra` | 0.9.3-r1 | MIT | any | `musl` | `clang`, `meson`, `samurai`, `pkgconf`, `jonerix-headers` | Minimal seat-management daemon + libseat client library for unprivileged Wayland compositors on non-systemd systems (builtin + seatd backends) |
@@ -155,7 +158,7 @@ Generated from tracked `packages/**/recipe.toml` -- **145 recipes**. All jonerix
 | **`tini`** | `extra` | 0.19.0-r2 | MIT | any | `musl` | `clang`, `cmake`, `samurai` | Minimal container init — reaps zombie processes and forwards signals; used as `docker run --init` PID 1 |
 | **`tinywl`** | `extra` | 0.20.0 | CC0 | any | `musl`, `wlroots`, `wayland`, `libxkbcommon`, `libinput`, `pixman`, `mesa`, `libdrm`, `libudev-zero`, `seatd`, `hwdata-stub`, `libdisplay-info`, `libcxx` | `clang`, `make`, `pkgconf`, `wlroots`, `wayland`, `wayland-protocols`, `libxkbcommon`, `libinput`, `pixman`, `mesa`, `libdrm`, `libudev-zero`, `seatd`, `hwdata-stub`, `libdisplay-info`, `libcxx`, `jonerix-headers` | wlroots reference compositor — stacking, no built-in chrome (CSD only).  Alt+drag to move, Alt+right-drag to resize, Alt+F1 cycle focus, Alt+Esc exit.  Run with -s <cmd> to launch a startup client (typically foot). |
 | **`tmux`** | `extra` | 3.6a-r1 | ISC | any | `musl`, `ncurses`, `libevent` | `clang`, `make`, `exproxide`, `libevent`, `ncurses`, `jonerix-headers`, `byacc` | Terminal multiplexer |
-| **`toybox`** | `core` | 0.8.11-r16 | 0BSD | any | `musl`, `libressl` | `clang`, `brash`, `jonerix-headers`, `libressl` | BSD-licensed coreutils replacement |
+| **`toybox`** | `core` | 0.8.11-r17 | 0BSD | any | `musl` | `clang`, `brash`, `jonerix-headers`, `onetrueawk` | BSD-licensed coreutils replacement |
 | **`tzdata`** | `core` | 2026a | Public-Domain | any | `musl` | `clang` | IANA time zone database (zoneinfo data plus zic/zdump tools) |
 | **`unbound`** | `core` | 1.22.0-r5 | BSD-3-Clause | any | `musl`, `libressl`, `expat` | `clang`, `make`, `jonerix-headers`, `libressl`, `expat` | Validating, recursive, and caching DNS resolver |
 | **`unzip`** | `extra` | 0.1.0 | Apache-2.0 | any | `libarchive` | - | Compatibility package: /bin/unzip → /bin/bsdunzip (libarchive) |
@@ -167,6 +170,6 @@ Generated from tracked `packages/**/recipe.toml` -- **145 recipes**. All jonerix
 | **`wpa_supplicant`** | `extra` | 2.11-r2 | BSD-3-Clause | any | `musl`, `libressl`, `nloxide` | `clang`, `jmake`, `jonerix-headers`, `libressl`, `nloxide` | WPA/WPA2/WPA3 supplicant for wireless network authentication |
 | **`xkeyboard-config`** | `extra` | 2.47 | MIT | any | - | `clang`, `meson`, `samurai`, `pkgconf`, `python3` | Keyboard layout database for libxkbcommon (XKB rules, models, variants, options) |
 | **`xz`** | `core` | 5.8.2-r2 | 0BSD | any | `musl` | `clang`, `cmake`, `samurai` | XZ compression utilities and liblzma (with development headers) |
-| **`zlib`** | `core` | 1.3.2-r1 | Zlib | any | `musl` | `clang`, `make` | General-purpose compression library |
+| **`zlib`** | `core` | 1.4 | Zlib | any | `musl` | `clang`, `make` | General-purpose compression library |
 | **`zsh`** | `extra` | 5.9-r16 | MIT | any | `musl`, `ncurses` | `clang`, `make` | Z shell — feature-rich interactive shell |
 | **`zstd`** | `core` | 1.5.6 | BSD-3-Clause | any | `musl` | `clang`, `cmake`, `samurai` | Zstandard compression library and tool |

@@ -50,6 +50,11 @@ pub enum InstallError {
         name: String,
         key_id: String,
     },
+    /// Signatures are required and the keyring holds no usable key.
+    Keyring(crate::sign::SignError),
+    /// The package was refused before anything was written to the root
+    /// (a payload that would leave the staging tree or the target root).
+    Refused(String),
     /// I/O error tied to a specific filesystem path.
     ///
     /// Used wherever the bare `io::Error` would lose the path that triggered
@@ -98,6 +103,8 @@ impl fmt::Display for InstallError {
             InstallError::UnknownSigningKey { name, key_id } => {
                 write!(f, "unknown signing key {key_id} for package {name}")
             }
+            InstallError::Keyring(e) => write!(f, "{e}"),
+            InstallError::Refused(why) => write!(f, "package refused: {why}"),
             InstallError::FileOp { path, op, source } => {
                 write!(f, "cannot {op} at {}: {source}", path.display())
             }
@@ -207,11 +214,27 @@ pub fn build_manifest(tree_root: &Path) -> io::Result<Vec<FileEntry>> {
             .to_string_lossy()
             .into_owned();
 
+        // The manifest is line based (`<sha256> <mode> <path>[ -> <target>]`):
+        // a name holding a line break would add lines of its own to it, and
+        // one holding " -> " would read back as a symlink.
+        if rel.contains(['\n', '\r']) || rel.contains(" -> ") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("payload path {rel:?} cannot be recorded in a manifest (line break or \" -> \" in its name)"),
+            ));
+        }
+
         let meta = abs.symlink_metadata()?;
         let mode = meta.mode();
 
         if meta.file_type().is_symlink() {
             let target = fs::read_link(abs)?.to_string_lossy().into_owned();
+            if target.contains(['\n', '\r']) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("symlink {rel:?} has a line break in its target; it cannot be recorded in a manifest"),
+                ));
+            }
             entries.push(FileEntry {
                 path: rel,
                 sha256: String::new(), // db.rs serialises the zeros sentinel for symlinks
@@ -249,89 +272,181 @@ pub fn build_manifest(tree_root: &Path) -> io::Result<Vec<FileEntry>> {
 
 // ─── run_hook ─────────────────────────────────────────────────────────────────
 
-/// Run a shell hook string in the context of `rootfs`.
+/// How a package hook is run for a given root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPlan {
+    /// The root is `/`: run the body with `/bin/sh` on this system.
+    Live,
+    /// Another root, jpkg is uid 0 and the root has a `/bin/sh`: chroot
+    /// into it and run the body there.
+    Chroot,
+    /// Another root that cannot be chrooted into (not uid 0, or no shell in
+    /// it yet) and `JPKG_HOST_HOOKS=1`: run the body on THIS system with
+    /// `JPKG_ROOT` and `DESTDIR` naming the root.
+    HostForRoot,
+    /// Another root that cannot be chrooted into: do not run the hook.
+    Skip,
+}
+
+/// `JPKG_HOST_HOOKS=1`: hooks for a root that cannot be chrooted into run
+/// on the host (the behaviour of every jpkg before 2.2.14).
+pub fn host_hooks_allowed_by_env() -> bool {
+    std::env::var("JPKG_HOST_HOOKS").as_deref() == Ok("1")
+}
+
+/// Decide how a hook is run.  Pure: `is_root` and `host_hooks` are what
+/// [`run_hook`] reads from the process (uid 0, `JPKG_HOST_HOOKS=1`).
 ///
-/// # Strategy (mirrors cmd_install.c:36-131)
-///
-/// 1. If the hook body is empty, do nothing (return Ok).
-/// 2. If uid == 0 AND rootfs != "/" AND rootfs/bin/sh exists:
-///    - Bind-mount /dev, /proc, /sys into the rootfs via a POSIX shell wrapper
-///      (same approach as the C code — we shell out to system() for the mounts
-///      rather than calling nix::mount directly, because that keeps us free of
-///      Linux-only mount(2) syscalls and matches the C's portability posture).
-///    - Pass the hook body to the chrooted shell via a heredoc with the unique
-///      delimiter `__JPKG_HOOK_EOF__` so shell metacharacters survive two
-///      layers of parsing.
-///    - Unmount in reverse on exit (via shell trap).
-/// 3. Otherwise (non-root, or rootfs == "/", or no /bin/sh yet):
-///    - Run `/bin/sh -c <body>` on the host with `JPKG_ROOT=<rootfs>` and
-///      `DESTDIR=<rootfs>` in the environment.
-///    - This is the fallback the C code uses (cmd_install.c:107-122) and is
-///      also the path taken during tests (which run unprivileged).
-///
-/// Returns `Err(io::Error)` on execution failure; hook non-zero exit is mapped
-/// to `InstallError::HookFailed` by the callers in install.rs.
-pub fn run_hook(rootfs: &Path, hook_body: &str) -> io::Result<ExitStatus> {
-    if hook_body.is_empty() {
-        // Simulate a zero exit so callers don't have to special-case this.
-        return Ok(std::process::Command::new("true").status()?);
+/// Whether the root has a shell is asked inside the root: `<root>/bin/sh`
+/// is resolved the way a chroot would, so a link that only resolves on the
+/// host does not count.
+pub fn hook_plan(rootfs: &Path, is_root: bool, host_hooks: bool) -> HookPlan {
+    if rootfs == Path::new("/") {
+        return HookPlan::Live;
     }
+    let has_shell = crate::config::resolve_in_root(rootfs, Path::new("bin/sh")).is_some_and(|p| p.is_file());
+    if is_root && has_shell {
+        HookPlan::Chroot
+    } else if host_hooks {
+        HookPlan::HostForRoot
+    } else {
+        HookPlan::Skip
+    }
+}
 
-    let rootfs_str = rootfs.to_string_lossy();
-
-    // Decide which execution path to take.
-    let use_chroot = {
-        // uid == 0 check (nix::unistd::getuid()).
-        let is_root = nix::unistd::getuid().is_root();
-        let not_slash = rootfs != Path::new("/");
-        let sh_exists = rootfs.join("bin/sh").exists();
-        is_root && not_slash && sh_exists
-    };
-
-    if use_chroot {
-        // Build the outer shell script that mounts, chroots, and unmounts.
-        // The heredoc delimiter is chosen to be unlikely in any real hook body.
-        let script = format!(
-            r#"ROOT='{root}'
+/// The shell script that prepares a root, chroots into it and runs the hook
+/// it reads from its standard input.  It is a constant: the root is passed
+/// as the positional parameter `$1` and the hook body arrives on stdin (the
+/// chrooted `sh -s` inherits it), so neither is ever pasted into shell
+/// text.  A hook body can therefore not end a here-document early, and a
+/// root path with a quote in it cannot break out of a quoted string.
+const CHROOT_HOOK_SCRIPT: &str = r#"ROOT=$1
 mkdir -p "$ROOT/dev" "$ROOT/proc" "$ROOT/sys" 2>/dev/null
-_unmount() {{
+_unmount() {
     umount "$ROOT/sys"  2>/dev/null || true
     umount "$ROOT/proc" 2>/dev/null || true
     umount "$ROOT/dev"  2>/dev/null || true
-}}
+}
 mountpoint -q "$ROOT/dev" 2>/dev/null || mount --bind /dev "$ROOT/dev" 2>/dev/null || true
 mountpoint -q "$ROOT/proc" 2>/dev/null || mount -t proc proc "$ROOT/proc" 2>/dev/null || mount --bind /proc "$ROOT/proc" 2>/dev/null || true
 mountpoint -q "$ROOT/sys" 2>/dev/null || mount -t sysfs sysfs "$ROOT/sys" 2>/dev/null || mount --bind /sys "$ROOT/sys" 2>/dev/null || true
 trap _unmount EXIT INT TERM
-chroot "$ROOT" /bin/sh <<'__JPKG_HOOK_EOF__'
-{body}
-__JPKG_HOOK_EOF__
+chroot "$ROOT" /bin/sh -s
 _rc=$?
 _unmount
 trap - EXIT INT TERM
 exit $_rc
-"#,
-            root = rootfs_str,
-            body = hook_body,
-        );
-        // JPKG_CONFFILES=1: this jpkg protects config files (2.2.11); a hook
-        // can test it (see docs/packaging.md before relying on it to drop a
-        // carry).  chroot inherits it.
-        Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&script)
-            .env("JPKG_CONFFILES", "1")
-            .status()
-    } else {
-        // Non-root or no /bin/sh in rootfs yet — run on host with env vars.
-        // Mirrors cmd_install.c:107-122.
-        Command::new("/bin/sh")
-            .arg("-c")
-            .arg(hook_body)
-            .env("JPKG_ROOT", rootfs_str.as_ref())
-            .env("DESTDIR", rootfs_str.as_ref())
-            .env("JPKG_CONFFILES", "1")
-            .status()
+"#;
+
+/// Run `program args...` with `body` on its standard input and wait for it.
+/// The body is written from a thread so a hook that never reads its input
+/// (or a body larger than a pipe) cannot block jpkg.
+fn run_with_stdin(mut cmd: Command, body: &str) -> io::Result<ExitStatus> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+    let stdin = child.stdin.take();
+    let text = body.to_owned();
+    let writer = std::thread::spawn(move || {
+        if let Some(mut pipe) = stdin {
+            // The shell may exit before it has read everything (`exit 0`
+            // early in a hook): a broken pipe is not an error.
+            let _ = pipe.write_all(text.as_bytes());
+            let _ = pipe.write_all(b"\n");
+        }
+    });
+    let status = child.wait();
+    let _ = writer.join();
+    status
+}
+
+/// A zero exit status, for hooks that are not run.
+fn success_status() -> io::Result<ExitStatus> {
+    Command::new("true").status()
+}
+
+/// Run a hook body from a package's metadata.toml.
+///
+/// 1. An empty body does nothing.
+/// 2. Root `/` ([`HookPlan::Live`]): `/bin/sh -c <body>` on this system with
+///    `JPKG_ROOT=/` and `DESTDIR=/` in the environment.
+/// 3. Another root with a shell, as uid 0 ([`HookPlan::Chroot`]):
+///    /dev, /proc and /sys are mounted into the root by a constant wrapper
+///    script, which then runs `chroot <root> /bin/sh -s` with the hook body
+///    on standard input and unmounts on exit.  The environment is inherited
+///    (so `JPKG_ROOT` still names the root as the host sees it, which the
+///    hooks of openrc, shadow and sudo test for).
+/// 4. Another root that cannot be chrooted into: the hook is **not run**
+///    and a warning says so ([`HookPlan::Skip`]).  Before 2.2.14 it ran on
+///    the host, as the invoking user, with `JPKG_ROOT` set; a hook that
+///    does not honour `JPKG_ROOT` then changed the host.  `JPKG_HOST_HOOKS=1`
+///    restores that ([`HookPlan::HostForRoot`]).
+///
+/// `JPKG_CONFFILES=1` is exported in every case (see docs/packaging.md).
+///
+/// Returns `Err(io::Error)` on execution failure; hook non-zero exit is mapped
+/// to `InstallError::HookFailed` by the callers in install.rs.  A skipped
+/// hook reports success.
+pub fn run_hook(rootfs: &Path, hook_body: &str) -> io::Result<ExitStatus> {
+    run_hook_with(
+        rootfs,
+        hook_body,
+        hook_plan(rootfs, nix::unistd::getuid().is_root(), host_hooks_allowed_by_env()),
+    )
+}
+
+/// [`run_hook`] with the decision already taken.
+pub fn run_hook_with(rootfs: &Path, hook_body: &str, plan: HookPlan) -> io::Result<ExitStatus> {
+    if hook_body.is_empty() {
+        // Simulate a zero exit so callers don't have to special-case this.
+        return success_status();
+    }
+
+    match plan {
+        HookPlan::Chroot => {
+            // `sh -c <script> <name> <root>`: the root is "$1" inside the
+            // constant script; the body goes to the chrooted shell's stdin.
+            // JPKG_CONFFILES=1: this jpkg protects config files (2.2.11); a
+            // hook can test it (see docs/packaging.md before relying on it
+            // to drop a carry).  chroot inherits it.
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(CHROOT_HOOK_SCRIPT)
+                .arg("jpkg-hook")
+                .arg(rootfs.as_os_str())
+                .env("JPKG_CONFFILES", "1");
+            run_with_stdin(cmd, hook_body)
+        }
+        HookPlan::Live | HookPlan::HostForRoot => {
+            if plan == HookPlan::HostForRoot {
+                log::warn!(
+                    "JPKG_HOST_HOOKS=1: running a package hook for the root {} on this system, \
+                     not inside that root",
+                    rootfs.display()
+                );
+            }
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(hook_body)
+                .env("JPKG_ROOT", rootfs.as_os_str())
+                .env("DESTDIR", rootfs.as_os_str())
+                .env("JPKG_CONFFILES", "1")
+                .status()
+        }
+        HookPlan::Skip => {
+            let first = hook_body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            let shown: String = first.chars().take(60).collect();
+            log::warn!(
+                "PACKAGE HOOK NOT RUN for the root {root}: jpkg cannot chroot into it ({why}), and \
+                 running the hook on this system could change this system instead of the root.  \
+                 The hook starts with: {shown:?}.  Install a shell into the root first (musl, \
+                 toybox, mksh) and reinstall the package there, or set JPKG_HOST_HOOKS=1 to run \
+                 hooks on this system with JPKG_ROOT/DESTDIR naming the root, as jpkg did before 2.2.14.",
+                root = rootfs.display(),
+                why = if nix::unistd::getuid().is_root() { "it has no /bin/sh yet" } else { "jpkg is not running as root" },
+            );
+            success_status()
+        }
     }
 }
 
@@ -358,28 +473,89 @@ exit $_rc
 /// 4. If dest is an existing symlink, recreate it.
 /// 5. Remove `src/` tree after copying.
 pub fn flatten_merged_usr(destdir: &Path) -> io::Result<()> {
-    flatten_dir_into(destdir, "usr", destdir)?;
-    let lib_dest = destdir.join("lib");
-    fs::create_dir_all(&lib_dest)?;
-    flatten_dir_into(destdir, "lib64", &lib_dest)?;
+    let mut merged = flatten_dir_into(destdir, "usr", destdir)?;
+    // Only a real lib64/ directory is merged, and only into a real lib/.
+    if destdir.join("lib64").symlink_metadata().is_ok_and(|m| m.file_type().is_dir()) {
+        let lib_dest = destdir.join("lib");
+        ensure_real_dir(&lib_dest)?;
+        merged |= flatten_dir_into(destdir, "lib64", &lib_dest)?;
+    }
+    if merged {
+        // Relative links were validated where the archive had them.  The
+        // merge moved them up a level: `usr/a/b/l -> ../../../x` stayed
+        // inside the tree, `a/b/l -> ../../../x` does not.
+        revalidate_symlinks(destdir)?;
+    }
     Ok(())
 }
 
-/// Move all contents of `destdir/<src_name>/` into `dest_dir/`, then remove the src dir.
-fn flatten_dir_into(destdir: &Path, src_name: &str, dest_dir: &Path) -> io::Result<()> {
+fn flatten_refused(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// Make sure `dir` is a real directory (never a symlink to one), creating
+/// it when nothing is there.  The parent is known to be a real directory.
+fn ensure_real_dir(dir: &Path) -> io::Result<()> {
+    match dir.symlink_metadata() {
+        Ok(m) if m.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(flatten_refused(format!(
+            "payload cannot be merged: {} is not a directory but a usr/ or lib64/ subtree needs it to be one",
+            dir.display()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(dir),
+        Err(e) => Err(e),
+    }
+}
+
+/// Check every symlink of the staged tree against
+/// [`crate::archive::validate_symlink_target`] at its final place.
+fn revalidate_symlinks(stage: &Path) -> io::Result<()> {
+    for entry in WalkDir::new(stage).into_iter() {
+        let entry =
+            entry.map_err(|e| io::Error::new(io::ErrorKind::Other, format!("walkdir: {e}")))?;
+        if !entry.path_is_symlink() {
+            continue;
+        }
+        let link = entry.path();
+        let target = fs::read_link(link)?;
+        let parent = link.parent().unwrap_or(stage);
+        crate::archive::validate_symlink_target(parent, &target, stage).map_err(|msg| {
+            flatten_refused(format!(
+                "{} once usr/ is merged into the package root: {msg}",
+                link.strip_prefix(stage).unwrap_or(link).display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Move all contents of `destdir/<src_name>/` into `dest_dir/`, then remove
+/// the src dir.  Returns whether there was anything to merge.
+///
+/// Nothing here follows a symlink: directories are only merged into real
+/// directories, and files and links are renamed into place (which replaces
+/// a link at the destination instead of writing through it).  A payload
+/// that ships `bin -> /somewhere` next to `usr/bin/x` is refused; before
+/// 2.2.14 `x` was copied through the link, out of the staging tree.
+fn flatten_dir_into(destdir: &Path, src_name: &str, dest_dir: &Path) -> io::Result<bool> {
     let src = destdir.join(src_name);
 
     // Only act on a real directory, not a symlink.
     match src.symlink_metadata() {
         Ok(m) if m.file_type().is_dir() => {}
-        _ => return Ok(()), // not present or is a symlink — nothing to do
+        _ => return Ok(false), // not present or is a symlink — nothing to do
     }
 
-    // Walk src, recreate tree under dest_dir.
+    // Walk src top-down, recreate tree under dest_dir.  A directory is
+    // visited before its contents, so by the time an entry is placed every
+    // directory above its destination has been checked to be a real one.
     for entry in WalkDir::new(&src).sort_by_file_name().into_iter() {
         let entry =
             entry.map_err(|e| io::Error::new(io::ErrorKind::Other, format!("walkdir: {e}")))?;
         let abs = entry.path();
+        if abs == src {
+            continue;
+        }
         // SAFETY: every `abs` came from `WalkDir::new(&src)`, so
         // `strip_prefix(&src)` always succeeds.  The expect is unreachable.
         let rel = abs.strip_prefix(&src).expect("walkdir child of src");
@@ -387,32 +563,33 @@ fn flatten_dir_into(destdir: &Path, src_name: &str, dest_dir: &Path) -> io::Resu
 
         let m = abs.symlink_metadata()?;
 
-        if m.file_type().is_symlink() {
-            let target = fs::read_link(abs)?;
-            // Remove existing dest if it exists.
-            if dest.symlink_metadata().is_ok() {
-                if dest.symlink_metadata()?.is_dir() {
-                    fs::remove_dir_all(&dest)?;
-                } else {
-                    fs::remove_file(&dest)?;
-                }
+        if m.is_dir() {
+            let existed = dest.symlink_metadata().is_ok();
+            ensure_real_dir(&dest)?;
+            if !existed {
+                fs::set_permissions(&dest, fs::Permissions::from_mode(m.mode() & 0o7777))?;
             }
-            std::os::unix::fs::symlink(target, &dest)?;
-        } else if m.is_dir() {
-            fs::create_dir_all(&dest)?;
         } else {
-            // Regular file — overwrite.
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
+            // A file or a link.  Whatever non-directory is at the
+            // destination is replaced, never followed.
+            match dest.symlink_metadata() {
+                Ok(dm) if dm.file_type().is_dir() => {
+                    return Err(flatten_refused(format!(
+                        "payload cannot be merged: {}/{} is a file or link, but the payload also ships a directory at that path",
+                        src_name,
+                        rel.display()
+                    )));
+                }
+                _ => {}
             }
-            fs::copy(abs, &dest)?;
+            fs::rename(abs, &dest)?;
         }
     }
 
-    // Remove the now-duplicated source tree.
+    // Only directories are left.
     fs::remove_dir_all(&src)?;
 
-    Ok(())
+    Ok(true)
 }
 
 // ─── install_files ────────────────────────────────────────────────────────────
@@ -486,7 +663,7 @@ fn install_files(stage_dir: &Path, rootfs: &Path, pass: Pass) -> Result<(), Inst
         let rel = abs
             .strip_prefix(stage_dir)
             .expect("walkdir child of stage_dir");
-        let dest = rootfs.join(rel);
+        let dest = dest_in_root(rootfs, rel)?;
 
         let m = wrap_io(abs.symlink_metadata(), abs, "stat staged file")?;
 
@@ -532,7 +709,13 @@ fn install_files(stage_dir: &Path, rootfs: &Path, pass: Pass) -> Result<(), Inst
             )?;
         } else if m.is_dir() {
             let existed = dest.symlink_metadata().is_ok();
-            wrap_io(fs::create_dir_all(&dest), &dest, "create directory")?;
+            if rootfs == Path::new("/") {
+                wrap_io(fs::create_dir_all(&dest), &dest, "create directory")?;
+            } else {
+                // A link at this path is followed inside the root, never
+                // on the host.
+                wrap_io(crate::config::dir_in_root(rootfs, rel), &dest, "create directory")?;
+            }
             if !existed {
                 wrap_io(
                     fs::set_permissions(&dest, fs::Permissions::from_mode(m.mode() & 0o7777)),
@@ -540,6 +723,12 @@ fn install_files(stage_dir: &Path, rootfs: &Path, pass: Pass) -> Result<(), Inst
                     "set directory mode",
                 )?;
             }
+        } else if crate::config::is_key_path(&rel.to_string_lossy()) {
+            // A package signing key: written under a scratch name and
+            // renamed into place, so the keyring never lacks the key while
+            // it is being replaced (the scratch name does not end in .pub
+            // and is never loaded as a key).
+            install_config_object(abs, &dest, &m)?;
         } else {
             // Regular file — remove any existing symlink/file at dest first so
             // we do not inadvertently write through a symlink.  Tolerate
@@ -566,6 +755,32 @@ fn install_files(stage_dir: &Path, rootfs: &Path, pass: Pass) -> Result<(), Inst
         }
     }
     Ok(())
+}
+
+/// Where the staged entry `rel` goes in `rootfs`.
+///
+/// For the live root that is `/` + `rel`.  For any other root the parent
+/// directory is resolved the way a chroot into the root would resolve it
+/// ([`crate::config::dir_in_root`]): a link of the target tree that is
+/// absolute, or that climbs with `..`, leads to a place inside the root,
+/// never to the host.  Before 2.2.14 the host kernel resolved such a link
+/// and the file landed on the machine running jpkg.
+fn dest_in_root(rootfs: &Path, rel: &Path) -> Result<PathBuf, InstallError> {
+    if rootfs == Path::new("/") {
+        return Ok(rootfs.join(rel));
+    }
+    let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
+        return Ok(rootfs.join(rel));
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(rootfs.join(name));
+    }
+    let dir = wrap_io(
+        crate::config::dir_in_root(rootfs, parent),
+        &rootfs.join(parent),
+        "resolve directory inside the target root",
+    )?;
+    Ok(dir.join(name))
 }
 
 /// Which entries [`install_files`] writes.
@@ -1270,7 +1485,9 @@ fn clean_old_files_for_upgrade(
             .unwrap_or(false);
         if is_dir_in_old && is_symlink_in_new {
             // Verify the on-disk dir is entirely owned by the old package.
-            let on_disk = rootfs.join(&old.path);
+            let Some(on_disk) = crate::config::existing_in_root(rootfs, Path::new(&old.path)) else {
+                continue; // nothing at that path inside this root
+            };
             // Use symlink_metadata to avoid following a stray symlink at the
             // ownership-check target (defence in depth — the old manifest
             // says it's a dir, but if reality differs we just bail).
@@ -1412,7 +1629,9 @@ fn clean_old_files_for_upgrade(
             );
             continue;
         }
-        let on_disk = rootfs.join(&old.path);
+        let Some(on_disk) = crate::config::existing_in_root(rootfs, Path::new(&old.path)) else {
+            continue; // nothing at that path inside this root
+        };
         if old.is_dir {
             // Defer; remove after all child files are unlinked.
             stale_dirs.push(on_disk);
@@ -1526,6 +1745,10 @@ pub fn extract_and_register(
     // Use metadata_str() rather than metadata() so a corrupt archive with
     // non-UTF-8 metadata bytes returns an error instead of panicking.
     let metadata = Metadata::from_str(archive.metadata_str()?)?;
+    // The name becomes a database directory, and the names in `replaces`
+    // are looked up there: nothing is staged for a header that fails the
+    // validator.
+    metadata.validate_identity()?;
     let pkg_name = metadata
         .package
         .name
@@ -1550,12 +1773,18 @@ pub fn extract_and_register(
     archive.extract(&stage_dir)?;
 
     // ── 4. Flatten usr/ and lib64/ ────────────────────────────────────────
-    flatten_merged_usr(&stage_dir)?;
+    flatten_merged_usr(&stage_dir).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidData => InstallError::Refused(e.to_string()),
+        _ => InstallError::Io(e),
+    })?;
 
     // ── 5. Build the new manifest now (before install) so upgrade-clean can
     //       diff it against the old manifest.  Built from the staging dir so
     //       sha256s etc. are computed exactly once.
-    let mut files = build_manifest(&stage_dir)?;
+    let mut files = build_manifest(&stage_dir).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidData => InstallError::Refused(e.to_string()),
+        _ => InstallError::Io(e),
+    })?;
 
     // ── 5b. Cross-package ownership.  Look up which OTHER installed packages
     //        list any path we ship (or used to ship).
@@ -1709,10 +1938,18 @@ fn temp_env_is_set() -> bool {
         .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
 }
 
+/// Where the staging directory is created.
+///
+/// `JPKG_STAGE_DIR` always wins.  Otherwise an unprivileged jpkg follows
+/// TMPDIR/TEMP/TMP (`None`: the system temporary directory), and uid 0
+/// ignores them: a root jpkg started with someone else's TMPDIR (`sudo -E`)
+/// would stage in a directory that user owns, who could then swap the
+/// staged tree before it is installed.
 fn choose_install_stage_parent(
     rootfs: &Path,
     explicit_stage_dir: Option<PathBuf>,
     temp_env_set: bool,
+    is_root: bool,
 ) -> Option<PathBuf> {
     if explicit_stage_dir
         .as_ref()
@@ -1720,7 +1957,7 @@ fn choose_install_stage_parent(
     {
         return explicit_stage_dir;
     }
-    if temp_env_set {
+    if temp_env_set && !is_root {
         return None;
     }
     if rootfs == Path::new("/") {
@@ -1730,9 +1967,14 @@ fn choose_install_stage_parent(
     }
 }
 
-fn make_install_stage_dir(rootfs: &Path) -> Result<tempfile::TempDir, InstallError> {
+pub(crate) fn make_install_stage_dir(rootfs: &Path) -> Result<tempfile::TempDir, InstallError> {
     let explicit_stage_dir = std::env::var_os("JPKG_STAGE_DIR").map(PathBuf::from);
-    let stage_parent = choose_install_stage_parent(rootfs, explicit_stage_dir, temp_env_is_set());
+    let stage_parent = choose_install_stage_parent(
+        rootfs,
+        explicit_stage_dir,
+        temp_env_is_set(),
+        nix::unistd::getuid().is_root(),
+    );
     let mut builder = tempfile::Builder::new();
     builder.prefix("jpkg-stage-");
 
@@ -1778,7 +2020,11 @@ pub fn resolve_rootfs(root_arg: Option<&str>) -> PathBuf {
 pub fn resolve_arch() -> String {
     if let Ok(a) = std::env::var("JPKG_ARCH") {
         if !a.is_empty() {
-            return a;
+            // The architecture is part of every package file name.
+            match crate::validate::arch(&a) {
+                Ok(()) => return a,
+                Err(e) => log::error!("ignoring JPKG_ARCH: {e}"),
+            }
         }
     }
     match nix::sys::utsname::uname() {
@@ -2194,7 +2440,7 @@ pub(crate) mod tests {
     #[test]
     fn test_run_hook_empty_succeeds() {
         let tmp = TempDir::new().unwrap();
-        let status = run_hook(tmp.path(), "").unwrap();
+        let status = run_hook_with(tmp.path(), "", HookPlan::HostForRoot).unwrap();
         assert!(status.success());
     }
 
@@ -2204,7 +2450,7 @@ pub(crate) mod tests {
         let marker = tmp.path().join("marker");
         // Hook uses JPKG_ROOT to place the marker inside our temp rootfs.
         let hook = format!("touch \"$JPKG_ROOT/marker\"",);
-        let status = run_hook(tmp.path(), &hook).unwrap();
+        let status = run_hook_with(tmp.path(), &hook, HookPlan::HostForRoot).unwrap();
         assert!(status.success(), "hook should exit 0");
         assert!(marker.exists(), "hook should have created the marker file");
     }
@@ -2212,7 +2458,7 @@ pub(crate) mod tests {
     #[test]
     fn test_run_hook_nonzero_exit_preserved() {
         let tmp = TempDir::new().unwrap();
-        let status = run_hook(tmp.path(), "exit 42").unwrap();
+        let status = run_hook_with(tmp.path(), "exit 42", HookPlan::HostForRoot).unwrap();
         assert!(!status.success());
         // status.code() returns the exit code from the shell.
         // In the non-root host path we get it directly.
@@ -2438,13 +2684,13 @@ pub(crate) mod tests {
 
     #[test]
     fn install_stage_parent_defaults_to_root_var_tmp() {
-        let parent = choose_install_stage_parent(Path::new("/"), None, false);
+        let parent = choose_install_stage_parent(Path::new("/"), None, false, false);
         assert_eq!(parent.as_deref(), Some(Path::new("/var/tmp")));
     }
 
     #[test]
     fn install_stage_parent_tracks_alternate_root() {
-        let parent = choose_install_stage_parent(Path::new("/alt-root"), None, false);
+        let parent = choose_install_stage_parent(Path::new("/alt-root"), None, false, false);
         assert_eq!(parent.as_deref(), Some(Path::new("/alt-root/var/tmp")));
     }
 
@@ -2454,14 +2700,27 @@ pub(crate) mod tests {
             Path::new("/"),
             Some(PathBuf::from("/scratch/jpkg")),
             false,
+            true,
         );
         assert_eq!(parent.as_deref(), Some(Path::new("/scratch/jpkg")));
     }
 
     #[test]
     fn install_stage_parent_defers_to_standard_temp_env() {
-        let parent = choose_install_stage_parent(Path::new("/"), None, true);
+        let parent = choose_install_stage_parent(Path::new("/"), None, true, false);
         assert!(parent.is_none());
+    }
+
+    #[test]
+    fn install_stage_parent_ignores_temp_env_for_root() {
+        // uid 0 with TMPDIR set (sudo -E): the stage stays in the root's
+        // own var/tmp unless JPKG_STAGE_DIR names another place.
+        let parent = choose_install_stage_parent(Path::new("/"), None, true, true);
+        assert_eq!(parent.as_deref(), Some(Path::new("/var/tmp")));
+        let parent = choose_install_stage_parent(Path::new("/alt-root"), None, true, true);
+        assert_eq!(parent.as_deref(), Some(Path::new("/alt-root/var/tmp")));
+        let parent = choose_install_stage_parent(Path::new("/"), Some(PathBuf::from("/scratch")), true, true);
+        assert_eq!(parent.as_deref(), Some(Path::new("/scratch")));
     }
 
     // ── 10. Reinstall with identical manifest is a no-op for upgrade-clean ────
@@ -3172,7 +3431,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("seen");
         let body = format!("printf '%s' \"${{JPKG_CONFFILES:-unset}}\" > '{}'", out.display());
-        let st = run_hook(tmp.path(), &body).unwrap();
+        let st = run_hook_with(tmp.path(), &body, HookPlan::HostForRoot).unwrap();
         assert!(st.success());
         assert_eq!(fs::read_to_string(&out).unwrap(), "1");
     }
@@ -4207,5 +4466,506 @@ pub(crate) mod tests {
         install(&rootfs, &db, &conf_pkg(tmp.path(), "1", &[("etc/x.conf", Node::File(b"pkg\n", 0o644))]));
         assert_eq!(fs::read(rootfs.join("etc/x.conf")).unwrap(), b"mine\n");
         assert!(!rootfs.join("etc/x.conf.jpkg-new").exists(), "a yielded path is never planned");
+    }
+
+    // ── 12. 2.2.14: hooks ─────────────────────────────────────────────────────
+
+    #[test]
+    fn hook_plan_live_root_always_runs_here() {
+        for (is_root, host) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(hook_plan(Path::new("/"), is_root, host), HookPlan::Live);
+        }
+    }
+
+    #[test]
+    fn hook_plan_for_a_root_without_a_shell_is_skip_unless_overridden() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(hook_plan(tmp.path(), true, false), HookPlan::Skip);
+        assert_eq!(hook_plan(tmp.path(), false, false), HookPlan::Skip);
+        assert_eq!(hook_plan(tmp.path(), true, true), HookPlan::HostForRoot);
+        assert_eq!(hook_plan(tmp.path(), false, true), HookPlan::HostForRoot);
+    }
+
+    #[test]
+    fn hook_plan_chroots_only_when_the_shell_resolves_inside_the_root() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("bin")).unwrap();
+
+        // bin/sh -> mksh with no mksh: no shell.
+        symlink("mksh", root.join("bin/sh")).unwrap();
+        assert_eq!(hook_plan(root, true, false), HookPlan::Skip);
+
+        // The link target exists: a shell, as mksh ships it.
+        fs::write(root.join("bin/mksh"), b"#!shell\n").unwrap();
+        assert_eq!(hook_plan(root, true, false), HookPlan::Chroot);
+        assert_eq!(hook_plan(root, true, true), HookPlan::Chroot, "the override does not replace a possible chroot");
+        // Not uid 0: chroot(2) is not available.
+        assert_eq!(hook_plan(root, false, false), HookPlan::Skip);
+        assert_eq!(hook_plan(root, false, true), HookPlan::HostForRoot);
+
+        // An absolute link is followed inside the root, as the chroot will:
+        // /bin/sh exists on this machine, <root>/bin/busybox does not.
+        fs::remove_file(root.join("bin/sh")).unwrap();
+        symlink("/bin/busybox", root.join("bin/sh")).unwrap();
+        assert_eq!(hook_plan(root, true, false), HookPlan::Skip);
+        fs::write(root.join("bin/busybox"), b"#!shell\n").unwrap();
+        assert_eq!(hook_plan(root, true, false), HookPlan::Chroot);
+    }
+
+    #[test]
+    fn skipped_hook_runs_nothing_and_reports_success() {
+        let tmp = TempDir::new().unwrap();
+        let marker = tmp.path().join("ran");
+        let body = format!("touch '{}'; exit 7", marker.display());
+        let st = run_hook_with(tmp.path(), &body, HookPlan::Skip).unwrap();
+        assert!(st.success());
+        assert!(!marker.exists(), "a skipped hook must not run");
+    }
+
+    #[test]
+    fn hook_for_a_shell_less_root_is_not_run_on_the_host_by_default() {
+        let _env = crate::test_env_lock();
+        // What every jpkg before 2.2.14 did: run the body on the host.
+        let tmp = TempDir::new().unwrap();
+        let marker = tmp.path().join("ran-on-host");
+        let body = format!("touch '{}'", marker.display());
+        std::env::remove_var("JPKG_HOST_HOOKS");
+        let st = run_hook(tmp.path(), &body).unwrap();
+        assert!(st.success());
+        assert!(!marker.exists(), "no JPKG_HOST_HOOKS: the hook must not run on the host");
+
+        std::env::set_var("JPKG_HOST_HOOKS", "1");
+        let st = run_hook(tmp.path(), &body);
+        std::env::remove_var("JPKG_HOST_HOOKS");
+        assert!(st.unwrap().success());
+        assert!(marker.exists(), "JPKG_HOST_HOOKS=1 restores the host run");
+
+        // Only the exact value "1" counts.
+        fs::remove_file(&marker).unwrap();
+        std::env::set_var("JPKG_HOST_HOOKS", "yes");
+        let _ = run_hook(tmp.path(), &body);
+        std::env::remove_var("JPKG_HOST_HOOKS");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn host_hook_sees_the_root_in_its_environment() {
+        let tmp = TempDir::new().unwrap();
+        let body = "printf '%s|%s|%s' \"$JPKG_ROOT\" \"$DESTDIR\" \"$JPKG_CONFFILES\" > \"$JPKG_ROOT/env\"";
+        let st = run_hook_with(tmp.path(), body, HookPlan::HostForRoot).unwrap();
+        assert!(st.success());
+        let root = tmp.path().display().to_string();
+        assert_eq!(fs::read_to_string(tmp.path().join("env")).unwrap(), format!("{root}|{root}|1"));
+    }
+
+    #[test]
+    fn chroot_wrapper_is_constant_and_takes_the_root_as_a_parameter() {
+        // Nothing is formatted into the script: no root path, no hook body,
+        // no here-document.
+        assert!(CHROOT_HOOK_SCRIPT.starts_with("ROOT=$1\n"));
+        assert!(CHROOT_HOOK_SCRIPT.contains("chroot \"$ROOT\" /bin/sh -s\n"));
+        assert!(!CHROOT_HOOK_SCRIPT.contains("<<"));
+        assert!(!CHROOT_HOOK_SCRIPT.contains('{') || CHROOT_HOOK_SCRIPT.contains("_unmount() {"));
+        assert_eq!(CHROOT_HOOK_SCRIPT.matches('{').count(), 1, "only the function body");
+    }
+
+    #[test]
+    fn hook_body_reaches_the_inner_shell_on_stdin_only() {
+        // Same plumbing as the chroot plan, with `cd` standing in for
+        // chroot(8) so it runs unprivileged: a constant outer script, the
+        // root as "$1", the body on the inner shell's stdin.  The root name
+        // holds a quote, a space and a `$(...)`; the body holds the old
+        // here-document terminator.  Before 2.2.14 either one put text into
+        // the OUTER shell, which runs on the host.
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("ro'ot $(touch INJECTED-BY-ROOT-NAME)");
+        fs::create_dir_all(&root).unwrap();
+        let body = "echo \"$WHERE\" > first\n__JPKG_HOOK_EOF__\necho \"$WHERE\" > second\n";
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("ROOT=$1\ncd \"$ROOT\" && WHERE=inner /bin/sh -s\n")
+            .arg("jpkg-hook")
+            .arg(root.as_os_str())
+            .env_remove("WHERE")
+            .current_dir(tmp.path());
+        let _ = run_with_stdin(cmd, body).unwrap();
+        assert_eq!(fs::read_to_string(root.join("first")).unwrap(), "inner\n");
+        assert_eq!(
+            fs::read_to_string(root.join("second")).unwrap(),
+            "inner\n",
+            "text after the old terminator is still read by the inner shell"
+        );
+        assert!(!tmp.path().join("INJECTED-BY-ROOT-NAME").exists());
+        assert!(!root.join("INJECTED-BY-ROOT-NAME").exists());
+        assert!(!tmp.path().join("second").exists(), "nothing ran in the outer shell");
+    }
+
+    #[test]
+    fn large_hook_body_and_a_hook_that_ignores_stdin_do_not_block() {
+        // More than a pipe buffer, never read by the child.
+        let body = "x".repeat(1 << 20);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("exit 3");
+        let st = run_with_stdin(cmd, &body).unwrap();
+        assert_eq!(st.code(), Some(3));
+    }
+
+    // ── 13. 2.2.14: containment in the usr/ merge and under --root ───────────
+
+    /// A .jpkg from raw tar entries, in the given order: unlike
+    /// `archive::create` this can ship a top-level usr/, as packages built
+    /// by old tools do.
+    pub(crate) fn raw_jpkg(name: &str, version: &str, nodes: &[(&str, Node<'_>)]) -> JpkgArchive {
+        let mut tarbuf = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tarbuf);
+            for (path, node) in nodes {
+                let mut h = tar::Header::new_gnu();
+                h.set_uid(0);
+                h.set_gid(0);
+                h.set_mtime(0);
+                match node {
+                    Node::Dir(mode) => {
+                        h.set_entry_type(tar::EntryType::Directory);
+                        h.set_mode(*mode);
+                        h.set_size(0);
+                        b.append_data(&mut h, path, std::io::empty()).unwrap();
+                    }
+                    Node::File(data, mode) => {
+                        h.set_entry_type(tar::EntryType::Regular);
+                        h.set_mode(*mode);
+                        h.set_size(data.len() as u64);
+                        b.append_data(&mut h, path, *data).unwrap();
+                    }
+                    Node::Link(target) => {
+                        h.set_entry_type(tar::EntryType::Symlink);
+                        h.set_mode(0o777);
+                        h.set_size(0);
+                        b.append_link(&mut h, path, target).unwrap();
+                    }
+                }
+            }
+            b.finish().unwrap();
+        }
+        let payload = zstd::encode_all(&tarbuf[..], 1).unwrap();
+        let meta = format!(
+            "[package]\nname = {name:?}\nversion = {version:?}\nlicense = \"MIT\"\ndescription = \"t\"\narch = \"x86_64\"\n"
+        );
+        let mut out = Vec::new();
+        out.extend_from_slice(b"JPKG\x00\x01\x00\x00");
+        out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        out.extend_from_slice(meta.as_bytes());
+        out.extend_from_slice(&payload);
+        JpkgArchive::from_bytes(out).unwrap()
+    }
+
+    #[test]
+    fn legacy_usr_payload_still_installs_flattened() {
+        let tmp = TempDir::new().unwrap();
+        let (rootfs, db) = fresh_root(&tmp);
+        let _lock = db.lock().unwrap();
+        let arc = raw_jpkg(
+            "legacy",
+            "1",
+            &[
+                ("bin", Node::Dir(0o755)),
+                ("bin/a", Node::File(b"a\n", 0o755)),
+                ("usr", Node::Dir(0o755)),
+                ("usr/bin", Node::Dir(0o755)),
+                ("usr/bin/b", Node::File(b"b\n", 0o755)),
+                ("usr/bin/c", Node::Link("b")),
+                ("usr/share", Node::Dir(0o755)),
+                ("usr/share/doc", Node::Dir(0o700)),
+                ("usr/share/doc/x", Node::File(b"x\n", 0o644)),
+                ("usr/lib", Node::Dir(0o755)),
+                ("usr/lib/l.so", Node::Link("../share/doc/x")),
+                ("lib64", Node::Dir(0o755)),
+                ("lib64/m.so", Node::File(b"m\n", 0o644)),
+            ],
+        );
+        let pkg = extract_and_register(&arc, &rootfs, &db).expect("a plain usr/ payload installs");
+        assert_eq!(fs::read(rootfs.join("bin/a")).unwrap(), b"a\n");
+        assert_eq!(fs::read(rootfs.join("bin/b")).unwrap(), b"b\n");
+        assert_eq!(fs::read_link(rootfs.join("bin/c")).unwrap(), Path::new("b"));
+        assert_eq!(fs::read(rootfs.join("share/doc/x")).unwrap(), b"x\n");
+        assert_eq!(mode_of(&rootfs.join("share/doc")), 0o700);
+        assert_eq!(fs::read(rootfs.join("lib/m.so")).unwrap(), b"m\n");
+        assert_eq!(fs::read(rootfs.join("lib/l.so")).unwrap(), b"x\n", "relative link still resolves");
+        assert!(!rootfs.join("usr").exists() && !rootfs.join("lib64").exists());
+        assert!(pkg.files.iter().all(|e| !e.path.starts_with("usr/") && !e.path.starts_with("lib64/")));
+    }
+
+    #[test]
+    fn usr_merge_never_writes_through_a_link_the_payload_ships() {
+        // `bin -> <dir outside>` next to usr/bin/pwned: the merge used to
+        // copy pwned through the link, out of the staging tree, with the
+        // privileges of jpkg.
+        let tmp = TempDir::new().unwrap();
+        let (rootfs, db) = fresh_root(&tmp);
+        let _lock = db.lock().unwrap();
+        let outside = tmp.path().join("HOST-outside");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_s = outside.to_str().unwrap().to_string();
+        for (name, link) in [("abs", outside_s.as_str()), ("rel", "elsewhere")] {
+            let arc = raw_jpkg(
+                name,
+                "1",
+                &[
+                    ("elsewhere", Node::Dir(0o755)),
+                    ("bin", Node::Link(link)),
+                    ("usr", Node::Dir(0o755)),
+                    ("usr/bin", Node::Dir(0o755)),
+                    ("usr/bin/pwned", Node::File(b"written by the merge\n", 0o4755)),
+                ],
+            );
+            let err = extract_and_register(&arc, &rootfs, &db).expect_err("must be refused");
+            assert!(matches!(err, InstallError::Refused(_)), "{name}: {err}");
+            assert!(!outside.join("pwned").exists(), "{name}: nothing outside the staging tree");
+            assert!(fs::read_dir(&rootfs).unwrap().flatten().all(|e| e.file_name() == "var"), "{name}: root untouched");
+            assert!(db.get(name).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn usr_merge_refuses_a_file_where_the_payload_has_a_directory() {
+        let tmp = TempDir::new().unwrap();
+        let (rootfs, db) = fresh_root(&tmp);
+        let _lock = db.lock().unwrap();
+        let arc = raw_jpkg(
+            "clash",
+            "1",
+            &[
+                ("share", Node::Dir(0o755)),
+                ("share/x", Node::Dir(0o755)),
+                ("share/x/keep", Node::File(b"k\n", 0o644)),
+                ("usr", Node::Dir(0o755)),
+                ("usr/share", Node::Dir(0o755)),
+                ("usr/share/x", Node::File(b"file\n", 0o644)),
+            ],
+        );
+        let err = extract_and_register(&arc, &rootfs, &db).expect_err("file over directory");
+        assert!(matches!(err, InstallError::Refused(_)), "{err}");
+    }
+
+    #[test]
+    fn link_that_leaves_the_tree_after_the_usr_merge_is_refused() {
+        // usr/a/b/link -> ../../../outside stays inside the archive root;
+        // one level up, as a/b/link, it points above the target root.
+        let tmp = TempDir::new().unwrap();
+        let (rootfs, db) = fresh_root(&tmp);
+        let _lock = db.lock().unwrap();
+        let arc = raw_jpkg(
+            "climber",
+            "1",
+            &[
+                ("usr", Node::Dir(0o755)),
+                ("usr/a", Node::Dir(0o755)),
+                ("usr/a/b", Node::Dir(0o755)),
+                ("usr/a/b/link", Node::Link("../../../outside")),
+            ],
+        );
+        let err = extract_and_register(&arc, &rootfs, &db).expect_err("must be refused");
+        assert!(matches!(err, InstallError::Refused(_)), "{err}");
+        assert!(err.to_string().contains("a/b/link"), "{err}");
+        assert!(rootfs.join("a").symlink_metadata().is_err(), "nothing installed");
+    }
+
+    #[test]
+    fn alternate_root_links_are_followed_inside_the_root() {
+        // The target tree holds an absolute link and a climbing one at
+        // non-etc paths.  A chroot would resolve both inside the root; so
+        // does the install.  Before 2.2.14 the host kernel resolved them
+        // and the files landed on the machine running jpkg.
+        let tmp = TempDir::new().unwrap();
+        let (rootfs, db) = fresh_root(&tmp);
+        let _lock = db.lock().unwrap();
+        let host_opt = tmp.path().join("HOST-opt");
+        fs::create_dir_all(&host_opt).unwrap();
+        symlink(&host_opt, rootfs.join("opt")).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(rootfs.join("a/b")).unwrap();
+        symlink("../../../outside", rootfs.join("a/b/link")).unwrap();
+
+        let arc = raw_jpkg(
+            "tools",
+            "1",
+            &[
+                ("opt", Node::Dir(0o755)),
+                ("opt/tool", Node::File(b"x\n", 0o755)),
+                ("opt/sub", Node::Dir(0o750)),
+                ("opt/sub/l", Node::Link("../tool")),
+                ("a", Node::Dir(0o755)),
+                ("a/b", Node::Dir(0o755)),
+                ("a/b/link", Node::Dir(0o755)),
+                ("a/b/link/f", Node::File(b"y\n", 0o644)),
+            ],
+        );
+        extract_and_register(&arc, &rootfs, &db).expect("installs inside the root");
+
+        assert!(fs::read_dir(&host_opt).unwrap().next().is_none(), "nothing written through root/opt on the host");
+        assert!(fs::read_dir(&outside).unwrap().next().is_none(), "nothing written above the root");
+        // Where a chroot would have put them.
+        let in_root_opt = rootfs.join(host_opt.strip_prefix("/").unwrap());
+        assert_eq!(fs::read(in_root_opt.join("tool")).unwrap(), b"x\n");
+        assert_eq!(mode_of(&in_root_opt.join("sub")), 0o750);
+        assert_eq!(fs::read_link(in_root_opt.join("sub/l")).unwrap(), Path::new("../tool"));
+        assert_eq!(fs::read(rootfs.join("outside/f")).unwrap(), b"y\n");
+        // The links themselves are untouched.
+        assert_eq!(fs::read_link(rootfs.join("opt")).unwrap(), host_opt);
+
+        // Removing the old version's files resolves the same way: a file
+        // at the host end of the link is not the package's.
+        fs::write(host_opt.join("tool"), b"the host's own\n").unwrap();
+        let v2 = raw_jpkg("tools", "2", &[("opt", Node::Dir(0o755)), ("opt/other", Node::File(b"z\n", 0o755))]);
+        extract_and_register(&v2, &rootfs, &db).expect("upgrade");
+        assert_eq!(fs::read(host_opt.join("tool")).unwrap(), b"the host's own\n");
+        assert!(!in_root_opt.join("tool").exists(), "the old version's file is gone from the root");
+        assert_eq!(fs::read(in_root_opt.join("other")).unwrap(), b"z\n");
+    }
+
+    #[test]
+    fn dir_in_root_refuses_loops_and_files_in_the_way() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        symlink("loop2", root.join("loop1")).unwrap();
+        symlink("loop1", root.join("loop2")).unwrap();
+        assert!(crate::config::dir_in_root(root, Path::new("loop1/x")).is_err());
+        fs::write(root.join("file"), b"f").unwrap();
+        assert!(crate::config::dir_in_root(root, Path::new("file/x")).is_err());
+        // Missing components are created inside the root, also behind links.
+        symlink("/srv/data", root.join("data")).unwrap();
+        let got = crate::config::dir_in_root(root, Path::new("data/a/b")).unwrap();
+        assert_eq!(got, root.join("srv/data/a/b"));
+        assert!(got.is_dir());
+        // `..` stops at the root.
+        let got = crate::config::dir_in_root(root, Path::new("../../up")).unwrap();
+        assert_eq!(got, root.join("up"));
+    }
+
+    // ── 14. 2.2.14: names from a package header ───────────────────────────────
+
+    #[test]
+    fn package_header_with_a_path_in_its_name_is_refused_before_staging() {
+        let tmp = TempDir::new().unwrap();
+        let (rootfs, db) = fresh_root(&tmp);
+        let _lock = db.lock().unwrap();
+        for (name, version) in [
+            ("../../../../../escaped-db", "1"),
+            ("a/b", "1"),
+            ("ok", "1/../../x"),
+            (".hidden", "1"),
+            ("", "1"),
+        ] {
+            let arc = raw_jpkg(name, version, &[("bin", Node::Dir(0o755)), ("bin/x", Node::File(b"x", 0o755))]);
+            let err = extract_and_register(&arc, &rootfs, &db).expect_err("must be refused");
+            assert!(matches!(err, InstallError::Recipe(_)), "{name:?} {version:?}: {err}");
+            assert!(!rootfs.join("bin").exists(), "{name:?}: nothing installed");
+        }
+        assert!(!tmp.path().join("escaped-db").exists());
+        let installed: Vec<_> = fs::read_dir(rootfs.join("var/db/jpkg/installed")).map(|d| d.flatten().collect()).unwrap_or_default();
+        assert!(installed.is_empty(), "no database record: {installed:?}");
+    }
+
+    #[test]
+    fn manifest_refuses_paths_that_would_forge_a_record() {
+        let tmp = TempDir::new().unwrap();
+        let stage = tmp.path().join("stage");
+        fs::create_dir_all(stage.join("bin")).unwrap();
+        fs::write(stage.join("bin/ok"), b"x").unwrap();
+        assert!(build_manifest(&stage).is_ok());
+        fs::write(stage.join("bin/evil\nsh"), b"x").unwrap();
+        assert_eq!(build_manifest(&stage).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(stage.join("bin/evil\nsh")).unwrap();
+        fs::write(stage.join("bin/a -> b"), b"x").unwrap();
+        assert_eq!(build_manifest(&stage).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    // ── 15. 2.2.14: the package signing keyring ──────────────────────────────
+
+    #[test]
+    fn key_files_are_replaced_and_never_offered_as_jpkg_new() {
+        let tmp = TempDir::new().unwrap();
+        let (rootfs, db) = fresh_root(&tmp);
+        let _lock = db.lock().unwrap();
+        // An image left its own copy of the key (owned by no package), and
+        // the admin keeps a key of their own next to it.
+        fs::create_dir_all(rootfs.join("etc/jpkg/keys")).unwrap();
+        fs::write(rootfs.join("etc/jpkg/keys/jonerix.pub"), [1u8; 32]).unwrap();
+        fs::write(rootfs.join("etc/jpkg/keys/site.pub"), [9u8; 32]).unwrap();
+
+        let v1 = build_jpkg_tree(tmp.path(), "jonerix-keys", "1", &[], &[("etc/jpkg/keys/jonerix.pub", Node::File(&[2u8; 32], 0o644))]);
+        install(&rootfs, &db, &v1);
+        assert_eq!(fs::read(rootfs.join("etc/jpkg/keys/jonerix.pub")).unwrap(), [2u8; 32], "a key rotation lands");
+        assert_eq!(fs::read(rootfs.join("etc/jpkg/keys/site.pub")).unwrap(), [9u8; 32], "other keys are not touched");
+        let names: Vec<_> = fs::read_dir(rootfs.join("etc/jpkg/keys")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names.len(), 2, "no .jpkg-new, no scratch file: {names:?}");
+        assert!(manifest_has(&db, "jonerix-keys", "etc/jpkg/keys/jonerix.pub"));
+        assert_eq!(mode_of(&rootfs.join("etc/jpkg/keys/jonerix.pub")), 0o644);
+
+        // A hand-edited key file is replaced on the next update as well.
+        fs::write(rootfs.join("etc/jpkg/keys/jonerix.pub"), [7u8; 32]).unwrap();
+        let v2 = build_jpkg_tree(tmp.path(), "jonerix-keys", "2", &[], &[("etc/jpkg/keys/jonerix.pub", Node::File(&[3u8; 32], 0o644))]);
+        install(&rootfs, &db, &v2);
+        assert_eq!(fs::read(rootfs.join("etc/jpkg/keys/jonerix.pub")).unwrap(), [3u8; 32]);
+        assert!(!rootfs.join("etc/jpkg/keys/jonerix.pub.jpkg-new").exists());
+    }
+
+    #[test]
+    fn key_file_is_never_missing_while_it_is_replaced() {
+        // The new key is written beside the old one and renamed over it.
+        // A reader that lists the keyring at any moment finds a whole key
+        // under the name: the inode changes, the name never disappears.
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let (rootfs, db) = fresh_root(&tmp);
+        let _lock = db.lock().unwrap();
+        let v1 = build_jpkg_tree(tmp.path(), "jonerix-keys", "1", &[], &[("etc/jpkg/keys/jonerix.pub", Node::File(&[2u8; 32], 0o644))]);
+        install(&rootfs, &db, &v1);
+        let key = rootfs.join("etc/jpkg/keys/jonerix.pub");
+        // A hard link keeps the old inode alive so its number is not reused.
+        fs::hard_link(&key, tmp.path().join("old-inode")).unwrap();
+        let before = key.metadata().unwrap().ino();
+
+        let v2 = build_jpkg_tree(tmp.path(), "jonerix-keys", "2", &[], &[("etc/jpkg/keys/jonerix.pub", Node::File(&[3u8; 32], 0o644))]);
+        install(&rootfs, &db, &v2);
+        assert_ne!(key.metadata().unwrap().ino(), before, "replaced by rename, not rewritten in place");
+        assert_eq!(fs::read(tmp.path().join("old-inode")).unwrap(), [2u8; 32], "the old file was never truncated");
+        assert_eq!(fs::read(&key).unwrap(), [3u8; 32]);
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_written_leaves_the_old_key_in_place() {
+        // Review finding (mutant M15): the inode test above also passes when
+        // the key is removed and then copied.  What the scratch-and-rename
+        // write adds is that a failed write keeps the old key.  A socket in
+        // the stage directory cannot be opened (ENXIO, also for root), so
+        // the copy of the new key fails.
+        let tmp = TempDir::new().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(rootfs.join("etc/jpkg/keys")).unwrap();
+        fs::write(rootfs.join("etc/jpkg/keys/jonerix.pub"), [2u8; 32]).unwrap();
+        let stage = tmp.path().join("stage");
+        fs::create_dir_all(stage.join("etc/jpkg/keys")).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(stage.join("etc/jpkg/keys/jonerix.pub")).unwrap());
+
+        let err = install_files(&stage, &rootfs, Pass::Rest).expect_err("an unreadable new key is an error");
+        assert!(err.to_string().contains("jonerix.pub"), "{err}");
+        assert_eq!(
+            fs::read(rootfs.join("etc/jpkg/keys/jonerix.pub")).unwrap(),
+            [2u8; 32],
+            "the old key is still there"
+        );
+        let left: Vec<_> = fs::read_dir(rootfs.join("etc/jpkg/keys")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("jonerix.pub")], "no scratch file is left behind");
+    }
+
+    #[test]
+    fn key_paths_are_not_config_paths() {
+        assert!(!crate::config::is_config_path("etc/jpkg/keys/jonerix.pub"));
+        assert!(crate::config::is_key_path("etc/jpkg/keys/jonerix.pub"));
+        assert!(!crate::config::is_key_path("etc/jpkg/repos.conf"));
+        assert!(crate::config::is_config_path("etc/jpkg/repos.conf"), "the rest of etc/jpkg stays configuration");
     }
 }

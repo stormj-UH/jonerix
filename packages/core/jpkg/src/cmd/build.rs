@@ -122,20 +122,37 @@ struct BuildOpts {
     /// the actual signing logic.  When set, a notice is printed and the build
     /// proceeds unsigned.
     sign_key: Option<PathBuf>,
+    /// What a recipe given as a URL must match: nothing is fetched and run
+    /// from the network on trust.
+    remote_recipe: RemoteRecipe,
 }
+
+/// The rule for a recipe downloaded from a URL (its build script runs on
+/// this machine, so it is code from that server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteRecipe {
+    /// No URL recipe accepted (the default).
+    Refuse,
+    /// `--recipe-sha256 <hex>`: the downloaded bytes must have this sha256.
+    Pinned(String),
+    /// `--allow-unsigned`: run whatever the URL serves.
+    Unchecked,
+}
+
+const BUILD_USAGE: &str = "usage: jpkg build <recipe-dir|recipe.toml|url|-> [--output <dir>] [--arch <arch>] \
+                           [--build-jpkg] [--sign-key <path>] [--recipe-sha256 <hex> | --allow-unsigned]";
 
 fn parse_args(args: &[String]) -> Result<BuildOpts, String> {
     if args.is_empty() {
-        return Err(
-            "usage: jpkg build <recipe-dir|recipe.toml|-> [--output <dir>] [--arch <arch>] [--build-jpkg] [--sign-key <path>]"
-                .to_owned(),
-        );
+        return Err(BUILD_USAGE.to_owned());
     }
 
     let mut recipe_arg: Option<String> = None;
     let mut output_dir = PathBuf::from(".");
     let mut arch: Option<String> = None;
     let mut sign_key: Option<PathBuf> = None;
+    let mut pin: Option<String> = None;
+    let mut allow_unsigned = false;
     let mut i = 0usize;
 
     while i < args.len() {
@@ -158,15 +175,21 @@ fn parse_args(args: &[String]) -> Result<BuildOpts, String> {
                 arch = Some(args[i].clone());
             }
             "--sign-key" => {
-                // Phase 0 stub: accept the flag and store the path.
-                // Worker B will implement the actual signing; for now we
-                // store the path so Worker D can wire CI plumbing in parallel.
                 i += 1;
                 if i >= args.len() {
                     return Err("--sign-key requires an argument".to_owned());
                 }
                 sign_key = Some(PathBuf::from(&args[i]));
             }
+            "--recipe-sha256" => {
+                i += 1;
+                let h = args.get(i).ok_or_else(|| "--recipe-sha256 requires an argument".to_owned())?;
+                if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("--recipe-sha256 {h:?} is not 64 hex digits"));
+                }
+                pin = Some(h.to_ascii_lowercase());
+            }
+            "--allow-unsigned" => allow_unsigned = true,
             other => {
                 if recipe_arg.is_some() {
                     return Err(format!("unexpected argument: {other}"));
@@ -177,11 +200,18 @@ fn parse_args(args: &[String]) -> Result<BuildOpts, String> {
         i += 1;
     }
 
+    let remote_recipe = match (pin, allow_unsigned) {
+        (Some(_), true) => return Err("--recipe-sha256 and --allow-unsigned exclude each other".to_owned()),
+        (Some(h), false) => RemoteRecipe::Pinned(h),
+        (None, true) => RemoteRecipe::Unchecked,
+        (None, false) => RemoteRecipe::Refuse,
+    };
     Ok(BuildOpts {
         recipe_arg: recipe_arg.ok_or_else(|| "missing <recipe> argument".to_owned())?,
         output_dir,
         arch,
         sign_key,
+        remote_recipe,
     })
 }
 
@@ -189,7 +219,9 @@ fn parse_args(args: &[String]) -> Result<BuildOpts, String> {
 
 /// Load a `Recipe` from a path (dir or direct .toml), a URL, or "-" (stdin).
 /// Returns (recipe, recipe_dir) where recipe_dir is used for RECIPE_DIR env.
-fn load_recipe_from_arg(arg: &str) -> Result<(Recipe, PathBuf), String> {
+/// A URL is accepted only as `remote` allows ([`RemoteRecipe`]); it is
+/// refused before anything is downloaded when nothing allows it.
+fn load_recipe_from_arg(arg: &str, remote: &RemoteRecipe) -> Result<(Recipe, PathBuf), String> {
     if arg == "-" {
         let mut s = String::new();
         io::stdin()
@@ -199,8 +231,28 @@ fn load_recipe_from_arg(arg: &str) -> Result<(Recipe, PathBuf), String> {
         return Ok((recipe, PathBuf::from(".")));
     }
 
-    if arg.starts_with("https://") || arg.starts_with("http://") {
-        let bytes = crate::fetch::download(arg).map_err(|e| format!("download recipe URL: {e}"))?;
+    if crate::fetch::is_remote_url(arg) {
+        if *remote == RemoteRecipe::Refuse {
+            return Err(format!(
+                "refusing the recipe at {arg}: its build script would run here and nothing \
+                 authenticates it; pin it with --recipe-sha256 <sha256 of the file>, or pass \
+                 --allow-unsigned to run it anyway"
+            ));
+        }
+        let bytes = crate::fetch::download_limited(arg, crate::fetch::MAX_RECIPE_BYTES)
+            .map_err(|e| format!("download recipe URL: {e}"))?;
+        match remote {
+            RemoteRecipe::Pinned(want) => {
+                let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+                if &got != want {
+                    return Err(format!("recipe at {arg} has sha256 {got}, not the pinned {want}"));
+                }
+            }
+            RemoteRecipe::Unchecked => {
+                log::warn!("--allow-unsigned: building the recipe at {arg} without checking it");
+            }
+            RemoteRecipe::Refuse => unreachable!("refused above"),
+        }
         let s = std::str::from_utf8(&bytes).map_err(|e| format!("recipe UTF-8: {e}"))?;
         let recipe = Recipe::from_str(s).map_err(|e| format!("parse recipe: {e}"))?;
         return Ok((recipe, PathBuf::from(".")));
@@ -236,7 +288,34 @@ fn load_recipe_from_arg(arg: &str) -> Result<(Recipe, PathBuf), String> {
 
 // ── source fetching ───────────────────────────────────────────────────────────
 
-/// Download (or skip) the source tarball; verify sha256 if provided.
+/// The sha256 a remote source must be checked against.  Since 2.2.14 a
+/// recipe whose `[source] url` is fetched from the network must give one:
+/// without it the build would package whatever the server (or anyone on
+/// the path) sent.  `url = "local"` and no URL need none.
+fn required_source_sha256(recipe: &Recipe) -> Result<Option<&str>, String> {
+    let url = match recipe.source.url.as_deref() {
+        None | Some("") | Some("local") => return Ok(None),
+        Some(u) => u,
+    };
+    match recipe.source.sha256.as_deref().map(str::trim) {
+        Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(Some(h)),
+        Some(h) if !h.is_empty() => Err(format!("[source] sha256 {h:?} is not 64 hex digits")),
+        _ => Err(format!("[source] url {url} is fetched remotely but the recipe gives no sha256")),
+    }
+}
+
+/// The file name a source URL is saved under: its last path component,
+/// which must be a plain file name.
+fn source_file_name(url: &str) -> Result<&str, String> {
+    let base = url.rsplit('/').next().unwrap_or(url);
+    if base.is_empty() || base == "." || base == ".." || base.contains('\\') || base.contains('\0') {
+        return Err(format!("[source] url {url} does not end in a file name"));
+    }
+    Ok(base)
+}
+
+/// Download (or skip) the source tarball and verify its sha256, which a
+/// remote source must have ([`required_source_sha256`]).
 /// Returns the path to the downloaded tarball, or None if no source.
 fn fetch_source(
     recipe: &Recipe,
@@ -248,8 +327,9 @@ fn fetch_source(
         None | Some("") | Some("local") => return Ok(None),
         Some(u) => u,
     };
+    let expected = required_source_sha256(recipe)?;
 
-    let basename = url.rsplit('/').next().unwrap_or(url);
+    let basename = source_file_name(url)?;
     let tarball = src_dir.join(basename);
 
     // Try JPKG_SOURCE_CACHE first (colon-separated dirs).
@@ -277,17 +357,15 @@ fn fetch_source(
         }
     }
 
-    // Verify sha256 if provided.
-    if let Some(expected) = recipe.source.sha256.as_deref() {
-        if !expected.is_empty() {
-            let actual = sha256_file(&tarball).map_err(|e| format!("hash tarball: {e}"))?;
-            if actual != expected {
-                return Err(format!(
-                    "source hash mismatch:\n  expected: {expected}\n  actual:   {actual}"
-                ));
-            }
-            eprintln!("  source hash verified");
+    // Verify sha256 (always present for a remote source).
+    if let Some(expected) = expected {
+        let actual = sha256_file(&tarball).map_err(|e| format!("hash tarball: {e}"))?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "source hash mismatch:\n  expected: {expected}\n  actual:   {actual}"
+            ));
         }
+        eprintln!("  source hash verified");
     }
 
     Ok(Some(tarball))
@@ -559,18 +637,9 @@ fn detect_host_arch() -> String {
 }
 
 fn validate_arch(arch: &str) -> Result<(), String> {
-    if arch.is_empty() {
-        return Err("architecture must not be empty".to_owned());
-    }
-
-    if arch
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
-        Ok(())
-    } else {
-        Err(format!("invalid architecture string: {arch}"))
-    }
+    // The architecture is part of the output file name: the one validator
+    // for names, versions and architectures decides (2.2.14).
+    crate::validate::arch(arch).map_err(|e| e.to_string())
 }
 
 fn resolve_build_arch(recipe: &Recipe, cli_arch: Option<&str>) -> Result<String, String> {
@@ -690,7 +759,7 @@ pub fn run(args: &[String]) -> i32 {
 
 fn build_inner(opts: &BuildOpts) -> Result<(), String> {
     // ── 1. Resolve recipe ────────────────────────────────────────────────────
-    let (recipe, recipe_dir) = load_recipe_from_arg(&opts.recipe_arg)?;
+    let (recipe, recipe_dir) = load_recipe_from_arg(&opts.recipe_arg, &opts.remote_recipe)?;
 
     // ── 2. Validate ─────────────────────────────────────────────────────────
     recipe
@@ -853,6 +922,7 @@ arch = "x86_64"
 
     #[test]
     fn test_source_cache_matches_release_stripped_name() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let cache = tmp.path().join("cache");
         let dest = tmp.path().join("source").join("upstream.tar.gz");
@@ -885,7 +955,7 @@ arch = "x86_64"
         ];
         // We only exercise loading+validation; the build will fail (no source,
         // no install step) — that is expected and tested via exit code.
-        let (recipe, _) = load_recipe_from_arg(&args[0]).expect("load recipe");
+        let (recipe, _) = load_recipe_from_arg(&args[0], &RemoteRecipe::Refuse).expect("load recipe");
         recipe.validate().expect("validate");
         assert_eq!(recipe.package.name.as_deref(), Some("testpkg"));
     }
@@ -922,6 +992,7 @@ arch = "x86_64"
 
     #[test]
     fn test_build_with_inline_install() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let out_dir = tmp.path().join("out");
 
@@ -966,6 +1037,7 @@ install = "mkdir -p \"$DESTDIR/bin\" && touch \"$DESTDIR/bin/x\""
 
     #[test]
     fn test_build_arch_override_sets_filename_and_metadata() {
+        let _env = crate::test_env_lock();
         use crate::archive::JpkgArchive;
         use crate::recipe::Metadata;
 
@@ -1073,6 +1145,7 @@ install = "mkdir -p \"$DESTDIR/bin\" && touch \"$DESTDIR/bin/archpkg\""
 
     #[test]
     fn test_sha256_mismatch_returns_1() {
+        let _env = crate::test_env_lock();
         // Spin up a one-shot HTTP server that serves a tiny "tarball".
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
@@ -1126,6 +1199,7 @@ install = "true"
 
     #[test]
     fn test_archive_emission_magic_and_metadata() {
+        let _env = crate::test_env_lock();
         use crate::archive::JpkgArchive;
         use crate::recipe::Metadata;
 
@@ -1174,5 +1248,158 @@ install = "mkdir -p \"$DESTDIR/bin\" && printf '#!/bin/sh\\necho ok\\n' > \"$DES
         assert_eq!(meta.package.name.as_deref(), Some("magictest"));
         assert_eq!(meta.package.version.as_deref(), Some("0.2.0"));
         assert_eq!(meta.package.license.as_deref(), Some("ISC"));
+    }
+
+    // ── 2.2.14: remote sources need a sha256 ────────────────────────────────
+
+    fn recipe_with_source(url: &str, sha: Option<&str>) -> Recipe {
+        let mut text = format!(
+            "[package]\nname = \"s\"\nversion = \"1\"\nlicense = \"MIT\"\n\n[source]\nurl = \"{url}\"\n"
+        );
+        if let Some(h) = sha {
+            text.push_str(&format!("sha256 = \"{h}\"\n"));
+        }
+        Recipe::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn remote_source_without_sha256_is_refused() {
+        let good = "ab".repeat(32);
+        assert_eq!(
+            required_source_sha256(&recipe_with_source("https://example.invalid/s-1.tar.gz", Some(&good))).unwrap(),
+            Some(good.as_str())
+        );
+        for sha in [None, Some(""), Some("1234"), Some(&"zz".repeat(32)[..])] {
+            assert!(
+                required_source_sha256(&recipe_with_source("https://example.invalid/s-1.tar.gz", sha)).is_err(),
+                "{sha:?}"
+            );
+        }
+        assert_eq!(required_source_sha256(&recipe_with_source("local", None)).unwrap(), None);
+        assert_eq!(required_source_sha256(&recipe_with_source("", None)).unwrap(), None);
+    }
+
+    #[test]
+    fn remote_source_without_sha256_fails_before_any_download() {
+        let _env = crate::test_env_lock();
+        let tmp = TempDir::new().unwrap();
+        let recipe_dir = tmp.path().join("recipe");
+        fs::create_dir_all(&recipe_dir).unwrap();
+        // Nothing listens on this port: a download attempt would fail with
+        // a different message.
+        fs::write(
+            recipe_dir.join("recipe.toml"),
+            "[package]\nname = \"nosha\"\nversion = \"1.0\"\nlicense = \"MIT\"\narch = \"x86_64\"\n\n\
+             [source]\nurl = \"https://127.0.0.1:9/nosha-1.0.tar.gz\"\n\n[build]\ninstall = \"true\"\n",
+        )
+        .unwrap();
+        let err = build_inner(&BuildOpts {
+            recipe_arg: recipe_dir.to_string_lossy().into_owned(),
+            output_dir: tmp.path().join("out"),
+            arch: None,
+            sign_key: None,
+            remote_recipe: RemoteRecipe::Refuse,
+        })
+        .unwrap_err();
+        assert!(err.contains("gives no sha256"), "{err}");
+    }
+
+    /// Serve `body` to `hits` GETs on a loopback port; counts the requests.
+    fn serve_counting(body: Vec<u8>, hits: usize) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&count);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(hits) {
+                let Ok(mut s) = s else { continue };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(&body);
+            }
+        });
+        (format!("http://{addr}/recipe.toml"), count)
+    }
+
+    #[test]
+    fn a_recipe_from_a_url_needs_a_pinned_hash_or_allow_unsigned() {
+        // Review finding: `jpkg-local build <url>` ran a downloaded recipe's
+        // build script with nothing authenticating it.
+        let recipe = b"[package]\nname = \"remote\"\nversion = \"1.0\"\nlicense = \"MIT\"\narch = \"x86_64\"\n".to_vec();
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&recipe));
+        let (url, count) = serve_counting(recipe, 3);
+
+        let err = load_recipe_from_arg(&url, &RemoteRecipe::Refuse).unwrap_err();
+        assert!(err.contains("--recipe-sha256"), "{err}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0, "refused before any download");
+
+        let err = load_recipe_from_arg(&url, &RemoteRecipe::Pinned("0".repeat(64))).unwrap_err();
+        assert!(err.contains("not the pinned"), "{err}");
+        let (r, _) = load_recipe_from_arg(&url, &RemoteRecipe::Pinned(sha)).expect("pinned hash matches");
+        assert_eq!(r.package.name.as_deref(), Some("remote"));
+        let (r, _) = load_recipe_from_arg(&url, &RemoteRecipe::Unchecked).expect("explicit override");
+        assert_eq!(r.package.name.as_deref(), Some("remote"));
+
+        assert!(parse_args(&["x".into(), "--recipe-sha256".into(), "abc".into()]).is_err());
+        assert!(parse_args(&["x".into(), "--recipe-sha256".into(), "a".repeat(64), "--allow-unsigned".into()]).is_err());
+        assert_eq!(parse_args(&["x".into()]).unwrap().remote_recipe, RemoteRecipe::Refuse);
+        assert_eq!(parse_args(&["x".into(), "--allow-unsigned".into()]).unwrap().remote_recipe, RemoteRecipe::Unchecked);
+    }
+
+    #[test]
+    fn build_help_claims_hold_for_the_parsed_options() {
+        // `jpkg-local build --help`: output defaults to the current
+        // directory, and --build-jpkg is accepted and changes nothing.
+        let plain = parse_args(&["r".into()]).unwrap();
+        assert_eq!(plain.output_dir, PathBuf::from("."));
+        let flagged = parse_args(&["--build-jpkg".into(), "r".into()]).unwrap();
+        assert_eq!(
+            (flagged.recipe_arg.as_str(), &flagged.output_dir, &flagged.arch, &flagged.sign_key, &flagged.remote_recipe),
+            (plain.recipe_arg.as_str(), &plain.output_dir, &plain.arch, &plain.sign_key, &plain.remote_recipe)
+        );
+        let out = parse_args(&["r".into(), "-o".into(), "/x".into()]).unwrap();
+        assert_eq!(out.output_dir, PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn source_file_name_must_be_a_plain_name() {
+        assert_eq!(source_file_name("https://h/a/b-1.tar.gz").unwrap(), "b-1.tar.gz");
+        for u in ["https://h/a/", "https://h/..", "https://h/.", "https://h/a\\b"] {
+            assert!(source_file_name(u).is_err(), "{u}");
+        }
+    }
+
+    #[test]
+    fn cli_and_env_arch_use_the_shared_validator() {
+        assert!(validate_arch("aarch64").is_ok());
+        for a in ["", "../x", "x86-64", "AARCH64", "a/b", "x.y"] {
+            assert!(validate_arch(a).is_err(), "{a:?}");
+        }
+    }
+
+    /// Every recipe of the jonerix tree around this crate gives a sha256 for
+    /// a remote source and a usable source file name.
+    #[test]
+    fn every_recipe_in_the_tree_has_a_sha256_for_its_remote_source() {
+        let recipes = crate::validate::tests::tree_recipes();
+        if recipes.is_empty() {
+            eprintln!("skipped: no jonerix tree around this crate");
+            return;
+        }
+        let mut remote = 0;
+        for path in &recipes {
+            let r = Recipe::from_file(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            if let Some(h) = required_source_sha256(&r).unwrap_or_else(|e| panic!("{}: {e}", path.display())) {
+                assert_eq!(h.len(), 64);
+                source_file_name(r.source.url.as_deref().unwrap()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                remote += 1;
+            }
+        }
+        eprintln!("{remote} of {} recipes fetch a remote source; all give a sha256", recipes.len());
+        assert!(remote >= 50, "expected the whole tree, found {remote} remote sources");
     }
 }

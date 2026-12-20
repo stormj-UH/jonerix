@@ -8,7 +8,8 @@ use std::fs::{self, File};
 use std::io::prelude::*;
 use std::io::{self, BufWriter, Cursor};
 use std::iter::repeat;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use filetime::FileTime;
 use rand::rngs::SmallRng;
@@ -158,7 +159,7 @@ fn reading_files() {
 
     let mut b = entries.next().unwrap().unwrap();
     assert_eq!(&*b.header().path_bytes(), b"b");
-    s.truncate(0);
+    s.clear();
     b.read_to_string(&mut s).unwrap();
     assert_eq!(s, "b\nb\nb\nb\nb\nb\nb\nb\nb\nb\nb\n");
 
@@ -278,13 +279,13 @@ fn reading_entries_common<R: Read>(mut entries: Entries<R>) {
     let mut s = String::new();
     a.read_to_string(&mut s).unwrap();
     assert_eq!(s, "a\na\na\na\na\na\na\na\na\na\na\n");
-    s.truncate(0);
+    s.clear();
     a.read_to_string(&mut s).unwrap();
     assert_eq!(s, "");
 
     let mut b = entries.next().unwrap().unwrap();
     assert_eq!(&*b.header().path_bytes(), b"b");
-    s.truncate(0);
+    s.clear();
     b.read_to_string(&mut s).unwrap();
     assert_eq!(s, "b\nb\nb\nb\nb\nb\nb\nb\nb\nb\nb\n");
     assert!(entries.next().is_none());
@@ -497,6 +498,83 @@ fn writing_and_extracting_directories() {
     let mut ar = Archive::new(rdr);
     ar.unpack(td.path()).unwrap();
     check_dirtree(&td);
+}
+
+#[test]
+fn writing_files_absolute_path_fail() {
+    let td = TempBuilder::new().prefix("tar-rs").tempdir().unwrap();
+    let mut ar = Builder::new(Vec::new());
+
+    let td_abs_path = td.path().to_path_buf();
+    if let Err(res) = ar.append_dir(&td_abs_path, &td_abs_path) {
+        assert!(res
+            .to_string()
+            .contains("paths in archives must be relative when setting path for"));
+        return;
+    }
+
+    panic!("Expected error");
+}
+
+#[test]
+fn writing_files_absolute_path_succeed() {
+    let td = TempBuilder::new().prefix("tar-rs").tempdir().unwrap();
+
+    let mut ar = Builder::new(Vec::new());
+    ar.preserve_absolute(true);
+
+    let td_abs_path = td.path().to_path_buf();
+    ar.append_dir(&td_abs_path, &td_abs_path).unwrap();
+    ar.finish().unwrap();
+
+    let rdr = Cursor::new(ar.into_inner().unwrap());
+    let mut ar = Archive::new(rdr);
+    let actual: Vec<PathBuf> = ar
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().into_owned())
+        .collect();
+
+    assert_eq!(actual, vec![td_abs_path]);
+}
+
+#[test]
+fn extract_absolute_path_gnu_tar() {
+    let td_abs_path = TempBuilder::new().prefix("tar-rs").tempdir().unwrap();
+
+    let test_file = td_abs_path.path().join("tmpfile");
+    File::create(&test_file)
+        .unwrap()
+        .write_all(b"content")
+        .unwrap();
+
+    let test_arr = td_abs_path.path().join("arr.tar");
+
+    Command::new("tar")
+        .args([
+            "-cf",
+            &test_arr.display().to_string(),
+            "-P",
+            &test_file.display().to_string(),
+        ])
+        .status()
+        .expect("Failed to create an archive via GNU tar");
+
+    assert!(fs::metadata(&test_arr).is_ok());
+
+    fs::remove_file(&test_file).unwrap();
+    assert!(fs::metadata(&test_file).is_err());
+
+    let mut ar = Archive::new(File::open(&test_arr).unwrap());
+    ar.unpack(&td_abs_path).unwrap();
+
+    let unpacked_path = td_abs_path.path().join(
+        test_file
+            .components()
+            .skip_while(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+            .collect::<PathBuf>(),
+    );
+    assert!(fs::metadata(&unpacked_path).is_ok());
 }
 
 #[test]
@@ -1300,7 +1378,7 @@ fn extract_sparse() {
     assert_eq!(&s[..5], "test\n");
     assert!(s[5..].chars().all(|x| x == '\u{0}'));
 
-    s.truncate(0);
+    s.clear();
     File::open(td.path().join("sparse_end.txt"))
         .unwrap()
         .read_to_string(&mut s)
@@ -1308,7 +1386,7 @@ fn extract_sparse() {
     assert!(s[..s.len() - 9].chars().all(|x| x == '\u{0}'));
     assert_eq!(&s[s.len() - 9..], "test_end\n");
 
-    s.truncate(0);
+    s.clear();
     File::open(td.path().join("sparse_ext.txt"))
         .unwrap()
         .read_to_string(&mut s)
@@ -1326,7 +1404,7 @@ fn extract_sparse() {
     assert!(s[0x9000 + 5..0xb000].chars().all(|x| x == '\u{0}'));
     assert_eq!(&s[0xb000..0xb000 + 5], "text\n");
 
-    s.truncate(0);
+    s.clear();
     File::open(td.path().join("sparse.txt"))
         .unwrap()
         .read_to_string(&mut s)
@@ -1872,6 +1950,22 @@ fn append_data_error_does_not_corrupt_subsequent_entries() {
     assert_eq!(entries[0].path().unwrap().to_str().unwrap(), "clean.txt");
 }
 
+#[test]
+fn append_data_rejects_dot_dot_past_100_byte_mark() {
+    // A ".." that only appears after the 100-byte header name field must be
+    // rejected just like a short path containing "..".
+    let paths = ["c".repeat(100) + "/../../evil", "c".repeat(97) + "/../evil"];
+    for path in &paths {
+        for mut header in [Header::new_gnu(), Header::new_ustar()] {
+            let mut ar = Builder::new(Vec::new());
+            header.set_size(4);
+            assert!(ar.append_data(&mut header, path, &b"test"[..]).is_err());
+            let data = ar.into_inner().unwrap();
+            assert_eq!(Archive::new(&data[..]).entries().unwrap().count(), 0);
+        }
+    }
+}
+
 /// Build the PAX size smuggling archive described in the original report.
 ///
 /// A PAX extended header declares `size=2048` for a regular file whose
@@ -2021,4 +2115,177 @@ async fn pax_size_smuggle_matches_astral_tokio_tar() {
         "astral-tokio-tar produced unexpected entries (smuggled symlink visible?)\n\
          got: {async_entries:?}"
     );
+}
+
+#[test]
+fn pax_size_does_not_apply_to_extension_headers() {
+    // This archive is ordered as `x (PAX, size=2048) → L (GNU longname) → file_a → file_b`.
+    // If the PAX `size=` is wrongly applied to the intermediary `L` header, the
+    // parser advances the cursor by 2048 bytes after `L` instead of by `L`'s true
+    // payload size, landing in the middle of `file_a`'s body and causing a
+    // checksum error that hides both `file_a` and `file_b`. This is Scenario A of
+    // GHSA-3cv2-h65g-fgmm. Correct parsing applies PAX only to the next *file*
+    // entry, so the L longname renames `file_a` to `longname.txt` and the stream
+    // yields ["longname.txt", "file_b"]. Mirrors astral-tokio-tar commit 36e734d.
+    let bytes = tar!("pax-overrides-extension-header.tar");
+    let mut ar = Archive::new(Cursor::new(bytes));
+    let entries: Vec<String> = ar
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            e.path().unwrap().to_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(entries, vec!["longname.txt", "file_b"]);
+}
+
+/// Cross-validate that `tar` and `astral-tokio-tar` (>= 0.6.2) parse the
+/// GHSA-3cv2-h65g-fgmm test archive identically, guarding against any future
+/// re-introduction of a parsing differential between the two crates.
+#[tokio::test]
+async fn pax_extension_header_matches_astral_tokio_tar() {
+    use tokio_stream::StreamExt;
+
+    let bytes = tar!("pax-overrides-extension-header.tar");
+
+    // Parse with sync tar-rs.
+    let sync_entries: Vec<String> = {
+        let mut ar = Archive::new(Cursor::new(bytes));
+        ar.entries()
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                e.path().unwrap().to_str().unwrap().to_owned()
+            })
+            .collect()
+    };
+
+    // Parse with async astral-tokio-tar (>= 0.6.2, which carries the fix).
+    let async_entries: Vec<String> = {
+        let mut ar = tokio_tar::Archive::new(bytes);
+        let mut entries = ar.entries().unwrap();
+        let mut result = Vec::new();
+        while let Some(e) = entries.next().await {
+            let e = e.unwrap();
+            result.push(e.path().unwrap().to_str().unwrap().to_owned());
+        }
+        result
+    };
+
+    let expected = vec!["longname.txt".to_owned(), "file_b".to_owned()];
+
+    assert_eq!(
+        sync_entries, expected,
+        "tar-rs produced unexpected entries\ngot: {sync_entries:?}"
+    );
+    assert_eq!(
+        async_entries, expected,
+        "astral-tokio-tar produced unexpected entries\ngot: {async_entries:?}"
+    );
+}
+
+/// A PAX global header placed between a pending `x`/`L`/`K` header and its
+/// member must not swallow the pending extension. libarchive and Python's
+/// tarfile apply it to the member after the global header, so accepting this
+/// order would give the member a different path or size than other parsers see.
+#[test]
+fn pax_global_header_between_extension_and_member() {
+    const GLOBAL: (EntryType, &[u8]) = (EntryType::XGlobalHeader, b"14 comment=hi\n");
+
+    // Extension headers named `ext`, followed by an empty `benign.txt`.
+    fn build(exts: &[(EntryType, &[u8])]) -> Vec<u8> {
+        let mut ar = Builder::new(Vec::new());
+        for (kind, data) in exts {
+            let mut h = Header::new_ustar();
+            h.set_path("ext").unwrap();
+            h.set_size(data.len() as u64);
+            h.set_entry_type(*kind);
+            h.set_cksum();
+            ar.append(&h, *data).unwrap();
+        }
+        let mut h = Header::new_ustar();
+        h.set_path("benign.txt").unwrap();
+        h.set_size(0);
+        h.set_cksum();
+        ar.append(&h, &[][..]).unwrap();
+        ar.into_inner().unwrap()
+    }
+
+    let cases: &[(EntryType, &[u8])] = &[
+        (EntryType::XHeader, b"21 path=smuggled.txt\n"),
+        (EntryType::XHeader, b"13 size=1024\n"),
+        (EntryType::GNULongName, b"smuggled.txt\0"),
+        (EntryType::GNULongLink, b"target\0"),
+    ];
+    for ext in cases {
+        let data = build(&[*ext, GLOBAL]);
+        let mut ar = Archive::new(&data[..]);
+        let err = ar
+            .entries()
+            .unwrap()
+            .find_map(|e| e.err())
+            .unwrap_or_else(|| panic!("{:?} followed by a global header was accepted", ext.0));
+        assert!(
+            err.to_string().contains("pax global extensions entry"),
+            "{:?}: unexpected error: {err}",
+            ext.0
+        );
+    }
+
+    // A global header that does not interrupt an extension is still yielded.
+    let data = build(&[GLOBAL, (EntryType::XHeader, b"21 path=smuggled.txt\n")]);
+    let mut ar = Archive::new(&data[..]);
+    let entries: Vec<_> = ar
+        .entries()
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (e.header().entry_type(), e.path().unwrap().into_owned())
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (EntryType::XGlobalHeader, PathBuf::from("ext")),
+            (EntryType::Regular, PathBuf::from("smuggled.txt")),
+        ]
+    );
+}
+
+// Some historic tar implementations summed header bytes as signed `char`.
+// GNU tar, libarchive and Python's tarfile accept those archives.
+#[test]
+fn signed_checksum_accepted() {
+    fn archive(name: &[u8], cksum: i64) -> Vec<u8> {
+        let mut h = Header::new_gnu();
+        h.set_size(0);
+        h.set_entry_type(EntryType::file());
+        h.as_mut_bytes()[..name.len()].copy_from_slice(name);
+        h.as_mut_bytes()[148..156].copy_from_slice(format!("{:06o}\0 ", cksum).as_bytes());
+        let mut v = h.as_bytes().to_vec();
+        v.extend_from_slice(&[0; 1024]);
+        v
+    }
+    fn sums(name: &[u8]) -> (i64, i64) {
+        let mut h = Header::new_gnu();
+        h.set_size(0);
+        h.set_entry_type(EntryType::file());
+        h.as_mut_bytes()[..name.len()].copy_from_slice(name);
+        h.set_cksum();
+        let b = h.as_bytes();
+        let it = || b[..148].iter().chain(&b[156..]);
+        let unsigned = it().map(|x| *x as i64).sum::<i64>() + 256;
+        let signed = it().map(|x| *x as i8 as i64).sum::<i64>() + 256;
+        (unsigned, signed)
+    }
+    let name = b"caf\xe9\xff";
+    let (unsigned, signed) = sums(name);
+    assert_ne!(unsigned, signed);
+    for (cksum, ok) in [(unsigned, true), (signed, true), (unsigned + 1, false)] {
+        let data = archive(name, cksum);
+        let mut a = Archive::new(&data[..]);
+        let res = a.entries().unwrap().next().unwrap();
+        assert_eq!(res.is_ok(), ok, "cksum {cksum}");
+    }
 }

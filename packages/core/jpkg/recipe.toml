@@ -1,8 +1,95 @@
 [package]
 name = "jpkg"
-version = "2.2.13"
+version = "2.2.14"
 license = "0BSD"
 description = "jonerix package manager (Rust 2.0 — supersedes the C jpkg 1.1.5)"
+# 2.2.14 — a mirror can no longer feed jpkg old or unsigned data.
+#   * Upgrade jpkg on its own first: jpkg update && jpkg upgrade jpkg (on
+#     an image-built host where jpkg is not registered: jpkg install jpkg),
+#     then jpkg upgrade.  The old jpkg performs that run; it also installs
+#     the new jonerix-keys package, which takes over
+#     /etc/jpkg/keys/jonerix.pub (same bytes, so the keyring is never
+#     without it).
+#   * INDEX freshness: with signatures required, a verified INDEX must
+#     carry a [meta] timestamp, and one older than the newest INDEX this
+#     root accepted from any mirror of the list in use (mirrors.conf,
+#     repos.conf, the default, or JPKG_MIRROR) is refused, whichever
+#     mirror serves it; the next mirror is tried under the same rule, so a
+#     failed or blocked primary cannot let a secondary roll the host back.
+#     The marks live in <root>/var/db/jpkg/index-state, one per mirror
+#     URL; marks of URLs outside the list are ignored, so a release tag
+#     pinned with JPKG_MIRROR and the rolling list never judge each other.
+#     An INDEX older than JPKG_INDEX_MAX_AGE_DAYS (default 120; 0 turns it
+#     off) is used with a warning.  JPKG_ALLOW_INDEX_ROLLBACK=1 accepts an
+#     older INDEX on purpose and lowers the marks of the list to it.  A
+#     corrupt state file is set aside as index-state.corrupt.  jpkg update
+#     names the mirror that supplied the INDEX.
+#   * The keyring fails closed: with signatures required and no usable key
+#     in etc/jpkg/keys (empty, missing or unreadable), nothing is fetched or
+#     installed, and the error says how to put a key back (copy it, or
+#     jpkg-local install a jonerix-keys .jpkg file; docs/signing-keys.md,
+#     "Recovering an empty keyring").  A key file that is not a regular
+#     32-byte file is skipped and named in the log.  Under --root a target
+#     without keys uses the host's /etc/jpkg/keys.  Key paths are package
+#     data now, not config: a key update always lands (scratch name +
+#     rename; a failed write leaves the old key).
+#   * One validator for package names, versions and architectures wherever
+#     one becomes a path: recipes, package headers, INDEX entries (invalid
+#     ones are dropped with a warning), the installed database, the
+#     command line, JPKG_ARCH, build-world order files.  Every recipe in
+#     the tree and every entry of the published INDEXes passes.
+#   * Transport: https only, except to loopback hosts or with
+#     JPKG_ALLOW_HTTP=1; a redirect from https to http is refused.  Size
+#     limits on every download (INDEX.zst 16 MiB, signature 64 B, package
+#     no more than its INDEX size) and on decompression (INDEX 64 MiB,
+#     payload 16 GiB).  Downloads land under a private temporary name.
+#     jpkg-local install <url> verifies the package signature (keyring of
+#     the target root, policy from its repos.conf) unless --allow-unsigned
+#     is given: the download goes to a private staging directory (at most
+#     4 GiB) and is checked there before it is read into memory; local
+#     files and stdin stay exempt.  jpkg build refuses a remote source
+#     without a 64-hex-digit sha256 before downloading it, and
+#     jpkg-local build <url> a recipe URL without --recipe-sha256 <hex>
+#     (or --allow-unsigned).
+#   * TLS trust: /etc/ssl/certs/ca-certificates.crt of the host (never the
+#     --root target's) when it holds at least 50 roots, else a compiled-in
+#     set (webpki-roots minus the distrusted roots, plus DigiCert Trusted
+#     Root G4: 112 roots, the Mozilla 2026-12-03 store without emSign Root
+#     CA - G1).  The distrusted roots (emSign Root CA - G1 and the other
+#     roots ca-certificates leaves out) are dropped from either store.  -v
+#     names the store in use.
+#   * Hooks under --root: for a target with /bin/sh, jpkg (as root) runs
+#     them chrooted, the body on the chrooted shell's stdin and the root
+#     path an argument of a fixed wrapper script, neither spliced into
+#     shell text; a root it cannot chroot into (not root, or no /bin/sh
+#     yet) skips them with a loud warning.  JPKG_HOST_HOOKS=1 runs them on
+#     the host with JPKG_ROOT set, as 2.2.13 did (for image builders).
+#   * jpkg conform passes the release mirror in JPKG_MIRROR (a new
+#     whitespace-separated override of mirrors.conf and repos.conf) instead
+#     of rewriting repos.conf, checks the release version anchored at both
+#     ends, refuses to drive a jpkg older than 2.2.14 (which would ignore
+#     JPKG_MIRROR), and runs /share/jonerix-os-info/regen.sh after
+#     installing os-release.
+#   * Smaller fixes: temporary files get unpredictable names in the target
+#     directory; a package is read once (verify and extract the same bytes);
+#     as root, TMPDIR is ignored for staging unless JPKG_STAGE_DIR is set;
+#     manifest paths with line breaks or " -> " are refused.  jpkg remove
+#     names the installed package that still needs the one being removed
+#     ("required by installed package X", not "unknown dependency").
+#     jpkg keygen refuses a key name with a '/' (use --dir).  jpkg-local
+#     build --help no longer claims a build without --build-jpkg installs
+#     into the live root (it writes a .jpkg to --output, default ".").
+#   * Dependencies refreshed: rustls 0.23.47, rustls-webpki 0.103.17,
+#     webpki-roots 1.0.12, tar 0.4.47 without its xattr feature, zstd
+#     0.13.6 without the legacy-format decoders, url 2.5.9; serde_json,
+#     rustls-pemfile, xattr and the flate2 chain are gone.
+#   * Signing uses ed25519-dalek 3.0.0 and curve25519-dalek 5.1.0.
+#     Key generation uses the system RNG through getrandom 0.4.
+#     The Ed25519 signing key and signature format are unchanged.
+#     Key generation preserves directory permissions and creates both
+#     files exclusively.
+#   * Runtime dependency on jonerix-keys.
+#
 # 2.2.13 — jpkg no longer trusts the compromised eMudhra chains.
 #   * jpkg's HTTPS client verifies against its compiled-in root store
 #     (webpki-roots), not /etc/ssl, so it needs its own fix: webpki-roots
@@ -176,16 +263,14 @@ system = "custom"
 configure = "cp -a $RECIPE_DIR/Cargo.toml $RECIPE_DIR/Cargo.lock $RECIPE_DIR/src $RECIPE_DIR/.cargo $RECIPE_DIR/vendor ."
 build = """set -e
 export CARGO_HTTP_CAINFO=/etc/ssl/certs/ca-certificates.crt
-export OPENSSL_DIR=/
-export OPENSSL_INCLUDE_DIR=/include
-export OPENSSL_LIB_DIR=/lib
 # crt-static + strip=symbols mirror packages/core/stormwall/recipe.toml.
 # Passing --target $HOST_TRIPLE splits cargo's compilation lanes so the
 # proc-macros (serde_derive, der_derive, …) build for the host without
 # crt-static while the target binaries link statically against musl.
 TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
-export RUSTFLAGS="-C strip=symbols -C target-feature=+crt-static"
-cargo build --release --frozen --target "$TRIPLE" --bin jpkg --bin jpkg-local
+# Remap the random staging path in vendored file names and diagnostics.
+export RUSTFLAGS="-C strip=symbols -C target-feature=+crt-static --remap-path-prefix=$PWD=/build/jpkg"
+cargo build --release --frozen --offline --target "$TRIPLE" --bin jpkg --bin jpkg-local
 mkdir -p target/release
 cp -f "target/$TRIPLE/release/jpkg" target/release/jpkg
 cp -f "target/$TRIPLE/release/jpkg-local" target/release/jpkg-local
@@ -228,5 +313,14 @@ install -d "$DESTDIR/var/cache/jpkg"
 # toybox dies with "set: bad -e" / "sh: trap: No such file or directory"
 # / "curl not found" (the latter from `command -v curl` returning
 # command-not-found because toybox sh has no `command` builtin).
-runtime = ["musl", "mksh"]
+#
+# jonerix-keys owns /etc/jpkg/keys/*.pub (2.2.14).  Depending on it makes
+# `jpkg upgrade jpkg` install it, so every host gets a packaged keyring and
+# key updates or revocations ship as package updates.
+#
+# ca-certificates is not a dependency: jpkg verifies TLS against the
+# host's bundle when it is usable and otherwise against its own compiled-in
+# set (the same 112 roots), so it works on a host without the package, and
+# a core package does not pull in an extra-tier one.
+runtime = ["musl", "mksh", "jonerix-keys"]
 build = ["rust"]

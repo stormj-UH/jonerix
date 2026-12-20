@@ -58,6 +58,11 @@ pub use crate::JPKG_MAGIC;
 /// Byte width of the LE32 header-length field.
 pub const JPKG_HDR_LEN_BYTES: usize = 4;
 
+/// Upper bound for the metadata block of a package read with
+/// [`JpkgArchive::read_metadata_and_payload_sha256`].  Published packages
+/// carry at most a few tens of KiB.
+pub const MAX_METADATA_BYTES: u32 = 16 * 1024 * 1024;
+
 const MAGIC_LEN: usize = JPKG_MAGIC.len(); // 8
 const HEADER_MIN: usize = MAGIC_LEN + JPKG_HDR_LEN_BYTES; // 12
 
@@ -159,6 +164,44 @@ impl JpkgArchive {
             metadata_raw,
             payload_raw,
         })
+    }
+
+    /// Read the metadata of the package file at `path`, and the sha256 of
+    /// its payload, without holding the payload in memory: what a signature
+    /// check needs before a downloaded file of any size is loaded.  A
+    /// metadata block longer than `max_metadata` bytes is refused.
+    pub fn read_metadata_and_payload_sha256(
+        path: &Path,
+        max_metadata: u32,
+    ) -> Result<(String, [u8; 32]), ArchiveError> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut file = fs::File::open(path)?;
+        let mut head = [0u8; HEADER_MIN];
+        file.read_exact(&mut head)?;
+        let mut got = [0u8; 8];
+        got.copy_from_slice(&head[..MAGIC_LEN]);
+        if got != JPKG_MAGIC {
+            return Err(ArchiveError::BadMagic { got });
+        }
+        let hdr_len = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+        let file_len = file.metadata()?.len();
+        if hdr_len > max_metadata || HEADER_MIN as u64 + u64::from(hdr_len) > file_len {
+            return Err(ArchiveError::BadHeaderLen(hdr_len));
+        }
+        let mut meta = vec![0u8; hdr_len as usize];
+        file.read_exact(&mut meta)?;
+        let meta = String::from_utf8(meta).map_err(|e| ArchiveError::Utf8(e.utf8_error()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok((meta, hasher.finalize().into()))
     }
 
     pub fn metadata(&self) -> &str {
@@ -307,8 +350,56 @@ fn build_compressed_tar(root: &Path) -> Result<Vec<u8>, ArchiveError> {
 ///    via `../` traversal.  Absolute symlink targets are allowed (jonerix packages
 ///    use them legitimately, e.g. `/lib/libc.so`).
 fn extract_zstd_tar(zstd_tar_bytes: &[u8], dest: &Path) -> Result<Vec<PathBuf>, ArchiveError> {
+    extract_zstd_tar_limited(zstd_tar_bytes, dest, MAX_UNPACKED_BYTES)
+}
+
+/// Most bytes a payload may decompress to: 16 GiB.  The largest package
+/// jonerix has published unpacks to a fraction of that; the limit is there
+/// so that a few kilobytes of zstd cannot fill the disk of the machine that
+/// installs them.
+pub const MAX_UNPACKED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// A reader that fails once more than `left` bytes have been read from it,
+/// and records that it did in `over` (the tar crate wraps the error of its
+/// reader in one of its own, which loses the reason).
+struct Bounded<R> {
+    inner: R,
+    left: u64,
+    over: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<R: io::Read> io::Read for Bounded<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n as u64 > self.left {
+            self.over.set(true);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "payload decompression limit reached"));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+fn extract_zstd_tar_limited(zstd_tar_bytes: &[u8], dest: &Path, limit: u64) -> Result<Vec<PathBuf>, ArchiveError> {
+    let over = std::rc::Rc::new(std::cell::Cell::new(false));
+    let res = extract_zstd_tar_from(zstd_tar_bytes, dest, limit, &over);
+    match res {
+        Err(_) if over.get() => Err(ArchiveError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("payload decompresses to more than {limit} bytes"),
+        ))),
+        other => other,
+    }
+}
+
+fn extract_zstd_tar_from(
+    zstd_tar_bytes: &[u8],
+    dest: &Path,
+    limit: u64,
+    over: &std::rc::Rc<std::cell::Cell<bool>>,
+) -> Result<Vec<PathBuf>, ArchiveError> {
     let decoder = zstd::stream::Decoder::new(zstd_tar_bytes).map_err(ArchiveError::Zstd)?;
-    let mut archive = tar::Archive::new(decoder);
+    let mut archive = tar::Archive::new(Bounded { inner: decoder, left: limit, over: over.clone() });
     // Keep setuid/setgid/sticky (sudo, passwd, toybox's suid applets, /tmp
     // in rootfs packages).  Without this the tar crate applies `mode & 0o777`.
     // Deliberately no set_preserve_ownerships: see invariant 7.
@@ -1009,5 +1100,29 @@ mod tests {
         create(&out, SYNTHETIC_TOML, &destdir).unwrap();
         let mode = fs::metadata(&out).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644, "built .jpkg should be 0644, got {mode:o}");
+    }
+
+    // ── 2.2.14: decompression limit ───────────────────────────────────────────
+
+    #[test]
+    fn payload_decompression_is_bounded() {
+        // One megabyte of zeros in a tar: a few hundred bytes of zstd.
+        let mut tarbuf = Vec::new();
+        let data = vec![0u8; 1 << 20];
+        append_tar_file_entry(&mut tarbuf, "big", &data);
+        tarbuf.extend_from_slice(&[0u8; 1024]);
+        let payload = zstd::encode_all(&tarbuf[..], 3).unwrap();
+        assert!(payload.len() < 4096);
+
+        let tmp = TempDir::new().unwrap();
+        let ok = tmp.path().join("ok");
+        fs::create_dir_all(&ok).unwrap();
+        extract_zstd_tar_limited(&payload, &ok, 4 << 20).expect("under the limit");
+        assert_eq!(fs::metadata(ok.join("big")).unwrap().len(), 1 << 20);
+
+        let over = tmp.path().join("over");
+        fs::create_dir_all(&over).unwrap();
+        let err = extract_zstd_tar_limited(&payload, &over, 64 * 1024).expect_err("over the limit");
+        assert!(err.to_string().contains("more than 65536 bytes"), "{err}");
     }
 }

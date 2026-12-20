@@ -297,6 +297,7 @@ mod tests {
     /// Build an unsigned test jpkg, run resign, verify it — should succeed.
     #[test]
     fn test_resign_unsigned_jpkg_signs_it() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
         let (sec_path, pub_path, _sk) = setup_key(dir.path(), "resign-key");
         let keys_dir = dir.path().to_path_buf();
@@ -327,6 +328,7 @@ mod tests {
     /// Sign with key A, then resign with key B — verify with key B OK, key A fails.
     #[test]
     fn test_resign_signed_jpkg_overwrites_signature() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
 
         let sk_a = sign::keygen();
@@ -377,6 +379,7 @@ mod tests {
     /// Sign with key A, resign with --keep-existing and key B — key A sig preserved.
     #[test]
     fn test_resign_keep_existing_skips() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
 
         let sk_a = sign::keygen();
@@ -419,6 +422,7 @@ mod tests {
     /// Pass three test jpkgs — all three must be signed.
     #[test]
     fn test_resign_multiple_files() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
         let (sec_path, _pub_path, _sk) = setup_key(dir.path(), "multi-key");
         let keys_dir = dir.path().to_path_buf();
@@ -452,6 +456,7 @@ mod tests {
     /// --dry-run must not write any signature to the package.
     #[test]
     fn test_resign_dry_run_no_writes() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
         let (sec_path, _pub_path, _sk) = setup_key(dir.path(), "dry-key");
 

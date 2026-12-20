@@ -1,18 +1,33 @@
 [package]
 name = "libressl"
-version = "4.0.0-r1"
+version = "4.4.1"
 license = "ISC"
 description = "Free TLS/crypto stack from OpenBSD (provides libssl, libcrypto, libtls)"
-# 4.0.0-r1 (jonerix 1.2.4e): /etc/ssl/cert.pem is the Mozilla bundle that
-# ca-certificates ships (curl.se cacert-2026-10-20.pem, checked by hash),
-# not LibreSSL's own (OpenBSD rev 1.28).  That one trusts emSign ECC Root
-# CA - G3 and AAA Certificate Services, which both reach the eight eMudhra
-# intermediates with compromised keys (Mozilla bug 2083449), and hosts
-# without ca-certificates read it.  Bump it together with ca-certificates.
+# 4.4.1 (jonerix 1.2.5): the 4.0 branch is end-of-life.  This brings
+# CVE-2025-9230 (CMS password-based decryption: 4-byte overwrite) and the
+# fixes without CVE ids of 4.2.0 to 4.4.1: CMS enveloped-data out-of-bounds
+# read and write, the X.509 verifier depth overwrite, name-constraint
+# matching, PKCS#7, PKCS#12 and timestamp type confusion, OpenBSD 7.9
+# errata 024 (CRL distribution points, hostname mismatch hidden from verify
+# callbacks, libtls must-staple) and the TLSv1.2 renegotiation over-read.
+# patches/0001: CVE-2026-118371, CRLF injection through OCSP URIs
+# (upstream commit 95ff90f528, in no release yet).
+#
+# The library names change: libcrypto.so.55 -> .57, libssl.so.58 -> .60,
+# libtls.so.31 -> .33.  Headers, the unversioned .so links, pkg-config and
+# CMake files are those of 4.4.1. libressl-libs owns the versioned 4.4
+# shared objects. The 4.0.0 run-time libraries stay in
+# the package during the 1.2.5 transition: see the block in the install
+# step.
+#
+# /etc/ssl/cert.pem is the bundle that ca-certificates 20261203 ships,
+# not LibreSSL's own: curl.se cacert-2026-12-03.pem without emSign Root
+# CA - G1, 112 roots, pinned by the same hash.  Hosts without
+# ca-certificates read it.  Change it together with ca-certificates.
 
 [source]
-url = "https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.0.0.tar.gz"
-sha256 = "4d841955f0acc3dfc71d0e3dd35f283af461222350e26843fea9731c0246a1e4"
+url = "https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.4.1.tar.gz"
+sha256 = "290cdf1b53c086255dc302f118b98602a444e9ae6d11e9bfdd8c9b1b60aa3a22"
 
 [build]
 system = "cmake"
@@ -31,29 +46,144 @@ configure = """cmake -B build -G Ninja \
   "-DCMAKE_SHARED_LINKER_FLAGS_INIT=--rtlib=compiler-rt -fuse-ld=lld"
 """
 build = "samu -C build -j$(nproc)"
-install = """DESTDIR=$DESTDIR samu -C build install
+install = """set -e
+find_vendored_file() {
+    want=$1
+    oldifs=$IFS
+    IFS=:
+    for dir in ${JPKG_SOURCE_CACHE:-}; do
+        [ -n "$dir" ] || continue
+        if [ -f "$dir/$want" ]; then
+            IFS=$oldifs
+            printf '%s\n' "$dir/$want"
+            return 0
+        fi
+    done
+    IFS=$oldifs
+    dir="$RECIPE_DIR/../../../sources"
+    if [ -f "$dir/$want" ]; then
+        printf '%s\n' "$dir/$want"
+        return 0
+    fi
+    return 1
+}
+DESTDIR=$DESTDIR samu -C build install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
-find $DESTDIR/bin -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true
-find $DESTDIR/lib -name "*.so*" -type f -exec llvm-strip --strip-unneeded {} \; 2>/dev/null || true
-PEM_NAME=cacert-2026-10-20.pem
-PEM_SHA256=796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe
-pem_src=""
-oldifs=$IFS
-IFS=:
-for dir in ${JPKG_SOURCE_CACHE:-}; do
-    if [ -n "$dir" ] && [ -f "$dir/$PEM_NAME" ]; then pem_src="$dir/$PEM_NAME"; break; fi
+# The versioned objects belong to libressl-libs. Keep development links.
+for soname in libcrypto.so.57 libssl.so.60 libtls.so.33; do
+    [ "$(readlink "$DESTDIR/lib/${soname%.*}")" = "$soname" ] || exit 1
+    rm "$DESTDIR/lib/$soname" "$DESTDIR/lib/$soname".*
 done
-IFS=$oldifs
-if [ -z "$pem_src" ] && [ -f "$RECIPE_DIR/../../../sources/$PEM_NAME" ]; then
-    pem_src="$RECIPE_DIR/../../../sources/$PEM_NAME"
-fi
-[ -n "$pem_src" ] || { echo "libressl: missing vendored $PEM_NAME" >&2; exit 1; }
+
+# ==== BEGIN 1.2.5 transition block: LibreSSL 4.0.0 run-time libraries ====
+# Delete this whole block, sources/libressl-4.0.0.tar.gz and its line in
+# scripts/check-vendored-sources.sh in the final 1.2.5 revision of this
+# recipe, once no package in the repository links libcrypto.so.55,
+# libssl.so.58 or libtls.so.31 any more.
+#
+# Until then a host, image build or CI container that upgrades libressl
+# before its dependents must keep working: toybox, curl and cargo there
+# still load the old names.  So the 4.0.0 libraries are built here from
+# the vendored 4.0.0 tarball with the options of 4.0.0-r1 (which applied
+# no patches) and shipped as the three real files plus their soname
+# links.  No headers, no unversioned .so links, no static libraries, no
+# pkg-config or CMake files: nothing new can be built against them.
+OLD_TGZ=libressl-4.0.0.tar.gz
+OLD_SHA256=4d841955f0acc3dfc71d0e3dd35f283af461222350e26843fea9731c0246a1e4
+old_src=$(find_vendored_file "$OLD_TGZ") || { echo "libressl: missing vendored $OLD_TGZ" >&2; exit 1; }
+[ "$(sha256sum "$old_src" | cut -d' ' -f1)" = "$OLD_SHA256" ] || { echo "libressl: $OLD_TGZ sha256 mismatch" >&2; exit 1; }
+mkdir transition
+tar xf "$old_src" -C transition
+cmake -S transition/libressl-4.0.0 -B transition/build -G Ninja \
+  -DCMAKE_INSTALL_PREFIX=/ \
+  -DCMAKE_INSTALL_LIBDIR=lib \
+  -DCMAKE_C_COMPILER=clang \
+  -DBUILD_SHARED_LIBS=ON \
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DLIBRESSL_APPS=OFF \
+  -DLIBRESSL_TESTS=OFF \
+  -DOPENSSLDIR=/etc/ssl \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+  "-DCMAKE_C_FLAGS_INIT=--rtlib=compiler-rt -fuse-ld=lld" \
+  "-DCMAKE_SHARED_LINKER_FLAGS_INIT=--rtlib=compiler-rt -fuse-ld=lld"
+samu -C transition/build -j$(nproc)
+DESTDIR="$PWD/transition/stage" samu -C transition/build install
+# cmake installs prefix / under usr/, as in the main install above.
+old_libdir=transition/stage/lib
+if [ -d transition/stage/usr/lib ]; then old_libdir=transition/stage/usr/lib; fi
+for pair in libcrypto.so.55:libcrypto.so.55.0.0 libssl.so.58:libssl.so.58.0.0 libtls.so.31:libtls.so.31.0.0; do
+    old_soname=${pair%%:*}
+    old_real=${pair#*:}
+    new_link=${old_soname%.so.*}.so
+    [ -f "$old_libdir/$old_real" ] || { echo "libressl: the 4.0.0 build produced no $old_real" >&2; exit 1; }
+    if [ -e "$DESTDIR/lib/$old_soname" ] || [ -e "$DESTDIR/lib/$old_real" ]; then
+        echo "libressl: $old_soname is still a name of the new version" >&2; exit 1
+    fi
+    [ -L "$DESTDIR/lib/$new_link" ] || { echo "libressl: no $new_link link from the new version" >&2; exit 1; }
+    install -m755 "$old_libdir/$old_real" "$DESTDIR/lib/$old_real"
+    llvm-strip --strip-unneeded "$DESTDIR/lib/$old_real"
+    ln -s "$old_real" "$DESTDIR/lib/$old_soname"
+    [ "$(readlink "$DESTDIR/lib/$new_link")" != "$old_soname" ] || { echo "libressl: $new_link points at the 4.0.0 library" >&2; exit 1; }
+done
+# ==== END 1.2.5 transition block ====
+
+# /etc/ssl/cert.pem: made as the ca-certificates recipe makes its bundle
+# (the vendored curl.se file without the LEFT_OUT root, a note in its
+# place) and pinned by the same OUT_SHA256.  The reasons, and the roots
+# that recipe refuses outright, are documented there.
+PEM_NAME=cacert-2026-12-03.pem
+PEM_SHA256=e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12
+OUT_SHA256=e324219fe3052d7acb1162000bec2a8a7d8e5459fac38d96601b35173e19a347
+LEFT_OUT="40f6af0346a99aa1cd1d555a4e9cce62c7f9634603ee406615833dc8c8d00367"
+pem_src=$(find_vendored_file "$PEM_NAME") || { echo "libressl: missing vendored $PEM_NAME" >&2; exit 1; }
 [ "$(sha256sum "$pem_src" | cut -d' ' -f1)" = "$PEM_SHA256" ] || { echo "libressl: $PEM_NAME sha256 mismatch" >&2; exit 1; }
 [ -f "$DESTDIR/etc/ssl/cert.pem" ] || { echo "libressl: the install laid down no etc/ssl/cert.pem" >&2; exit 1; }
-install -m644 "$pem_src" "$DESTDIR/etc/ssl/cert.pem"
+command -v base64 >/dev/null 2>&1 || { echo "libressl: base64 not found" >&2; exit 1; }
+inside=0
+title=""
+: > cert.b64
+: > block.txt
+: > cert.pem.new
+while IFS= read -r line; do
+    case "$line" in
+        "-----BEGIN CERTIFICATE-----")
+            inside=1
+            : > cert.b64
+            printf '%s\n' "$line" >> block.txt
+            ;;
+        "-----END CERTIFICATE-----")
+            inside=0
+            printf '%s\n' "$line" >> block.txt
+            fp=$(base64 -d < cert.b64 | sha256sum | cut -d' ' -f1)
+            if printf '%s\n' "$LEFT_OUT" | grep -qx "$fp"; then
+                echo "libressl: leaving out $title ($fp)"
+                printf '\n## %s: left out by jonerix, see the ca-certificates recipe\n' "$title" >> cert.pem.new
+            else
+                cat block.txt >> cert.pem.new
+            fi
+            : > block.txt
+            title=""
+            ;;
+        *)
+            if [ "$inside" -eq 1 ]; then
+                printf '%s\n' "$line" >> cert.b64
+            elif [ -z "$title" ]; then
+                case "$line" in
+                    ""|"#"*) ;;
+                    *) title=$line ;;
+                esac
+            fi
+            printf '%s\n' "$line" >> block.txt
+            ;;
+    esac
+done < "$pem_src"
+cat block.txt >> cert.pem.new
+[ "$(sha256sum cert.pem.new | cut -d' ' -f1)" = "$OUT_SHA256" ] || { echo "libressl: cert.pem is not the bundle ca-certificates ships" >&2; exit 1; }
+install -m644 cert.pem.new "$DESTDIR/etc/ssl/cert.pem"
 """
 
 [depends]
-runtime = ["musl"]
+runtime = ["musl", "libressl-libs"]
 build = ["clang", "cmake", "samurai"]

@@ -29,18 +29,32 @@ require_target() {
         fail "llvm-config --targets-built is missing $target"
 }
 
-require_package_version jpkg 2.2.13
-require_package_version libllvm 21.1.2-r2
-require_package_version clang 21.1.2-r1
-require_package_version lld 21.1.2-r2
-require_package_version llvm 21.1.2-r7
-require_package_version llvm-extra 21.1.2-r3
+require_package_version musl 1.2.6-r4
+require_package_version toybox 0.8.11-r17
+require_package_version zlib 1.4
+require_package_version libressl-libs 4.4.1
+require_package_version libressl 4.4.1
+require_package_version ca-certificates 20261203
+require_package_version libnghttp2 1.71.0
+require_package_version libcurl 8.24.0
+require_package_version curl 8.24.0
+require_package_version rust 1.100.1
+require_package_version rustdoc 1.100.1
+require_package_version rustfmt 1.100.1
+require_package_version libcxx 21.1.8
+require_package_version jonerix-keys 20261218
+require_package_version jpkg 2.2.14
+require_package_version libllvm 21.1.8
+require_package_version clang 21.1.8
+require_package_version lld 21.1.8
+require_package_version llvm 21.1.8
+require_package_version llvm-extra 21.1.8
 
-jpkg --version | grep '2\.2\.13' >/dev/null 2>&1 ||
-    fail "jpkg --version does not report 2.2.13"
+[ "$(jpkg --version)" = "jpkg 2.2.14" ] ||
+    fail "jpkg --version does not report 2.2.14"
 
-clang --version | grep 'clang version 21\.1\.2' >/dev/null 2>&1 ||
-    fail "clang --version does not report 21.1.2"
+clang --version | grep 'clang version 21\.1\.8' >/dev/null 2>&1 ||
+    fail "clang --version does not report 21.1.8"
 
 llvm_targets=$(llvm-config --targets-built 2>/dev/null) ||
     fail "llvm-config --targets-built failed"

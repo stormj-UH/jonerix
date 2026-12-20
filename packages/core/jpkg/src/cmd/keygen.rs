@@ -8,8 +8,11 @@
 //!   `<dir>/<name>.pub`  — 32 raw bytes, mode 0644
 //!   `<dir>/<name>.sec`  — 64 raw bytes (seed||pubkey), mode 0600
 //!
-//! `<name>` defaults to `default`.
-//! `<dir>`  defaults to `$JPKG_ROOT/etc/jpkg/keys`.
+//! `<name>` defaults to `default`; it is a file name, so one containing `/`
+//! (or `.`, `..`, nothing) is refused rather than turned into a path.
+//! `<dir>`  defaults to `$JPKG_ROOT/etc/jpkg/keys`: `/etc/jpkg/keys` under
+//! `jpkg -r /`, but `etc/jpkg/keys` below the current directory when
+//! `JPKG_ROOT` is not set.
 
 use crate::sign;
 use std::path::PathBuf;
@@ -57,6 +60,16 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let name = name.unwrap_or_else(|| "default".to_string());
+    // A directory given where the name goes used to become part of the key
+    // file's path (`<dir>.pub` beside the directory).
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        eprintln!(
+            "jpkg keygen: {name:?} is not a key name (a file name without '/'); \
+             give the directory with --dir"
+        );
+        eprintln!("{USAGE}");
+        return 2;
+    }
 
     // ── Resolve output directory ─────────────────────────────────────────────
     let dir: PathBuf = if let Some(d) = dir_override {
@@ -77,14 +90,7 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
 
-    // Set mode 0755 on the directory.
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o755);
-        // Ignore error — directory may be pre-existing with other perms.
-        let _ = std::fs::set_permissions(&dir, perms);
-    }
-
+    // Respect the caller's umask and existing key directory permissions.
     let pub_path = dir.join(format!("{name}.pub"));
     let sec_path = dir.join(format!("{name}.sec"));
 
@@ -135,6 +141,7 @@ mod tests {
     // 1. Generate to a tempdir; assert both files exist with correct sizes.
     #[test]
     fn test_keygen_creates_files() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
         let dir_str = dir.path().to_str().unwrap().to_string();
 
@@ -157,6 +164,7 @@ mod tests {
     // 2. Re-run with the same name; expect exit 1 and no files modified.
     #[test]
     fn test_keygen_refuses_overwrite() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
         let dir_str = dir.path().to_str().unwrap().to_string();
 
@@ -182,6 +190,7 @@ mod tests {
     // 3. Generate with explicit --dir; assert keys land in that dir.
     #[test]
     fn test_keygen_explicit_dir() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
         let subdir = dir.path().join("mykeys");
         let subdir_str = subdir.to_str().unwrap().to_string();
@@ -202,6 +211,7 @@ mod tests {
     // 4. Verify mode bits: secret 0600, public 0644.
     #[test]
     fn test_keygen_file_permissions() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
         let dir_str = dir.path().to_str().unwrap().to_string();
 
@@ -231,18 +241,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn keygen_preserves_private_directory_and_existing_entries() {
+        let _env = crate::test_env_lock();
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let generate = |name: &str| run(&args(&[name, "--dir", path.to_str().unwrap()]));
+        assert_eq!(generate("private"), 0);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        for extension in ["pub", "sec"] {
+            let name = format!("existing-{extension}");
+            let dest = path.join(format!("{name}.{extension}"));
+            let target = path.join(format!("untouched-{extension}"));
+            std::os::unix::fs::symlink(&target, &dest).unwrap();
+            assert_eq!(generate(&name), 1);
+            assert!(!target.exists());
+            assert!(dest.is_symlink());
+            assert!(!path.join(format!("{name}.pub")).exists());
+            assert!(!path.join(format!("{name}.sec")).exists());
+        }
+    }
+
     // 5. Wrong number of positional args → exit 2.
     #[test]
     fn test_keygen_too_many_args() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
         let dir_str = dir.path().to_str().unwrap().to_string();
         let rc = run(&args(&["name1", "name2", "--dir", &dir_str]));
         assert_eq!(rc, 2, "extra positional arg must return exit 2");
     }
 
-    // 6. --dir missing its argument → exit 2.
+    // 6. A path where the name goes is refused, and nothing is written.
+    #[test]
+    fn test_keygen_refuses_a_path_as_the_name() {
+        let _env = crate::test_env_lock();
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("kg2");
+        std::fs::create_dir(&target).unwrap();
+        for bad in [target.to_str().unwrap(), "a/b", "..", ".", ""] {
+            let rc = run(&args(&[bad, "--dir", dir.path().to_str().unwrap()]));
+            assert_eq!(rc, 2, "{bad:?} must be refused");
+        }
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("kg2")], "nothing written: {left:?}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    // 7. --dir missing its argument → exit 2.
     #[test]
     fn test_keygen_dir_missing_value() {
+        let _env = crate::test_env_lock();
         let rc = run(&args(&["--dir"]));
         assert_eq!(rc, 2);
     }

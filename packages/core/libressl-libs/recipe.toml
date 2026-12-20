@@ -1,0 +1,53 @@
+[package]
+name = "libressl-libs"
+version = "4.4.1"
+license = "ISC"
+description = "LibreSSL shared libraries for the libcrypto 57, libssl 60 and libtls 33 ABIs"
+# Older jpkg versions repair missing dependency names but do not upgrade
+# installed dependencies. A distinct package pulls in the new ABI even
+# for a targeted Rust or curl upgrade. Leave the old ABI and linker links
+# alone. Share the source patch directory with the development package.
+
+[source]
+url = "https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.4.1.tar.gz"
+sha256 = "290cdf1b53c086255dc302f118b98602a444e9ae6d11e9bfdd8c9b1b60aa3a22"
+
+[build]
+system = "cmake"
+configure = """cmake -B build -G Ninja \
+  -DCMAKE_INSTALL_PREFIX=/ \
+  -DCMAKE_INSTALL_LIBDIR=lib \
+  -DCMAKE_C_COMPILER=clang \
+  -DBUILD_SHARED_LIBS=ON \
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DLIBRESSL_APPS=OFF \
+  -DLIBRESSL_TESTS=OFF \
+  -DOPENSSLDIR=/etc/ssl \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+  "-DCMAKE_C_FLAGS_INIT=--rtlib=compiler-rt -fuse-ld=lld" \
+  "-DCMAKE_SHARED_LINKER_FLAGS_INIT=--rtlib=compiler-rt -fuse-ld=lld"
+"""
+build = "samu -C build -j$(nproc)"
+install = """set -e
+stage=$PWD/runtime
+DESTDIR="$stage" samu -C build install
+dir=$stage/lib
+if [ -d "$stage/usr/lib" ]; then dir=$stage/usr/lib; fi
+install -d "$DESTDIR/lib"
+for soname in libcrypto.so.57 libssl.so.60 libtls.so.33; do
+    real=$(readlink "$dir/$soname")
+    case "$real" in
+        */*) exit 1 ;;
+        "$soname".*) ;;
+        *) echo "libressl-libs: unexpected $soname target $real" >&2; exit 1 ;;
+    esac
+    install -m755 "$dir/$real" "$DESTDIR/lib/$real"
+    llvm-strip --strip-unneeded "$DESTDIR/lib/$real"
+    ln -s "$real" "$DESTDIR/lib/$soname"
+done
+"""
+
+[depends]
+runtime = ["musl"]
+build = ["clang", "cmake", "samurai"]

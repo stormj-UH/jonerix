@@ -1,0 +1,63 @@
+openssl-sys 0.9.117 (vendored for cargo): accept LibreSSL 4.4.x.
+
+Backport of two rust-openssl commits, openssl-sys files only:
+  986a4f2e621abb03d9fb0caa1e2c00bdacb22555  Allow LibreSSL 4.4.x
+  194909440418fd74e6637edebdfc13f750423ae4  Clear SSL_OP_ALL for LibreSSL 4.4
+Both are part of openssl-sys 0.9.118.  Without them the build script
+of openssl-sys aborts on LibreSSL 4.4.1 (it knows 3.5.0 through 4.3.x)
+and cargo cannot be built against the system libssl.
+
+build-dist.sh refreshes .cargo-checksum.json for the files changed
+here.  Drop this patch once the Rust source vendors openssl-sys
+0.9.118 or newer.
+
+--- a/vendor/openssl-sys-0.9.117/build/cfgs.rs
++++ b/vendor/openssl-sys-0.9.117/build/cfgs.rs
+@@ -50,6 +50,9 @@
+         if libressl_version >= 0x4_03_00_00_0 {
+             cfgs.push("libressl430");
+         }
++        if libressl_version >= 0x4_04_00_00_0 {
++            cfgs.push("libressl440");
++        }
+     } else {
+         let openssl_version = openssl_version.unwrap();
+         cfgs.push("ossl101");
+--- a/vendor/openssl-sys-0.9.117/build/main.rs
++++ b/vendor/openssl-sys-0.9.117/build/main.rs
+@@ -163,6 +163,7 @@
+     println!("cargo:rustc-check-cfg=cfg(libressl410)");
+     println!("cargo:rustc-check-cfg=cfg(libressl420)");
+     println!("cargo:rustc-check-cfg=cfg(libressl430)");
++    println!("cargo:rustc-check-cfg=cfg(libressl440)");
+ 
+     println!("cargo:rustc-check-cfg=cfg(ossl101)");
+     println!("cargo:rustc-check-cfg=cfg(ossl102)");
+@@ -430,6 +431,7 @@
+             (4, 1, _) => ('4', '1', 'x'),
+             (4, 2, _) => ('4', '2', 'x'),
+             (4, 3, _) => ('4', '3', 'x'),
++            (4, 4, _) => ('4', '4', 'x'),
+             _ => version_error(),
+         };
+ 
+@@ -468,7 +470,7 @@
+         "
+ 
+ This crate is only compatible with OpenSSL (version 1.1.0, 1.1.1, 3.x, or 4.x), or LibreSSL 3.5.0
+-through 4.3.x, but a different version of OpenSSL was found. The build is now aborting
++through 4.4.x, but a different version of OpenSSL was found. The build is now aborting
+ due to this version mismatch.
+ 
+ "
+--- a/vendor/openssl-sys-0.9.117/src/ssl.rs
++++ b/vendor/openssl-sys-0.9.117/src/ssl.rs
+@@ -186,6 +186,8 @@
+             | SSL_OP_LEGACY_SERVER_CONNECT
+             | SSL_OP_TLSEXT_PADDING
+             | SSL_OP_SAFARI_ECDHE_ECDSA_BUG;
++    } else if #[cfg(libressl440)] {
++        pub const SSL_OP_ALL: ssl_op_type!() = 0x0;
+     } else if #[cfg(libressl)] {
+         pub const SSL_OP_ALL: ssl_op_type!() = 0x4;
+     } else {

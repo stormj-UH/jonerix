@@ -1,0 +1,45 @@
+[package]
+name = "jonerix-keys"
+version = "20261218"
+license = "0BSD"
+description = "Public keys jpkg verifies the jonerix repository INDEX and every package against (/etc/jpkg/keys)"
+# 20261218 (jonerix 1.2.5): first release.  Owns the public signing keys
+# under /etc/jpkg/keys, which until now no package owned: images and
+# installers copied config/defaults/etc/jpkg/keys/jonerix.pub into place,
+# so a key could not be rotated or revoked by an update.  jpkg 2.2.14
+# depends on this package and treats etc/jpkg/keys/ as package data, not
+# config: a *.pub this package ships is replaced on every update (written
+# under a scratch name and renamed, so the keyring is never without it),
+# and one a later version stops shipping is removed.  Key files of other
+# names that an admin adds are left alone.  On a host still running jpkg
+# 2.2.13, which installs this package when it upgrades jpkg, the copy the
+# image left at /etc/jpkg/keys/jonerix.pub is the same 32 bytes and stays
+# where it is.
+#
+# jonerix.pub: Ed25519 public key (32 raw bytes), the one that signs
+# INDEX.zst and every package of the packages, v1.1.6, v1.2.1, v1.2.2,
+# v1.2.4 and v1.2.4e releases.  Same bytes as
+# config/defaults/etc/jpkg/keys/jonerix.pub; the build refuses any other.
+
+[build]
+system = "custom"
+build = """set -e
+cd "$RECIPE_DIR"
+KEY_SHA256=7fb2623bed3a7a54e3b75e6694555babacab10333000e36ef1d6eccdbd1a5a4b
+got=$(sha256sum keys/jonerix.pub | cut -d' ' -f1)
+if [ "$got" != "$KEY_SHA256" ]; then
+    echo "jonerix-keys: keys/jonerix.pub has sha256 $got, expected $KEY_SHA256" >&2
+    exit 1
+fi
+size=$(wc -c < keys/jonerix.pub | tr -d ' ')
+if [ "$size" != 32 ]; then
+    echo "jonerix-keys: keys/jonerix.pub is $size bytes, not a raw Ed25519 public key" >&2
+    exit 1
+fi
+install -d -m 755 "$DESTDIR/etc/jpkg/keys"
+install -m 644 keys/jonerix.pub "$DESTDIR/etc/jpkg/keys/jonerix.pub"
+"""
+
+[depends]
+runtime = []
+build = []

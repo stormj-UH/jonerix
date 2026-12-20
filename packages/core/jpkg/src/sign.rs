@@ -45,11 +45,11 @@
 //!   - Signature:   64 bytes raw binary  (.sig) — no length prefix
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::rngs::OsRng;
+use getrandom::{rand_core::UnwrapErr, SysRng};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write as IoWrite;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const PUBLIC_KEY_LEN: usize = 32;
 pub const SECRET_KEY_LEN: usize = 64; // seed (32) + public (32)
@@ -66,6 +66,13 @@ pub enum SignError {
     BadSigLen { expected: usize, got: usize },
     Verify(ed25519_dalek::SignatureError),
     NoKeys,
+    /// Signatures are required and the keyring holds no usable key.
+    EmptyKeyring {
+        /// Where the keys were looked for.
+        dir: PathBuf,
+        /// `file: reason` for every key file that was present but skipped.
+        skipped: Vec<String>,
+    },
 }
 
 impl fmt::Display for SignError {
@@ -88,6 +95,28 @@ impl fmt::Display for SignError {
             }
             SignError::Verify(e) => write!(f, "signature verification failed: {}", e),
             SignError::NoKeys => write!(f, "no public keys loaded; cannot verify signature"),
+            SignError::EmptyKeyring { dir, skipped } => {
+                write!(
+                    f,
+                    "signatures are required but the keyring {} holds no usable public key",
+                    dir.display()
+                )?;
+                if !skipped.is_empty() {
+                    write!(f, " (skipped: {})", skipped.join("; "))?;
+                }
+                // `jpkg install jonerix-keys` is refused by this very check,
+                // so the advice names what works with no key at all.
+                write!(
+                    f,
+                    "; to recover, copy a trusted 32-byte key into {} (the jonerix key is \
+                     config/defaults/etc/jpkg/keys/jonerix.pub in the jonerix source and \
+                     /etc/jpkg/keys/jonerix.pub on any other jonerix host), or install a \
+                     jonerix-keys .jpkg file with `jpkg-local install <file>`; jpkg install cannot \
+                     fetch it until a key is back (docs/signing-keys.md, \"Recovering an empty keyring\"; \
+                     signature_policy in etc/jpkg/repos.conf is the documented way to run without signatures)",
+                    dir.display()
+                )
+            }
         }
     }
 }
@@ -151,26 +180,24 @@ pub fn read_secret_key(path: &Path) -> Result<SigningKey, SignError> {
     Ok(SigningKey::from_keypair_bytes(&arr)?)
 }
 
-/// Write a public key to `path` with mode 0644.
+/// Create a new public key file with mode 0644, subject to umask.
 pub fn write_public_key(path: &Path, key: &VerifyingKey) -> Result<(), SignError> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o644)
         .open(path)?;
     f.write_all(key.as_bytes())?;
     Ok(())
 }
 
-/// Write a secret key to `path` with mode 0600.
+/// Create a new secret key file with mode 0600, subject to umask.
 pub fn write_secret_key(path: &Path, key: &SigningKey) -> Result<(), SignError> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)?;
     // Serialise as seed[32] || pubkey[32] to match the C .sec format.
@@ -184,7 +211,7 @@ pub fn write_secret_key(path: &Path, key: &SigningKey) -> Result<(), SignError> 
 
 /// Generate a fresh Ed25519 keypair using the OS CSPRNG.
 pub fn keygen() -> SigningKey {
-    SigningKey::generate(&mut OsRng)
+    SigningKey::generate(&mut UnwrapErr(SysRng))
 }
 
 // ---------------------------------------------------------------------------
@@ -216,15 +243,43 @@ pub fn verify_detached(public: &VerifyingKey, msg: &[u8], sig: &[u8]) -> Result<
     Ok(())
 }
 
+/// Read one key file for [`PublicKeySet::load_dir`].  Returns the reason
+/// when it is not a usable key.  Never opens anything but a regular file
+/// and never reads more than a key's worth of it.
+fn load_key_file(path: &Path) -> Result<VerifyingKey, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("cannot stat: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    if meta.len() != PUBLIC_KEY_LEN as u64 {
+        return Err(format!(
+            "expected {} bytes, found {} (truncated or not a raw Ed25519 public key)",
+            PUBLIC_KEY_LEN,
+            meta.len()
+        ));
+    }
+    read_public_key(path).map_err(|e| e.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // PublicKeySet — mirrors C sign_load_keys / sign_verify_detached
 // ---------------------------------------------------------------------------
 
 /// A set of named public keys, loaded from a directory of `*.pub` files.
 /// Mirrors the global `g_keys` array in the C implementation.
+#[derive(Clone)]
 pub struct PublicKeySet {
     keys: Vec<(String, VerifyingKey)>,
+    /// Directory the set was loaded from (None for [`PublicKeySet::empty`]).
+    dir: Option<PathBuf>,
+    /// `file: reason` for every `*.pub` entry that was present but not
+    /// loaded.  Each one was also logged as a warning when it was skipped.
+    skipped: Vec<String>,
 }
+
+/// The keyring of the running system.  Used for a `--root` target that has
+/// no usable key of its own (a root that is still being populated).
+pub const HOST_KEYS_DIR: &str = "/etc/jpkg/keys";
 
 impl PublicKeySet {
     /// Construct an empty `PublicKeySet` with no keys loaded.
@@ -232,22 +287,26 @@ impl PublicKeySet {
     /// Useful in tests and in contexts where signature verification is
     /// intentionally skipped (e.g. local recipe builds where no key dir exists).
     pub fn empty() -> Self {
-        Self { keys: Vec::new() }
+        Self { keys: Vec::new(), dir: None, skipped: Vec::new() }
     }
 
     /// Load every `*.pub` file from `dir`.
     ///
-    /// If `dir` does not exist, or contains no `*.pub` files, returns an
-    /// empty set rather than an error — matching the C behaviour where
-    /// `sign_load_keys` succeeds silently and `sign_verify_detached` warns
-    /// when `g_keys.count == 0`.
+    /// A missing directory gives an empty set.  A directory that cannot be
+    /// read is an error.  A `*.pub` entry that is not a regular file of
+    /// exactly 32 bytes holding a valid Ed25519 point is skipped: the reason
+    /// is logged as a warning and kept in [`PublicKeySet::skipped`], so a
+    /// truncated key never silently turns into "no keys configured".
+    /// Whether an empty set is acceptable is the caller's decision
+    /// ([`PublicKeySet::require_usable`]).
     pub fn load_dir(dir: &Path) -> Result<Self, SignError> {
         let mut keys = Vec::new();
+        let mut skipped = Vec::new();
 
         let rd = match fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self { keys });
+                return Ok(Self { keys, dir: Some(dir.to_path_buf()), skipped });
             }
             Err(e) => return Err(SignError::Io(e)),
         };
@@ -255,26 +314,101 @@ impl PublicKeySet {
         for entry in rd {
             let entry = entry?;
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
+            let name_str = name.to_string_lossy().into_owned();
             if !name_str.ends_with(".pub") {
                 continue;
             }
-            match read_public_key(&entry.path()) {
-                Ok(vk) => {
-                    // Strip the `.pub` suffix for the display name, matching
-                    // what C does when it logs `ent->d_name`.
-                    let display = name_str.into_owned();
-                    keys.push((display, vk));
-                }
-                Err(_) => {
-                    // Skip unreadable / malformed key files, matching C which
-                    // logs an error and continues.
-                    continue;
+            match load_key_file(&entry.path()) {
+                Ok(vk) => keys.push((name_str, vk)),
+                Err(reason) => {
+                    log::warn!(
+                        "keyring {}: skipping key file {}: {}",
+                        dir.display(),
+                        name_str.escape_debug(),
+                        reason
+                    );
+                    skipped.push(format!("{}: {}", name_str.escape_debug(), reason));
                 }
             }
         }
+        // read_dir order is arbitrary: keep messages and key matching stable.
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+        skipped.sort();
 
-        Ok(Self { keys })
+        Ok(Self { keys, dir: Some(dir.to_path_buf()), skipped })
+    }
+
+    /// Load the keyring used when operating on `rootfs`.
+    ///
+    /// That is `<rootfs>/etc/jpkg/keys`.  When it holds no usable key and
+    /// `rootfs` is not `/`, the keyring of the running system
+    /// ([`HOST_KEYS_DIR`]) is used instead, with a log line saying so: a
+    /// root that is being bootstrapped has no jonerix-keys package yet, and
+    /// the machine that builds it is the one that vouches for what goes in.
+    /// A target root that has keys of its own always uses those.
+    pub fn load_for_root(rootfs: &Path) -> Result<Self, SignError> {
+        // Unit tests must not depend on whether the machine running them
+        // has a keyring: they name the host keyring explicitly
+        // (`load_for_root_with_host`).
+        #[cfg(test)]
+        let host = Path::new("/nonexistent/jpkg-unit-tests/etc/jpkg/keys");
+        #[cfg(not(test))]
+        let host = Path::new(HOST_KEYS_DIR);
+        Self::load_for_root_with_host(rootfs, host)
+    }
+
+    /// [`PublicKeySet::load_for_root`] with the host keyring at `host_dir`.
+    pub fn load_for_root_with_host(rootfs: &Path, host_dir: &Path) -> Result<Self, SignError> {
+        let own_dir = rootfs.join("etc/jpkg/keys");
+        let own = Self::load_dir(&own_dir);
+        if rootfs == Path::new("/") || own_dir == host_dir {
+            return own;
+        }
+        match own {
+            Ok(set) if !set.is_empty() => Ok(set),
+            own => {
+                let why = match &own {
+                    Ok(_) => "holds no usable public key".to_owned(),
+                    Err(e) => format!("cannot be read ({e})"),
+                };
+                match Self::load_dir(host_dir) {
+                    Ok(host) if !host.is_empty() => {
+                        log::warn!(
+                            "keyring {} {}; verifying with the host keyring {} ({})",
+                            own_dir.display(),
+                            why,
+                            host_dir.display(),
+                            host.names().join(", ")
+                        );
+                        Ok(host)
+                    }
+                    // The host has nothing better: report the target's state.
+                    _ => own,
+                }
+            }
+        }
+    }
+
+    /// Directory this set was loaded from.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// `file: reason` for every key file that was present but skipped.
+    pub fn skipped(&self) -> &[String] {
+        &self.skipped
+    }
+
+    /// Fail closed: `Err(SignError::EmptyKeyring)` when no key is loaded.
+    /// Called wherever signatures are required.
+    pub fn require_usable(&self) -> Result<(), SignError> {
+        if self.keys.is_empty() {
+            return Err(SignError::EmptyKeyring {
+                dir: self.dir.clone().unwrap_or_else(|| PathBuf::from("(none)")),
+                skipped: self.skipped.clone(),
+            });
+        }
+        Ok(())
     }
 
     /// Return `true` if no public keys are loaded.
@@ -467,5 +601,94 @@ mod tests {
         write_secret_key(&path, &sk).unwrap();
         let sk2 = read_secret_key(&path).unwrap();
         assert_eq!(sk.to_bytes(), sk2.to_bytes());
+    }
+
+    // Keyring loading: skipped files are reported, never silent.
+
+    #[test]
+    fn load_dir_reports_every_skipped_key_file() {
+        let dir = tempdir().unwrap();
+        let sk = keygen();
+        write_public_key(&dir.path().join("good.pub"), &sk.verifying_key()).unwrap();
+        fs::write(dir.path().join("truncated.pub"), b"truncated-key").unwrap();
+        fs::write(dir.path().join("long.pub"), [7u8; 33]).unwrap();
+        fs::create_dir(dir.path().join("dir.pub")).unwrap();
+        fs::write(dir.path().join("notes.txt"), b"ignored: not *.pub").unwrap();
+        let set = PublicKeySet::load_dir(dir.path()).unwrap();
+        assert_eq!(set.names(), vec!["good.pub"]);
+        assert_eq!(set.skipped().len(), 3, "{:?}", set.skipped());
+        assert!(set.skipped().iter().any(|s| s.starts_with("truncated.pub: expected 32 bytes, found 13")));
+        assert!(set.skipped().iter().any(|s| s.starts_with("long.pub: expected 32 bytes, found 33")));
+        assert!(set.skipped().iter().any(|s| s.starts_with("dir.pub: not a regular file")));
+        assert!(set.require_usable().is_ok());
+        assert_eq!(set.dir(), Some(dir.path()));
+    }
+
+    #[test]
+    fn corrupt_only_keyring_is_empty_and_fails_closed_with_the_reason() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("jonerix.pub"), b"truncated-key").unwrap();
+        let set = PublicKeySet::load_dir(dir.path()).unwrap();
+        assert!(set.is_empty());
+        let err = set.require_usable().unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, SignError::EmptyKeyring { .. }));
+        assert!(msg.contains("jonerix.pub: expected 32 bytes, found 13"), "{msg}");
+        assert!(msg.contains(&dir.path().display().to_string()), "{msg}");
+
+        let missing = PublicKeySet::load_dir(&dir.path().join("absent")).unwrap();
+        assert!(matches!(missing.require_usable(), Err(SignError::EmptyKeyring { .. })));
+        assert!(matches!(PublicKeySet::empty().require_usable(), Err(SignError::EmptyKeyring { .. })));
+    }
+
+    #[test]
+    fn unreadable_keyring_is_an_error_not_an_empty_set() {
+        let dir = tempdir().unwrap();
+        let not_a_dir = dir.path().join("keys");
+        fs::write(&not_a_dir, b"a file where the directory should be").unwrap();
+        assert!(matches!(PublicKeySet::load_dir(&not_a_dir), Err(SignError::Io(_))));
+    }
+
+    #[test]
+    fn target_root_without_keys_uses_the_host_keyring() {
+        let tmp = tempdir().unwrap();
+        let host = tmp.path().join("host-keys");
+        fs::create_dir_all(&host).unwrap();
+        let host_sk = keygen();
+        write_public_key(&host.join("host.pub"), &host_sk.verifying_key()).unwrap();
+
+        // No keys directory at all.
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let set = PublicKeySet::load_for_root_with_host(&root, &host).unwrap();
+        assert_eq!(set.names(), vec!["host.pub"]);
+
+        // An empty one, and one holding only a corrupt key.
+        fs::create_dir_all(root.join("etc/jpkg/keys")).unwrap();
+        let set = PublicKeySet::load_for_root_with_host(&root, &host).unwrap();
+        assert_eq!(set.names(), vec!["host.pub"]);
+        fs::write(root.join("etc/jpkg/keys/bad.pub"), b"x").unwrap();
+        let set = PublicKeySet::load_for_root_with_host(&root, &host).unwrap();
+        assert_eq!(set.names(), vec!["host.pub"]);
+
+        // A target with a usable key of its own never takes the host's.
+        let own_sk = keygen();
+        write_public_key(&root.join("etc/jpkg/keys/own.pub"), &own_sk.verifying_key()).unwrap();
+        let set = PublicKeySet::load_for_root_with_host(&root, &host).unwrap();
+        assert_eq!(set.names(), vec!["own.pub"]);
+        let sig = sign_detached(&host_sk, b"m");
+        assert!(set.verify_detached(b"m", &sig).is_err());
+    }
+
+    #[test]
+    fn neither_target_nor_host_keys_reports_the_target_keyring() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("etc/jpkg/keys")).unwrap();
+        fs::write(root.join("etc/jpkg/keys/bad.pub"), b"x").unwrap();
+        let set = PublicKeySet::load_for_root_with_host(&root, &tmp.path().join("no-host-keys")).unwrap();
+        assert!(set.is_empty());
+        assert_eq!(set.dir(), Some(root.join("etc/jpkg/keys").as_path()));
+        assert_eq!(set.skipped().len(), 1);
     }
 }

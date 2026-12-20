@@ -14,11 +14,11 @@
 use alloc::vec::Vec;
 
 use core::borrow::Borrow;
-use core::cmp::Ordering;
 
 use crate::backend::serial::curve_models::{
     AffineNielsPoint, CompletedPoint, ProjectiveNielsPoint, ProjectivePoint,
 };
+use crate::backend::util::add_naf_digit;
 use crate::edwards::EdwardsPoint;
 use crate::scalar::Scalar;
 use crate::traits::Identity;
@@ -46,6 +46,14 @@ impl VartimePrecomputedMultiscalarMul for VartimePrecomputedStraus {
         }
     }
 
+    fn len(&self) -> usize {
+        self.static_lookup_tables.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.static_lookup_tables.is_empty()
+    }
+
     fn optional_mixed_multiscalar_mul<I, J, K>(
         &self,
         static_scalars: I,
@@ -61,7 +69,7 @@ impl VartimePrecomputedMultiscalarMul for VartimePrecomputedStraus {
     {
         let static_nafs = static_scalars
             .into_iter()
-            .map(|c| c.borrow().non_adjacent_form(5))
+            .map(|c| c.borrow().non_adjacent_form(8))
             .collect::<Vec<_>>();
         let dynamic_nafs: Vec<_> = dynamic_scalars
             .into_iter()
@@ -75,7 +83,7 @@ impl VartimePrecomputedMultiscalarMul for VartimePrecomputedStraus {
 
         let sp = self.static_lookup_tables.len();
         let dp = dynamic_lookup_tables.len();
-        assert_eq!(sp, static_nafs.len());
+        assert!(sp >= static_nafs.len());
         assert_eq!(dp, dynamic_nafs.len());
 
         // We could save some doublings by looking for the highest
@@ -86,30 +94,20 @@ impl VartimePrecomputedMultiscalarMul for VartimePrecomputedStraus {
             let mut R: CompletedPoint = S.double();
 
             for i in 0..dp {
-                let t_ij = dynamic_nafs[i][j];
-                match t_ij.cmp(&0) {
-                    Ordering::Greater => {
-                        R = &R.as_extended() + &dynamic_lookup_tables[i].select(t_ij as usize)
-                    }
-                    Ordering::Less => {
-                        R = &R.as_extended() - &dynamic_lookup_tables[i].select(-t_ij as usize)
-                    }
-                    Ordering::Equal => {}
-                }
+                add_naf_digit!(
+                    R.as_extended(),
+                    dynamic_nafs[i][j],
+                    dynamic_lookup_tables[i]
+                );
             }
 
             #[allow(clippy::needless_range_loop)]
-            for i in 0..sp {
-                let t_ij = static_nafs[i][j];
-                match t_ij.cmp(&0) {
-                    Ordering::Greater => {
-                        R = &R.as_extended() + &self.static_lookup_tables[i].select(t_ij as usize)
-                    }
-                    Ordering::Less => {
-                        R = &R.as_extended() - &self.static_lookup_tables[i].select(-t_ij as usize)
-                    }
-                    Ordering::Equal => {}
-                }
+            for i in 0..static_nafs.len() {
+                add_naf_digit!(
+                    R.as_extended(),
+                    static_nafs[i][j],
+                    self.static_lookup_tables[i]
+                );
             }
 
             S = R.as_projective();

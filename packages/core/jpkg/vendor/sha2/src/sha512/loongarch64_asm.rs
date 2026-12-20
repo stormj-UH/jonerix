@@ -1,5 +1,8 @@
 //! LoongArch64 assembly backend
 
+#[cfg(not(target_arch = "loongarch64"))]
+compile_error!("loongarch-asm backend can be used only on loongarch64 target arches");
+
 macro_rules! c {
     ($($l:expr)*) => {
         concat!($($l ,)*)
@@ -77,7 +80,7 @@ macro_rules! roundtail {
     };
 }
 
-pub fn compress(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
+pub(super) fn compress(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
     if blocks.is_empty() {
         return;
     }
@@ -99,7 +102,7 @@ pub fn compress(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
 
             "42:",
 
-            // Do 64 rounds of hashing
+            // Do 80 rounds of hashing
             rounda!( 0, "$t0" , "$t1" , "$t2", "$t3", "$t4", "$t5", "$t6", "$t7"),
             rounda!( 1, "$t7", "$t0" , "$t1" , "$t2", "$t3", "$t4", "$t5", "$t6"),
             rounda!( 2, "$t6", "$t7", "$t0" , "$t1" , "$t2", "$t3", "$t4", "$t5"),
@@ -220,7 +223,7 @@ pub fn compress(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
             in("$a0") state,
             inout("$a1") blocks.as_ptr() => _,
             inout("$a2") blocks.len() => _,
-            in("$a3") crate::consts::K64.as_ptr(),
+            in("$a3") crate::consts::SHA512_RK.as_ptr(),
 
             // Clobbers
             out("$a4") _,

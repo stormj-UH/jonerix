@@ -5,8 +5,9 @@
 //! `jpkg-local` — local-only operations.  Mirrors `packages/jpkg/src/main_local.c`.
 //!
 //! Verbs:
-//!   install <file.jpkg|url|->  [--root <dir>]
-//!   build   <recipe-dir|recipe.toml|url|->  [--output <dir>] [--arch <arch>] [--build-jpkg]
+//!   install <file.jpkg|url|->  [--root <dir>] [--allow-unsigned]
+//!   build   <recipe-dir|recipe.toml|url|->  [--output <dir>] [--arch <arch>] [--sign-key <file>]
+//!           [--recipe-sha256 <hex> | --allow-unsigned]
 
 use std::process::ExitCode;
 
@@ -22,15 +23,28 @@ GLOBAL OPTIONS:
     -h, --help          Print this help and exit
 
 COMMANDS:
-    install <src> [--root <dir>]
+    install <src> [--root <dir>] [--allow-unsigned]
         Install a .jpkg from a local file path, HTTPS URL, or `-` (stdin).
-        Default --root is `/`.
+        Default --root is `/`.  A package fetched from a URL must be signed
+        by a key in the root's etc/jpkg/keys (or the host's, when the root
+        has none), as `jpkg install` requires; --allow-unsigned skips that
+        check.  A local file or stdin is installed as given.
 
-    build <recipe> [--output <dir>] [--arch <arch>] [--build-jpkg]
-        Build a recipe.toml.  --output writes the .jpkg artifact to <dir>;
-        --arch overrides the package target architecture for cross-builds;
-        without --build-jpkg, the recipe is built and installed to the
-        live rootfs (or --root) instead of being archived.
+    build <recipe> [--output <dir>] [--arch <arch>] [--sign-key <file>]
+          [--recipe-sha256 <hex> | --allow-unsigned]
+        Build a recipe (a directory holding recipe.toml, a recipe.toml
+        file, a URL, or `-`) into a .jpkg written to --output (default:
+        the current directory); --arch overrides the package target
+        architecture for cross-builds; --sign-key signs the package.
+        --build-jpkg is accepted and changes nothing.  A remote source
+        must carry a sha256 in the recipe.  A recipe given as a URL is
+        refused unless --recipe-sha256 names the file's sha256 or
+        --allow-unsigned accepts it unchecked: its build script runs here.
+
+ENVIRONMENT:
+    JPKG_ALLOW_HTTP=1     Allow plain http beyond loopback hosts
+    JPKG_HOST_HOOKS=1     Run hooks for a root that cannot be chrooted into
+                          on this system (otherwise they are skipped)
 ";
 
 fn main() -> ExitCode {

@@ -475,7 +475,7 @@ install_target_build_deps() {
         # the freshly-built jpkgs overlays the correct configs.
         case "$dep" in
             xz|bzip2|zstd|zlib|lz4|ncurses|pcre2|libffi|sqlite|\
-            libressl|libarchive|libevent|libcxx|nloxide|curl|expat|\
+            libressl-libs|libressl|libcurl|libarchive|libevent|libcxx|nloxide|curl|expat|\
             jonerix-headers|libllvm|clang|lld|go)
                 is_library_pkg=1
                 ;;
@@ -555,7 +555,15 @@ install_target_build_deps() {
                 dep_pkg=python3
                 ;;
             rust)
-                # rust package provides cargo/rustc, not a 'rust' binary
+                # Bootstrap images can carry an older rustc with its own
+                # libc.a. Refresh the signed packages for the jpkg release.
+                if [ "${recipe_dir##*/}" = jpkg ]; then
+                    if ! sh /workspace/scripts/check-rust-musl.sh; then
+                        jpkg install --force musl libressl-libs libressl zlib libnghttp2 libcurl curl ca-certificates rust
+                        sh /workspace/scripts/check-rust-musl.sh || exit 1
+                    fi
+                    continue
+                fi
                 command -v cargo >/dev/null 2>&1 && continue
                 ;;
             jonerix-headers)

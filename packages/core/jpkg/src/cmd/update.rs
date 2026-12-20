@@ -51,20 +51,17 @@ pub fn run(args: &[String]) -> i32 {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn run_with_repo(repo: Repo) -> i32 {
-    let mirror_hint = repo.mirrors.first().cloned().unwrap_or_default();
     let old_timestamp = cached_index_timestamp(&repo);
 
-    match repo.fetch_index() {
-        Ok(index) => {
+    match repo.fetch_index_and_mirror() {
+        Ok((index, mirror)) => {
             print_index_timestamps(
                 old_timestamp.as_deref(),
                 cached_index_timestamp(&repo).as_deref(),
             );
-            if mirror_hint.is_empty() {
-                println!("Updated package index");
-            } else {
-                println!("Updated package index from {mirror_hint}");
-            }
+            // The mirror that supplied this INDEX, which is not the first
+            // configured one when that one failed or was refused.
+            println!("Updated package index from {mirror}");
             println!("{} packages indexed", index.entries.len());
             0
         }
@@ -233,7 +230,7 @@ mod tests {
         };
         let mut entries = BTreeMap::new();
         entries.insert(key, entry);
-        Index { entries }
+        Index { entries, timestamp: None }
     }
 
     fn compressed_index(name: &str, arch: &str, version: &str) -> Vec<u8> {
@@ -347,6 +344,7 @@ size = 42
 
     #[test]
     fn test_update_extra_args_exit2() {
+        let _env = crate::test_env_lock();
         // We can call run() directly here; the arg-rejection check happens
         // before any root or repo logic.
         let exit = run(&["foo".to_string()]);

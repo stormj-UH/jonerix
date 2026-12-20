@@ -1,0 +1,22 @@
+sendfile_len: clamp the size of each copy_file_range() call, not the total.
+
+Backport of upstream toybox 5feaacbab856 ("sendfile_len: fix bounds
+check", first released in 0.8.12).  The check looked at the total number
+of bytes requested instead of what is left to copy, so once more than
+1 GiB had been asked for, every call asked the kernel for a full 1 GiB:
+the last call of a copy whose length is not a multiple of 1 GiB took
+more input than the caller wanted.  tar x of a member larger than 1 GiB
+from an archive file wrote the following archive data into the member
+and lost its place in the archive.
+
+--- a/lib/portability.c
++++ b/lib/portability.c
+@@ -659,7 +659,7 @@
+ 
+     errno = 0;
+     if (try_cfr) {
+-      if (bytes<0 || bytes>(1<<30)) len = (1<<30);
++      if (bytes<0 || len>(1<<30)) len = (1<<30);
+       len = syscall(try_cfr, in, 0, out, 0, len, 0);
+       if (len < 0) {
+         try_cfr = 0;

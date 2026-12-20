@@ -402,6 +402,8 @@ pub enum RecipeError {
     Missing(&'static str),
     /// License string failed the permissive-only gate.
     BadLicense(String),
+    /// A name, version or architecture string failed [`crate::validate`].
+    Invalid(crate::validate::Invalid),
 }
 
 impl std::fmt::Display for RecipeError {
@@ -414,7 +416,14 @@ impl std::fmt::Display for RecipeError {
             RecipeError::BadLicense(lic) => {
                 write!(f, "non-permissive license rejected: {lic}")
             }
+            RecipeError::Invalid(e) => write!(f, "{e}"),
         }
+    }
+}
+
+impl From<crate::validate::Invalid> for RecipeError {
+    fn from(e: crate::validate::Invalid) -> Self {
+        RecipeError::Invalid(e)
     }
 }
 
@@ -611,6 +620,7 @@ impl Recipe {
             Some(s) if s.trim().is_empty() => return Err(RecipeError::Missing("package.version")),
             _ => {}
         }
+        validate_identity(&self.package, &self.depends)?;
         if let Some(lic) = &self.package.license {
             let name = self.package.name.as_deref().unwrap_or("");
             if !crate::util::license_allowed(name, lic) {
@@ -619,6 +629,27 @@ impl Recipe {
         }
         Ok(())
     }
+}
+
+/// Run [`crate::validate`] over every string of a `[package]` and
+/// `[depends]` section that can become part of a path: the name, the
+/// version, the architecture and the package names in `replaces`,
+/// `conflicts` and the dependency lists.  Absent fields are not an error
+/// here.
+fn validate_identity(package: &PackageSection, depends: &DependsSection) -> Result<(), RecipeError> {
+    if let Some(name) = package.name.as_deref() {
+        crate::validate::package_name(name)?;
+    }
+    if let Some(version) = package.version.as_deref() {
+        crate::validate::version(version)?;
+    }
+    if let Some(arch) = package.arch.as_deref() {
+        crate::validate::arch(arch)?;
+    }
+    for list in [&package.replaces, &package.conflicts, &depends.runtime, &depends.build] {
+        crate::validate::package_names(list.iter())?;
+    }
+    Ok(())
 }
 
 // ─── Signature ───────────────────────────────────────────────────────────────
@@ -676,6 +707,21 @@ impl Metadata {
     /// Serialize metadata to a TOML string (to embed in a `.jpkg` or write to disk).
     pub fn to_string(&self) -> Result<String, RecipeError> {
         Ok(toml::to_string(self)?)
+    }
+
+    /// Check the header of a package before any of it reaches a path: the
+    /// name and version must be present, and they, the architecture and
+    /// every package name in `replaces`, `conflicts` and the dependency
+    /// lists must pass [`crate::validate`].  Every install path calls this
+    /// before it stages, hashes into the database or runs a hook.
+    pub fn validate_identity(&self) -> Result<(), RecipeError> {
+        if self.package.name.as_deref().unwrap_or("").is_empty() {
+            return Err(RecipeError::Missing("package.name"));
+        }
+        if self.package.version.as_deref().unwrap_or("").is_empty() {
+            return Err(RecipeError::Missing("package.version"));
+        }
+        validate_identity(&self.package, &self.depends)
     }
 
     /// Build a `Metadata` from a validated `Recipe` plus the payload hash/size.
@@ -736,6 +782,11 @@ pub struct IndexEntry {
 pub struct Index {
     /// Raw map: key is the full `pkgname-arch` string, value is the entry.
     pub entries: BTreeMap<String, IndexEntry>,
+    /// `[meta] timestamp` as written by the INDEX generator
+    /// (`YYYY-MM-DDTHH:MM:SSZ`), when the INDEX carries one.  Not checked
+    /// here: [`crate::repo`] validates it and compares it with the newest
+    /// INDEX accepted from the mirror list in use.
+    pub timestamp: Option<String>,
 }
 
 impl Index {
@@ -758,7 +809,15 @@ impl Index {
         let sanitized = sanitize_legacy_escapes(merged.as_ref());
         let raw: BTreeMap<String, toml::Value> = toml::from_str(&sanitized)?;
         let mut entries: BTreeMap<String, IndexEntry> = BTreeMap::new();
+        let mut timestamp = None;
         for (key, val) in raw {
+            if key == "meta" {
+                timestamp = val
+                    .get("timestamp")
+                    .and_then(|t| t.as_str())
+                    .map(|t| t.to_owned());
+                continue;
+            }
             // Package entries carry an `-arch` suffix; metadata tables (e.g.
             // `[meta]`) do not.  Skip anything that doesn't match the shape.
             if !key.contains('-') {
@@ -767,17 +826,33 @@ impl Index {
             // Try to deserialise as IndexEntry.  Skip on shape mismatch.
             match val.try_into::<IndexEntry>() {
                 Ok(entry) => {
+                    // The name, version and architecture become the cache
+                    // file name and the download URL: an entry that fails
+                    // the validator is dropped, never looked up.
+                    if let Err(e) = index_entry_is_valid(&key, &entry) {
+                        log::warn!("INDEX: ignoring section [{}]: {e}", key.escape_debug());
+                        continue;
+                    }
                     entries.insert(key, entry);
                 }
                 Err(_) => continue,
             }
         }
-        Ok(Index { entries })
+        Ok(Index { entries, timestamp })
     }
 
-    /// Serialise the INDEX back to TOML, with entries in alphabetical order.
+    /// Serialise the INDEX back to TOML, with entries in alphabetical order
+    /// and the `[meta]` section (when there is a timestamp) last.
     pub fn to_string(&self) -> Result<String, RecipeError> {
-        Ok(toml::to_string(&self.entries)?)
+        let mut out = toml::to_string(&self.entries)?;
+        if let Some(ts) = &self.timestamp {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            out.push_str("[meta]\n");
+            out.push_str(&format!("timestamp = {}\n", toml::Value::String(ts.clone())));
+        }
+        Ok(out)
     }
 
     /// Look up a package by name and arch.
@@ -790,12 +865,86 @@ impl Index {
     }
 }
 
+/// [`crate::validate`] applied to one INDEX section.  The key is
+/// `<name>-<arch>`; an entry with no `arch` field (hand-written INDEX) is
+/// looked up by its whole key, which must then be a valid name itself.
+fn index_entry_is_valid(key: &str, entry: &IndexEntry) -> Result<(), crate::validate::Invalid> {
+    crate::validate::version(&entry.version)?;
+    let name = if entry.arch.is_empty() {
+        key
+    } else {
+        crate::validate::arch(&entry.arch)?;
+        key.strip_suffix(&format!("-{}", entry.arch)).unwrap_or(key)
+    };
+    crate::validate::package_name(name)?;
+    crate::validate::package_names(entry.depends.iter())?;
+    crate::validate::package_names(entry.build_depends.iter())
+}
+
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn index_parse_reads_timestamp_and_drops_invalid_entries() {
+        let sha = "0".repeat(64);
+        let entry = |ver: &str, arch: &str| {
+            format!("version = \"{ver}\"\nlicense = \"MIT\"\ndescription = \"d\"\narch = \"{arch}\"\nsha256 = \"{sha}\"\nsize = 1\n")
+        };
+        let text = format!(
+            "[meta]\ntimestamp = \"2026-12-01T00:00:00Z\"\n\n[good-x86_64]\n{}\n[badver-x86_64]\n{}\n[badarch-x86_64]\n{}\n[\"../up-x86_64\"]\n{}\n[baddep-x86_64]\n{}depends = [\"../x\"]\n",
+            entry("1.0", "x86_64"),
+            entry("x/../../../ESCAPED/evil", "x86_64"),
+            entry("1.0", "../x86_64"),
+            entry("1.0", "x86_64"),
+            entry("1.0", "x86_64"),
+        );
+        let idx = Index::parse(&text).unwrap();
+        assert_eq!(idx.timestamp.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(idx.entries.keys().map(String::as_str).collect::<Vec<_>>(), vec!["good-x86_64"]);
+        assert!(Index::parse("[a-x86_64]\nversion = \"1\"\n").unwrap().timestamp.is_none());
+    }
+
+    #[test]
+    fn validate_refuses_names_versions_and_lists_that_change_a_path() {
+        let base = || Recipe {
+            package: PackageSection {
+                name: Some("ok".into()),
+                version: Some("1.0".into()),
+                license: Some("MIT".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(base().validate().is_ok());
+        let mut r = base();
+        r.package.name = Some("../../etc".into());
+        assert!(matches!(r.validate(), Err(RecipeError::Invalid(_))));
+        let mut r = base();
+        r.package.version = Some("1/../2".into());
+        assert!(matches!(r.validate(), Err(RecipeError::Invalid(_))));
+        let mut r = base();
+        r.package.arch = Some("x86/64".into());
+        assert!(matches!(r.validate(), Err(RecipeError::Invalid(_))));
+        let mut r = base();
+        r.package.replaces = vec!["../victim".into()];
+        assert!(matches!(r.validate(), Err(RecipeError::Invalid(_))));
+        let mut r = base();
+        r.depends.runtime = vec!["a b".into()];
+        assert!(matches!(r.validate(), Err(RecipeError::Invalid(_))));
+
+        let m = Metadata::from_str("[package]\nname = \"../../../../../escaped-db\"\nversion = \"1\"\n").unwrap();
+        assert!(matches!(m.validate_identity(), Err(RecipeError::Invalid(_))));
+        let m = Metadata::from_str("[package]\nversion = \"1\"\n").unwrap();
+        assert!(matches!(m.validate_identity(), Err(RecipeError::Missing("package.name"))));
+        let m = Metadata::from_str("[package]\nname = \"ok\"\nversion = \"1\"\nreplaces = [\"..\"]\n").unwrap();
+        assert!(m.validate_identity().is_err());
+        let m = Metadata::from_str("[package]\nname = \"ok\"\nversion = \"1\"\n").unwrap();
+        assert!(m.validate_identity().is_ok());
+    }
 
     // ── helpers ──────────────────────────────────────────────────────────────
 

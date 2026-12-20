@@ -185,23 +185,19 @@ pub fn sign_jpkg_in_place(path: &Path, secret: &SigningKey, key_id: &str) -> Res
 
     // ── 5. Rewrite the .jpkg atomically ──────────────────────────────────────
     // Format: MAGIC(8) | hdr_len_LE32(4) | metadata_toml(new_hdr_len) | payload(unchanged)
-    let tmp_path = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp_path)
-            .map_err(|e| format!("sign_jpkg_in_place: create tmp: {e}"))?;
-        f.write_all(&crate::JPKG_MAGIC)
-            .map_err(|e| format!("sign_jpkg_in_place: write magic: {e}"))?;
-        f.write_all(&new_hdr_len.to_le_bytes())
-            .map_err(|e| format!("sign_jpkg_in_place: write hdr_len: {e}"))?;
-        f.write_all(new_meta_bytes)
-            .map_err(|e| format!("sign_jpkg_in_place: write metadata: {e}"))?;
-        f.write_all(payload)
-            .map_err(|e| format!("sign_jpkg_in_place: write payload: {e}"))?;
-        f.flush()
-            .map_err(|e| format!("sign_jpkg_in_place: flush: {e}"))?;
-    }
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("sign_jpkg_in_place: rename into place: {e}"))?;
+    // A randomly named temporary file next to the package (never the
+    // predictable `<pkg>.tmp`), with the package's own mode.
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644)
+    };
+    let hdr_len_bytes = new_hdr_len.to_le_bytes();
+    crate::util::atomic_write_chunks(
+        path,
+        mode,
+        &[&crate::JPKG_MAGIC[..], &hdr_len_bytes[..], new_meta_bytes, payload],
+    )
+    .map_err(|e| format!("sign_jpkg_in_place: rewrite {}: {e}", path.display()))?;
 
     Ok(())
 }
@@ -453,6 +449,7 @@ mod tests {
 
     #[test]
     fn test_sign_produces_64_byte_sig() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
 
         let sk = sign::keygen();
@@ -477,6 +474,7 @@ mod tests {
 
     #[test]
     fn test_sign_verify_roundtrip() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
 
         let sk = sign::keygen();
@@ -504,6 +502,7 @@ mod tests {
 
     #[test]
     fn test_sign_missing_input_file() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
 
         let sk = sign::keygen();
@@ -521,6 +520,7 @@ mod tests {
 
     #[test]
     fn test_sign_wrong_arg_count() {
+        let _env = crate::test_env_lock();
         assert_eq!(run(&args(&[])), 2, "zero args must return exit 2");
         assert_eq!(run(&args(&["only-one"])), 2, "one arg must return exit 2");
         assert_eq!(
@@ -532,6 +532,7 @@ mod tests {
 
     #[test]
     fn test_sign_bad_key_file() {
+        let _env = crate::test_env_lock();
         let dir = tempdir().unwrap();
         let input_path = dir.path().join("data.bin");
         fs::write(&input_path, b"data").unwrap();
@@ -654,6 +655,7 @@ mod tests {
     /// Build with --sign-key produces a .jpkg that verifies.
     #[test]
     fn test_jpkg_build_with_sign_key_produces_signed_jpkg() {
+        let _env = crate::test_env_lock();
         use crate::archive::JpkgArchive;
         use crate::recipe::Metadata;
         use std::fs;

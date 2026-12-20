@@ -2,8 +2,6 @@
 // doing business as LAVA GOAT SOFTWARE. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-use std::path::Path;
-
 use base64::Engine as _;
 
 use crate::archive::JpkgArchive;
@@ -63,20 +61,33 @@ pub(crate) enum SignatureError {
 /// | Yes               | No    | any      | Err(Invalid(_))             |
 /// | Yes               | bad key_id | any  | Err(UnknownKey(_))          |
 ///
-/// `keys_dir` is the path to the directory that holds `*.pub` key files
-/// (typically `rootfs/etc/jpkg/keys`).  If the directory doesn't exist or
-/// has no keys, unsigned packages pass only under Warn/Ignore policy.
+/// `keys` is the keyring the repository was loaded with (`Repo::keys`: the
+/// root's `etc/jpkg/keys`, or the host's when a `--root` target has none),
+/// so the INDEX and the packages are checked against the same keys.  With
+/// an empty keyring a signed package is `UnknownKey`, and unsigned packages
+/// pass only under Warn/Ignore policy.
 pub(crate) fn verify_jpkg_signature(
     archive: &JpkgArchive,
-    keys_dir: &Path,
+    keys: &PublicKeySet,
     policy: SignaturePolicy,
 ) -> Result<VerifyOutcome, SignatureError> {
-    let metadata = Metadata::from_str(
-        archive
-            .metadata_str()
-            .map_err(|e| SignatureError::Invalid(format!("metadata not valid UTF-8: {e}")))?,
-    )
-    .map_err(|e| SignatureError::Invalid(format!("failed to parse metadata: {e}")))?;
+    let meta = archive
+        .metadata_str()
+        .map_err(|e| SignatureError::Invalid(format!("metadata not valid UTF-8: {e}")))?;
+    verify_signature_parts(meta, &compute_payload_sha256(archive.payload()), keys, policy)
+}
+
+/// [`verify_jpkg_signature`] from the parts the signature covers: the
+/// metadata text and the sha256 of the payload.  Lets a caller check a
+/// package file whose payload it has only hashed, not loaded.
+pub(crate) fn verify_signature_parts(
+    meta: &str,
+    payload_sha256: &[u8; 32],
+    keys: &PublicKeySet,
+    policy: SignaturePolicy,
+) -> Result<VerifyOutcome, SignatureError> {
+    let metadata = Metadata::from_str(meta)
+        .map_err(|e| SignatureError::Invalid(format!("failed to parse metadata: {e}")))?;
 
     // No signature section.
     let sig = match &metadata.signature {
@@ -101,12 +112,9 @@ pub(crate) fn verify_jpkg_signature(
         .map_err(|e| SignatureError::Invalid(format!("base64 decode failed: {e}")))?;
 
     // Reconstruct the canonical bytes.
-    let payload_sha256 = compute_payload_sha256(archive.payload());
-    let canon = canonical_bytes(&metadata, &payload_sha256);
+    let canon = canonical_bytes(&metadata, payload_sha256);
 
-    // Load the key set.
-    let key_set = PublicKeySet::load_dir(keys_dir)
-        .map_err(|e| SignatureError::Invalid(format!("failed to load keys: {e}")))?;
+    let key_set = keys;
 
     if key_set.is_empty() {
         // No keys — treat as unknown key (can't validate).
@@ -136,7 +144,14 @@ pub fn run(args: &[String]) -> i32 {
     while let Some(a) = iter.next() {
         match a.as_str() {
             "--force" | "-f" => mode = InstallMode::Force,
-            other => pkg_names.push(other.to_string()),
+            other => {
+                // The name becomes a database directory and a cache file name.
+                if let Err(e) = crate::validate::package_name(other) {
+                    eprintln!("jpkg install: {e}");
+                    return 1;
+                }
+                pkg_names.push(other.to_string());
+            }
         }
     }
 
@@ -232,7 +247,14 @@ pub(crate) fn install_packages(
 ) -> Result<usize, InstallError> {
     let mut installed = 0usize;
 
+    // Fail closed: with signatures required, an empty keyring stops the
+    // install before anything is downloaded.
+    if repo.signature_policy == SignaturePolicy::Require {
+        repo.keys.require_usable().map_err(InstallError::Keyring)?;
+    }
+
     for name in names {
+        crate::validate::package_name(name).map_err(|e| InstallError::Recipe(e.into()))?;
         // Look up in index.
         let entry = match index.get(name, arch) {
             Some(e) => e,
@@ -268,15 +290,22 @@ pub(crate) fn install_packages(
         // hard.  Reproduced on jonerix-tormenta 2026-05-03 with a stale
         // libressl jpkg cached from `packages` and `jpkg conform 1.2.1`
         // expecting v1.2.1's sha256.
-        let jpkg_path = {
-            let path = repo.fetch_package(name, &entry.version).map_err(|e| {
-                InstallError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("fetch failed: {e}"),
-                ))
-            })?;
-            match Repo::verify_package(&path, &entry.sha256) {
-                Ok(()) => path,
+        //
+        // The file is read once: the bytes whose sha256 matched the INDEX are
+        // the bytes that are signature-checked and extracted below, so a file
+        // swapped in the cache between those steps changes nothing.  The
+        // download is cut off at the size the INDEX gives.
+        let jpkg_bytes = {
+            let path = repo
+                .fetch_package_sized(name, &entry.version, entry.size)
+                .map_err(|e| {
+                    InstallError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("fetch failed: {e}"),
+                    ))
+                })?;
+            match Repo::read_verified(&path, &entry.sha256) {
+                Ok(bytes) => bytes,
                 Err(first_err) => {
                     log::warn!(
                         "cached {} sha256 mismatch ({first_err}) — purging and re-fetching",
@@ -285,49 +314,34 @@ pub(crate) fn install_packages(
                     // Remove the bad file so fetch_package's cache check
                     // misses and goes to the network.
                     let _ = std::fs::remove_file(&path);
-                    let path = repo.fetch_package(name, &entry.version).map_err(|e| {
-                        InstallError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            format!("re-fetch after cache invalidation failed: {e}"),
-                        ))
-                    })?;
-                    Repo::verify_package(&path, &entry.sha256).map_err(|e| {
+                    let path = repo
+                        .fetch_package_sized(name, &entry.version, entry.size)
+                        .map_err(|e| {
+                            InstallError::Io(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                format!("re-fetch after cache invalidation failed: {e}"),
+                            ))
+                        })?;
+                    Repo::read_verified(&path, &entry.sha256).map_err(|e| {
                         InstallError::Io(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             format!(
                                 "verification failed even after re-fetch (corrupted mirror?): {e}"
                             ),
                         ))
-                    })?;
-                    path
+                    })?
                 }
             }
         };
 
-        // Per-package signature verification (Phase 0).
+        // Per-package signature verification.
         // Always runs after sha256 passes.  A present-but-invalid signature is
         // always an error; only the missing-signature case branches on policy.
-        //
-        // keys_dir derivation: cache_dir is `<rootfs>/var/cache/jpkg`, so we
-        // need three `.parent()` hops to climb back to `<rootfs>`, then append
-        // `etc/jpkg/keys`. (A two-hop walk lands at `<rootfs>/var`, yielding
-        // `<rootfs>/var/etc/jpkg/keys` — which doesn't exist, producing an
-        // empty keyset and a spurious "unknown signing key" install failure
-        // for every signed package even when /etc/jpkg/keys/jonerix.pub is
-        // present and correct.)
-        let keys_dir = repo
-            .cache_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .map(|p| p.join("etc/jpkg/keys"))
-            .unwrap_or_else(|| std::path::PathBuf::from("/etc/jpkg/keys"));
-        // Open archive once.  The same in-memory bytes are used for both
-        // signature verification and extraction, eliminating the TOCTOU window
-        // that existed when verify_jpkg_signature reopened the file by path.
-        let archive = JpkgArchive::open(&jpkg_path)?;
+        // The keyring is the one the repository was loaded with, so the INDEX
+        // and the packages are checked against the same keys.
+        let archive = JpkgArchive::from_bytes(jpkg_bytes)?;
 
-        match verify_jpkg_signature(&archive, &keys_dir, repo.signature_policy) {
+        match verify_jpkg_signature(&archive, &repo.keys, repo.signature_policy) {
             Ok(VerifyOutcome::Verified { key_id }) => {
                 log::info!(
                     "verified signature for {}-{} (key {})",
@@ -382,7 +396,10 @@ pub(crate) fn install_packages(
         }
 
         // Parse metadata from the already-opened archive (no second file open).
+        // Its name, version and package lists are validated before a hook
+        // runs or anything is staged.
         let metadata = Metadata::from_str(archive.metadata_str()?)?;
+        metadata.validate_identity()?;
 
         // pre_install hook.
         let rootfs = crate::cmd::common::resolve_rootfs(None);
@@ -454,13 +471,13 @@ mod tests {
 
     use crate::archive::{self, JpkgArchive};
     use crate::canon::canonical_bytes;
-    use crate::cmd::common::{extract_and_register, run_hook, tests as common_tests};
+    use crate::cmd::common::{extract_and_register, run_hook_with, tests as common_tests, HookPlan};
     use crate::db::InstalledDb;
     use crate::recipe::{
         DependsSection, FilesSection, HooksSection, Metadata, PackageSection, Signature,
     };
     use crate::repo::SignaturePolicy;
-    use crate::sign::{keygen, sign_detached, write_public_key};
+    use crate::sign::{keygen, sign_detached, write_public_key, PublicKeySet};
     use std::fs;
     use std::path::Path;
     use tempfile::TempDir;
@@ -676,6 +693,7 @@ mod tests {
 
     #[test]
     fn test_install_post_install_hook_runs() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path().join("rootfs");
         fs::create_dir_all(&rootfs).unwrap();
@@ -692,7 +710,7 @@ mod tests {
 
         std::env::set_var("JPKG_ROOT", rootfs.to_str().unwrap());
         if let Some(ref body) = pkg.metadata.hooks.post_install {
-            let status = run_hook(&rootfs, body).unwrap();
+            let status = run_hook_with(&rootfs, body, HookPlan::HostForRoot).unwrap();
             assert!(status.success(), "post_install hook should succeed");
         }
         std::env::remove_var("JPKG_ROOT");
@@ -714,7 +732,7 @@ mod tests {
         fs::create_dir_all(&empty_keys).unwrap();
 
         let archive = JpkgArchive::open(&jpkg_path).unwrap();
-        let result = verify_jpkg_signature(&archive, &empty_keys, SignaturePolicy::Warn);
+        let result = verify_jpkg_signature(&archive, &PublicKeySet::load_dir(&empty_keys).unwrap(), SignaturePolicy::Warn);
         assert!(
             matches!(result, Ok(VerifyOutcome::UnsignedAccepted)),
             "policy=warn + no sig must give UnsignedAccepted; got: {:?}",
@@ -731,12 +749,70 @@ mod tests {
         fs::create_dir_all(&empty_keys).unwrap();
 
         let archive = JpkgArchive::open(&jpkg_path).unwrap();
-        let result = verify_jpkg_signature(&archive, &empty_keys, SignaturePolicy::Ignore);
+        let result = verify_jpkg_signature(&archive, &PublicKeySet::load_dir(&empty_keys).unwrap(), SignaturePolicy::Ignore);
         assert!(
             matches!(result, Ok(VerifyOutcome::UnsignedIgnored)),
             "policy=ignore + no sig must give UnsignedIgnored; got: {:?}",
             result
         );
+    }
+
+    // ── 2.2.14: an empty keyring stops an install before the download ─────
+
+    #[test]
+    fn install_with_an_empty_keyring_stops_before_any_download() {
+        let _env = crate::test_env_lock();
+        // Review finding: the early require_usable() had no test (a package
+        // would still fail later as UnknownKey, after being downloaded).
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in listener.incoming().take(4) {
+                let Ok(mut s) = s else { continue };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let db = InstalledDb::open(&rootfs).unwrap();
+        let _lock = db.lock().unwrap();
+        let repo = crate::repo::Repo::new(
+            vec![format!("http://127.0.0.1:{port}")],
+            PublicKeySet::empty(),
+            tmp.path().join("cache"),
+            "x86_64".to_owned(),
+        );
+        assert_eq!(repo.signature_policy, SignaturePolicy::Require);
+        // A cached INDEX that lists the package.
+        let index = crate::recipe::Index::parse(&format!(
+            "[pkg-x86_64]\nversion = \"1.0\"\nlicense = \"MIT\"\ndescription = \"d\"\narch = \"x86_64\"\n\
+             sha256 = \"{}\"\nsize = 10\n",
+            "0".repeat(64)
+        ))
+        .unwrap();
+        let err = super::install_packages(
+            &db,
+            &repo,
+            &index,
+            "x86_64",
+            &["pkg".to_owned()],
+            crate::types::InstallMode::Normal,
+        )
+        .err()
+        .expect("an empty keyring must stop the install");
+        assert!(matches!(err, super::InstallError::Keyring(_)), "{err}");
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "nothing was requested from the mirror");
+        assert!(!tmp.path().join("cache").exists(), "nothing was downloaded");
     }
 
     // 6. Unsigned package → require policy → SignatureMissing error.
@@ -748,7 +824,7 @@ mod tests {
         fs::create_dir_all(&empty_keys).unwrap();
 
         let archive = JpkgArchive::open(&jpkg_path).unwrap();
-        let result = verify_jpkg_signature(&archive, &empty_keys, SignaturePolicy::Require);
+        let result = verify_jpkg_signature(&archive, &PublicKeySet::load_dir(&empty_keys).unwrap(), SignaturePolicy::Require);
         assert!(
             matches!(result, Err(SignatureError::Missing)),
             "policy=require + no sig must give Missing; got: {:?}",
@@ -778,7 +854,7 @@ mod tests {
             SignaturePolicy::Require,
         ] {
             let archive = JpkgArchive::open(&jpkg_path).unwrap();
-            let result = verify_jpkg_signature(&archive, &keys_dir, policy);
+            let result = verify_jpkg_signature(&archive, &PublicKeySet::load_dir(&keys_dir).unwrap(), policy);
             assert!(
                 matches!(result, Err(SignatureError::Invalid(_))),
                 "tampered sig must always give Invalid (policy={policy:?}); got: {:?}",
@@ -806,7 +882,7 @@ mod tests {
             SignaturePolicy::Require,
         ] {
             let archive = JpkgArchive::open(&jpkg_path).unwrap();
-            let result = verify_jpkg_signature(&archive, &keys_dir, policy);
+            let result = verify_jpkg_signature(&archive, &PublicKeySet::load_dir(&keys_dir).unwrap(), policy);
             match result {
                 Ok(VerifyOutcome::Verified { key_id: ref kid }) => {
                     assert_eq!(kid, key_id, "matched key should be {key_id}");

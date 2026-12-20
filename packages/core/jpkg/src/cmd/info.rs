@@ -252,6 +252,7 @@ mod tests {
 
     #[test]
     fn info_installed_package_exits_zero() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -268,6 +269,7 @@ mod tests {
 
     #[test]
     fn info_index_entry_exits_zero() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -288,7 +290,7 @@ mod tests {
         );
         let cache_dir = rootfs.join("var/cache/jpkg");
         std::fs::create_dir_all(&cache_dir).unwrap();
-        let index = Index { entries };
+        let index = Index { entries, timestamp: None };
         std::fs::write(
             cache_dir.join("INDEX"),
             index.to_string().unwrap().as_bytes(),
@@ -305,6 +307,7 @@ mod tests {
 
     #[test]
     fn info_unknown_package_exits_one() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path();
 
@@ -321,6 +324,7 @@ mod tests {
 
     #[test]
     fn info_no_args_exits_two() {
+        let _env = crate::test_env_lock();
         let rc = run(&[]);
         assert_eq!(rc, 2);
     }

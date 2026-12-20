@@ -5,6 +5,53 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.2 (2026-12-09)
+### Added
+- Detect the AArch64 speculation barrier (`sb`) ([#1536])
+- Expand AArch64 detection to cover NEON, CRC, SVE, SME, FP8, atomics, and other
+  floating-point and memory extensions ([#1565])
+- Expand x86 detection to cover F16C, AVX2 and AVX-512 extensions, AVX10, APX,
+  Key Locker, RTM, XSAVE variants, and AMD extensions ([#1565])
+
+### Fixed
+- Require AVX2, FMA, F16C, and OS support for ZMM state when detecting AVX-512F
+  and features that imply it ([#1565])
+- Require all bits in grouped AArch64 capability checks on Linux and Android,
+  account for feature differences between cores on Exynos 9810, and handle
+  missing Apple capability keys ([#1565])
+- Check CPUID leaf and subleaf bounds, reject incorrect flags on affected Intel
+  CPUs, and reject RTM when the CPU forces transactions to abort ([#1565])
+- Require an `unsafe` context to query x86 register state using caller-supplied
+  CPUID data ([#1565])
+- Support runtime detection in `no_std` LoongArch64 consumers ([#1565])
+
+[#1536]: https://github.com/RustCrypto/utils/pull/1536
+[#1565]: https://github.com/RustCrypto/utils/pull/1565
+
+## 0.3.1 (2026-08-26)
+### Changed
+- Use compile-time target feature detection under Miri ([#1513])
+
+### Fixed
+- Detection of the `avx` target feature ([#1511])
+- Use `::MAX` constant instead of deprecated `::max_value()` associated method ([#1515])
+
+[#1511]: https://github.com/RustCrypto/utils/pull/1511
+[#1513]: https://github.com/RustCrypto/utils/pull/1513
+[#1515]: https://github.com/RustCrypto/utils/pull/1515
+
+## 0.3.0 (2026-02-05)
+### Added
+- `x86` support for: `sha512`, `sm3`, `sm4` ([#1181])
+- `InitToken::{init, init_get}` ([#1435])
+
+### Changed
+- Edition changed to 2024 and MSRV bumped to 1.85 ([#1149])
+
+[#1149]: https://github.com/RustCrypto/utils/pull/1149
+[#1181]: https://github.com/RustCrypto/utils/pull/1181
+[#1435]: https://github.com/RustCrypto/utils/pull/1435
+
 ## 0.2.17 (2025-01-24)
 ### Fixed
 - Don't link `std` when linking `libc` ([#1142])

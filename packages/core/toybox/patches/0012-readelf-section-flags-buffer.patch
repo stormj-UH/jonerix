@@ -1,0 +1,21 @@
+readelf: make the -S flags buffer big enough for every flag letter.
+
+Backport of upstream toybox a29e6d252ad1 ("sh_flags wasn't big enough",
+first released in 0.8.15), reduced to the buffer size.  0.8.11 has twelve
+flag letters and a twelve byte buffer, so a section header with all of the
+low twelve sh_flags bits set left the string without its terminating NUL
+and printf() read on past it into the stack.  Upstream's rewrite of the
+flag loop (the machine-specific 'y' and 'l' letters and the trailing 'x')
+came after 0.8.11 and is not part of this backport.
+
+--- a/toys/other/readelf.c
++++ b/toys/other/readelf.c
+@@ -548,7 +548,7 @@
+     }
+ 
+     if (FLAG(S)) {
+-      char sh_flags[12] = {}, *p = sh_flags;
++      char sh_flags[16] = {}, *p = sh_flags;
+ 
+       for (j=0; j<12; j++) if (s.flags&(1<<j)) *p++ = "WAXxMSILOGTC"[j];
+       printf("  [%2d] %-17s %-15s %0*llx %06llx %06llx %02llx %3s %2d %2d %2lld\n",

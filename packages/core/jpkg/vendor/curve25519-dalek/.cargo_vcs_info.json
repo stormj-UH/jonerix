@@ -1,6 +1,6 @@
 {
   "git": {
-    "sha1": "5312a0311ec40df95be953eacfa8a11b9a34bc54"
+    "sha1": "d0d2dd7863decd4db8e05d7c575c16cdca94b83b"
   },
   "path_in_vcs": "curve25519-dalek"
 }

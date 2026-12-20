@@ -1,6 +1,6 @@
 [package]
 name = "rustfmt"
-version = "1.95.0"
+version = "1.100.1"
 license = "MIT OR Apache-2.0"
 description = "Rust source formatter and cargo fmt integration for the jonerix Rust toolchain"
 
@@ -48,11 +48,11 @@ install_component() {
 
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
-    FILE="rust-1.95.0-aarch64-jonerix-linux-musl.tar.gz"
-    SHA="800cb1c2a0fb59a3843f1e6e284cd93f31dbbc8ac21b1a0c98296cdb2c166e08"
+    FILE="rust-1.100.1-aarch64-jonerix-linux-musl.tar.gz"
+    SHA="8433ca47b6515534dfd87120c1be5211f23fa2f0ca2e31a8039855b8b1aaa499"
 else
-    FILE="rust-1.95.0-x86_64-jonerix-linux-musl.tar.gz"
-    SHA="111b75d1a0bb41a30abcc45a44e38dfa577c27f12c91361f16a40246a437f2fe"
+    FILE="rust-1.100.1-x86_64-jonerix-linux-musl.tar.gz"
+    SHA="a16d8052dc4be22c49a3900c4ab610ed0a13bb96534a6f267696ee81b3485f64"
 fi
 
 RUST_SRC=$(find_vendored_file "$FILE") || {
@@ -87,5 +87,5 @@ if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm 
 install = ""
 
 [depends]
-runtime = ["rust"]
+runtime = ["rust", "musl", "libcxx"]
 build = []

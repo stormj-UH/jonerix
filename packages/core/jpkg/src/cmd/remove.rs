@@ -284,7 +284,13 @@ pub(crate) fn remove_package_files(
             }
             continue;
         }
-        let full = rootfs.join(&entry.path);
+        // Under --root the path is resolved inside the root, as it was when
+        // the file was installed: a link of the target tree is never
+        // followed to the host.
+        let Some(full) = crate::config::existing_in_root(rootfs, Path::new(&entry.path)) else {
+            log::debug!("jpkg: file already absent: {}", entry.path);
+            continue;
+        };
 
         match full.symlink_metadata() {
             Err(_) => {
@@ -323,7 +329,7 @@ pub(crate) fn remove_package_files(
 mod tests {
     use super::*;
     use crate::archive::JpkgArchive;
-    use crate::cmd::common::{extract_and_register, tests as common_tests};
+    use crate::cmd::common::{extract_and_register, run_hook_with, tests as common_tests, HookPlan};
     use crate::db::InstalledDb;
     use std::fs;
     use tempfile::TempDir;
@@ -371,10 +377,46 @@ mod tests {
         );
     }
 
+    // ── 1b. Alternate root: an absolute link of the target is not followed ──
+
+    #[test]
+    fn removing_from_another_root_never_follows_its_links_to_the_host() {
+        // Review finding: the in-root resolution of `jpkg -r <root> remove`
+        // had no test.  The target's lib is an absolute link to a host
+        // directory (as /lib -> /usr/lib would be, seen from outside the
+        // root); the host's file of the same name must stay.
+        let tmp = TempDir::new().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let archive = JpkgArchive::open(&common_tests::build_test_jpkg(tmp.path(), "rmlink", "1.0.0")).unwrap();
+        let db = InstalledDb::open(&rootfs).unwrap();
+        let _lock = db.lock().unwrap();
+        extract_and_register(&archive, &rootfs, &db).unwrap();
+
+        let host_lib = tmp.path().join("host-lib");
+        fs::create_dir_all(&host_lib).unwrap();
+        fs::write(host_lib.join("bar"), b"the host's own file").unwrap();
+        fs::remove_dir_all(rootfs.join("lib")).unwrap();
+        std::os::unix::fs::symlink(&host_lib, rootfs.join("lib")).unwrap();
+        assert!(host_lib.is_absolute());
+
+        let pkg = db.get("rmlink").unwrap().unwrap();
+        let others = db.path_owners(None, Some("rmlink")).unwrap();
+        let stats = remove_package_files(&rootfs, &pkg, &others);
+        assert_eq!(stats.errors, 0);
+        assert_eq!(
+            fs::read(host_lib.join("bar")).unwrap(),
+            b"the host's own file",
+            "a file outside the root was removed through the root's link"
+        );
+        assert!(!rootfs.join("bin/foo").exists(), "the package's own file is removed");
+    }
+
     // ── 2. pre_remove hook runs ───────────────────────────────────────────────
 
     #[test]
     fn test_pre_remove_hook_runs() {
+        let _env = crate::test_env_lock();
         let tmp = TempDir::new().unwrap();
         let rootfs = tmp.path().join("rootfs");
         fs::create_dir_all(&rootfs).unwrap();
@@ -426,7 +468,7 @@ mod tests {
         let pkg = db.get("hookrm").unwrap().unwrap();
         std::env::set_var("JPKG_ROOT", rootfs.to_str().unwrap());
         if let Some(ref body) = pkg.metadata.hooks.pre_remove {
-            let _ = run_hook(&rootfs, body).unwrap();
+            let _ = run_hook_with(&rootfs, body, HookPlan::HostForRoot).unwrap();
         }
         std::env::remove_var("JPKG_ROOT");
 

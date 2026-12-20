@@ -14,6 +14,7 @@ ARG CORE_IMAGE=jonerix:core
 FROM ${CORE_IMAGE}
 
 COPY scripts/bootstrap-meson.sh /usr/local/bin/bootstrap-meson
+COPY scripts/check-rust-musl.sh /usr/local/bin/check-rust-musl
 COPY scripts/check-builder-toolchain.sh /usr/local/bin/check-builder-toolchain
 COPY scripts/image-slim.sh /usr/local/sbin/image-slim
 
@@ -69,6 +70,7 @@ RUN echo "cachebust=$CACHEBUST" && \
       exit 1; \
     fi && \
     /usr/local/bin/check-builder-toolchain && \
+    sh /usr/local/bin/check-rust-musl && \
     /usr/local/bin/bootstrap-meson && \
     sh /usr/local/sbin/image-slim && \
     rm /usr/local/sbin/image-slim

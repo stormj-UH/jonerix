@@ -124,7 +124,22 @@ use crate::util::sha256_file;
 /// Paths under `etc/` that are not config (see the module doc): a trailing
 /// `/` names a directory whose every file is executed, scheduled or
 /// trusted; anything else is one exact path.
-const NOT_CONFIG: &[&str] = &["etc/init.d/", "etc/cron.d/", "etc/ssl/certs/", "etc/ssl/cert.pem"];
+const NOT_CONFIG: &[&str] =
+    &["etc/init.d/", "etc/cron.d/", "etc/ssl/certs/", "etc/ssl/cert.pem", KEYS_DIR];
+
+/// The package signing keyring.  Like the TLS trust store it is trust
+/// data, not configuration (2.2.14): the jonerix-keys package owns the
+/// `*.pub` files there, they are replaced on every update (a key rotation
+/// must reach every host, also one whose image left its own copy), and no
+/// `<key>.jpkg-new` is ever offered.  An admin adds a key of their own
+/// under another file name; jpkg removes or replaces only the names a
+/// package ships.
+pub const KEYS_DIR: &str = "etc/jpkg/keys/";
+
+/// True for a manifest path inside the package signing keyring.
+pub fn is_key_path(path: &str) -> bool {
+    path.starts_with(KEYS_DIR)
+}
 
 /// Suffix of the package's copy when a changed config file is kept.
 pub const NEW_SUFFIX: &str = ".jpkg-new";
@@ -493,6 +508,90 @@ pub fn resolve_in_root(root: &Path, rel: &Path) -> Option<PathBuf> {
         }
     }
     Some(cur)
+}
+
+/// The object the manifest path `rel` names in `root`, for removing or
+/// replacing it.  For the live root that is `/` + `rel`.  For any other
+/// root the directory part is resolved inside the root
+/// ([`resolve_in_root`]) and the last component is never followed; `None`
+/// when that directory does not exist inside the root, in which case there
+/// is nothing of the package's to touch.  (Joining the path onto the root
+/// and letting the kernel resolve it would follow an absolute link of the
+/// target tree to the host.)
+pub fn existing_in_root(root: &Path, rel: &Path) -> Option<PathBuf> {
+    if root == Path::new("/") {
+        return Some(root.join(rel));
+    }
+    let name = rel.file_name()?;
+    match rel.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            let dir = resolve_in_root(root, parent)?;
+            dir.is_dir().then(|| dir.join(name))
+        }
+        _ => Some(root.join(name)),
+    }
+}
+
+/// Resolve the directory `rel` inside `root` like [`resolve_in_root`], and
+/// create what is missing: a component that does not exist is created as a
+/// directory (below wherever the links before it led, always inside
+/// `root`).  An absolute link starts again at `root`, `..` never climbs
+/// above it, a link loop (more than 40 hops) and a non-directory in the
+/// way are errors.  Returns the real path of the directory, under `root`.
+pub fn dir_in_root(root: &Path, rel: &Path) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::Component;
+    fn push_rev(pending: &mut Vec<OsString>, p: &Path) {
+        for c in p.components().rev() {
+            match c {
+                Component::Normal(n) => pending.push(n.to_os_string()),
+                Component::ParentDir => pending.push(OsString::from("..")),
+                _ => {}
+            }
+        }
+    }
+    let mut pending: Vec<OsString> = Vec::new();
+    push_rev(&mut pending, rel);
+    let mut cur = root.to_path_buf();
+    let mut hops = 0;
+    while let Some(c) = pending.pop() {
+        if c == ".." {
+            if cur != root {
+                cur.pop();
+            }
+            continue;
+        }
+        let next = cur.join(&c);
+        match next.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&next)?;
+                cur = next;
+            }
+            Err(e) => return Err(e),
+            Ok(m) if m.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 40 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("too many levels of symbolic links at {}", next.display()),
+                    ));
+                }
+                let t = fs::read_link(&next)?;
+                if t.is_absolute() {
+                    cur = root.to_path_buf();
+                }
+                push_rev(&mut pending, &t);
+            }
+            Ok(m) if m.is_dir() => cur = next,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is in the way: not a directory", next.display()),
+                ));
+            }
+        }
+    }
+    Ok(cur)
 }
 
 /// True when `<path>.jpkg-new` exists as a regular file (never followed).
