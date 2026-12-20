@@ -1,8 +1,15 @@
 # m4oxide
 
-Clean-room Rust implementation of POSIX `m4`, written from public documentation and black-box behavior of compiled `m4` binaries — no GNU m4 source consulted. Zero runtime crate dependencies; the regex engine, eval parser, and macro engine are all hand-rolled against the Rust standard library. License: MIT.
+Rust implementation of POSIX `m4` for jonerix. Zero runtime crate dependencies; the regex engine, eval parser, and macro engine are all hand-rolled against the Rust standard library. License: MIT.
 
-This directory is the in-tree jonerix package — the upstream Rust project lives on a private Forgejo at `castle.great-morpho.ts.net:3000/jonerik/m4oxide`. [`install.sh`](install.sh) is mirrored from there for public reach.
+**Provenance.** The maintainer confirmed that only manuals and black-box
+behavior informed the implementation. An earlier README also mentioned
+binary analysis. The export utility and external test runner from the
+project history are excluded from 0.1.4.
+
+Frozen state files are not implemented: `-F FILE` writes an empty file and `-R FILE` is refused with an error. `--safe` refuses `syscmd`, `esyscmd`, `include`, `sinclude`, `undivert` of a file, `mkstemp`, `maketemp` and `debugfile` with a file name.
+
+The [recipe](recipe.toml) pins the exact source archive for this build.
 
 ## Install (any Linux)
 
@@ -18,7 +25,7 @@ Or with options:
 sh install.sh                               # default: $PREFIX/bin/m4oxide only
 sh install.sh --prefix "$HOME/.local"
 sh install.sh --make-default                # also link $PREFIX/bin/m4 → m4oxide
-sh install.sh --version 0.1.3-r0 --arch x86_64
+sh install.sh --version 0.1.4 --arch x86_64
 sh install.sh --help
 ```
 
@@ -26,7 +33,7 @@ Flags:
 
 | Flag                   | Default       | Meaning                                              |
 |------------------------|---------------|------------------------------------------------------|
-| `--version VER`        | `0.1.3-r0`    | Published `.jpkg` version to fetch                    |
+| `--version VER`        | `0.1.4`       | Published `.jpkg` version to fetch                    |
 | `--prefix DIR`         | `/usr/local`  | Install root                                          |
 | `--arch ARCH`          | `uname -m`    | `aarch64` or `x86_64`                                 |
 | `--make-default`       | off           | Also symlink `$PREFIX/bin/m4 → m4oxide`               |
@@ -57,5 +64,5 @@ jpkg install m4oxide
 ## Where things live
 
 - [`recipe.toml`](recipe.toml) — jonerix package recipe.
-- [`install.sh`](install.sh) — POSIX-shell installer, served raw from GitHub, mirrored from the canonical castle.great-morpho.ts.net Forgejo.
-- Source code: not in this tree — vendored tarball is fetched via the recipe's `[source].url`.
+- [`install.sh`](install.sh) is the standalone installer.
+- The matching source archive is vendored in [sources](../../../sources/).

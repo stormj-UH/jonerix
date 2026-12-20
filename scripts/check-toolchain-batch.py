@@ -13,6 +13,7 @@ NAMES = ("musl zlib toybox ca-certificates libressl-libs libressl libnghttp2 "
 CONSUMERS = ("nloxide libngtcp2 hostapd wpa_supplicant openntpd unbound nginx "
              "sudo libarchive valkey python3 ruby erlang").split()
 BATCHES = {
+    "inhouse": ["jfsck", "reforger", "m4oxide", "jmake", "readlineoxide"],
     "toolchain": NAMES,
     "tls-consumers": CONSUMERS,
     "tls-retire": ["libressl"],

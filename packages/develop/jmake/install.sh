@@ -23,7 +23,7 @@
 
 set -eu
 
-DEFAULT_VERSION="1.2.1"
+DEFAULT_VERSION="1.2.8"
 DEFAULT_PREFIX="/usr/local"
 URL_BASE="https://github.com/stormj-UH/jonerix/releases/download/packages"
 ISSUES_URL="https://github.com/stormj-UH/jmake/issues"

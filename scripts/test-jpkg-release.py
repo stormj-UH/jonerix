@@ -282,6 +282,26 @@ rustc() {{
             with self.assertRaisesRegex(ValueError, "missing"):
                 batch["check"](pool, "runtime")
 
+    def test_inhouse_batch(self):
+        batch = runpy.run_path(str(HERE / "check-toolchain-batch.py"))
+        names = batch["BATCHES"]["inhouse"]
+        build = (HERE / "ci-build-inhouse.sh").read_text()
+        dirs = build.split("for dir in ", 1)[1].split("; do", 1)[0]
+        self.assertEqual([item.split("/")[1] for item in dirs.split()], names)
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp)
+            for name in names:
+                for arch in ("x86_64", "aarch64"):
+                    recipe, = (ROOT / "packages").glob(f"*/{name}/recipe.toml")
+                    version = tomllib.loads(recipe.read_text())["package"]["version"]
+                    meta = f'[package]\nname = "{name}"\nversion = "{version}"\narch = "{arch}"\n'.encode()
+                    path = pool / f"{name}-{version}-{arch}.jpkg"
+                    path.write_bytes(b"JPKG\0\1\0\0" + struct.pack("<I", len(meta)) + meta + b"payload")
+            self.assertEqual(len(batch["check"](pool, "inhouse")), 10)
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "missing"):
+                batch["check"](pool, "inhouse")
+
     def test_libressl_batches(self):
         batch = runpy.run_path(str(HERE / "check-toolchain-batch.py"))
         consumers = batch["CONSUMERS"]

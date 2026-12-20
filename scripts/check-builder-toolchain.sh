@@ -44,6 +44,9 @@ require_package_version rustfmt 1.100.1
 require_package_version libcxx 21.1.8
 require_package_version jonerix-keys 20261218
 require_package_version jpkg 2.2.15
+require_package_version jmake 1.2.8
+require_package_version m4oxide 0.1.4
+require_package_version reforger 0.2.4
 require_package_version go 1.27.5
 require_package_version nodejs 24.24.0
 require_package_version zstd 1.6.0

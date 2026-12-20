@@ -3,7 +3,7 @@
 # unpacks it under $PREFIX on any Linux. POSIX shell; dash/mksh/busybox safe.
 #
 # One-liner:
-#   curl -fsSL https://castle.great-morpho.ts.net:3000/jonerik/reforger/raw/branch/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/stormj-UH/jonerix/main/packages/core/reforger/install.sh | sh
 #
 # Default install set: all binaries (with their internal package symlinks
 # mkfs.ext{2,3} -> mkfs.ext4, fsck.ext{2,3,4} -> e2fsck, mkfs.{fat,msdos} +
@@ -13,7 +13,7 @@
 # shadow GNU e2fsprogs (see the post-install trailer for guidance).
 #
 # Flags:
-#   --version <V>           reforger version (default 0.2.2)
+#   --version <V>           reforger version (default 0.2.4)
 #   --prefix  <DIR>         install root  (default /usr/local)
 #   --arch    <A>           override arch (default: uname -m)
 #   --install-etc           also stage etc/ from the payload to $PREFIX/etc-default/
@@ -25,7 +25,7 @@
 
 set -eu
 
-VERSION="0.2.2"
+VERSION="0.2.4"
 PREFIX="/usr/local"
 ARCH=""
 INSTALL_ETC=""        # "" = unset (ask), 1 = yes, 0 = no
@@ -43,7 +43,7 @@ Usage: install.sh [--version V] [--prefix DIR] [--arch A]
 Default install (no flags) puts the full set under $PREFIX:
   - all binaries (mkfs.ext4, e2fsck, tune2fs, debugfs, dumpe2fs, resize2fs,
     e4defrag, e2image, e2label, e2freefrag, logsave, findfs, filefrag,
-    blkid, chattr, lsattr, mklostfound, mkfs.vfat, ...)
+    mklostfound, mkfs.vfat, ...)
   - internal package symlinks: mkfs.ext{2,3} -> mkfs.ext4,
     fsck.ext{2,3,4} -> e2fsck, mkfs.{fat,msdos} + mkdosfs -> mkfs.vfat,
     mklost+found -> mklostfound (all live in $PREFIX/bin alongside their
@@ -51,12 +51,16 @@ Default install (no flags) puts the full set under $PREFIX:
   - LICENSE under $PREFIX/share/licenses/reforger/
   - man pages under $PREFIX/share/man/
 
+The installer checks only that the download is a JPKG archive (its
+magic bytes); it does not verify the package signature or checksum.
+Use jpkg on jonerix for verified installs.
+
 The installer NEVER writes outside $PREFIX. It does NOT install etc/
 defaults by default — pass --install-etc to stage them to
 $PREFIX/etc-default/ for manual review.
 
 Flags:
-  --version <V>       .jpkg version to fetch (default 0.2.2)
+  --version <V>       .jpkg version to fetch (default 0.2.4)
   --prefix  <DIR>     install root (default /usr/local)
   --arch    <A>       arch override (default: detected via uname -m)
   --install-etc       stage etc/ from the payload to $PREFIX/etc-default/
@@ -70,7 +74,7 @@ Flags:
 Examples:
   sh install.sh
   sh install.sh --prefix=$HOME/.local
-  sh install.sh --version 0.2.2 --arch aarch64
+  sh install.sh --version 0.2.4 --arch aarch64
   sh install.sh --install-etc --no-prompt
 EOF
 }
@@ -178,7 +182,7 @@ read_le_u32() {
     echo $(( $1 + $2 * 256 + $3 * 65536 + $4 * 16777216 ))
 }
 
-# Format-version field at bytes 4..7. The published 0.2.2 packages encode
+# Format-version field at bytes 4..7. The published packages encode
 # this as a 16-bit value with two trailing zero bytes (so a naive LE u32 read
 # yields 256), but the meaningful guard for a valid JPKG is the magic above
 # and a sane metadata length below. We surface unfamiliar values as a notice
