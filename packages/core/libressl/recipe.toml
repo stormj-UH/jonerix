@@ -1,6 +1,6 @@
 [package]
 name = "libressl"
-version = "4.4.1"
+version = "4.4.1-r1"
 license = "ISC"
 description = "Free TLS/crypto stack from OpenBSD (provides libssl, libcrypto, libtls)"
 # 4.4.1 (jonerix 1.2.5): the 4.0 branch is end-of-life.  This brings
@@ -16,9 +16,8 @@ description = "Free TLS/crypto stack from OpenBSD (provides libssl, libcrypto, l
 # The library names change: libcrypto.so.55 -> .57, libssl.so.58 -> .60,
 # libtls.so.31 -> .33.  Headers, the unversioned .so links, pkg-config and
 # CMake files are those of 4.4.1. libressl-libs owns the versioned 4.4
-# shared objects. The 4.0.0 run-time libraries stay in
-# the package during the 1.2.5 transition: see the block in the install
-# step.
+# shared objects. Revision 1 retires the 4.0 ABI after the rolling
+# repository on both architectures has passed the consumer scan.
 #
 # /etc/ssl/cert.pem is the bundle that ca-certificates 20261203 ships,
 # not LibreSSL's own: curl.se cacert-2026-12-03.pem without emSign Root
@@ -76,59 +75,6 @@ for soname in libcrypto.so.57 libssl.so.60 libtls.so.33; do
     rm "$DESTDIR/lib/$soname" "$DESTDIR/lib/$soname".*
 done
 
-# ==== BEGIN 1.2.5 transition block: LibreSSL 4.0.0 run-time libraries ====
-# Delete this whole block, sources/libressl-4.0.0.tar.gz and its line in
-# scripts/check-vendored-sources.sh in the final 1.2.5 revision of this
-# recipe, once no package in the repository links libcrypto.so.55,
-# libssl.so.58 or libtls.so.31 any more.
-#
-# Until then a host, image build or CI container that upgrades libressl
-# before its dependents must keep working: toybox, curl and cargo there
-# still load the old names.  So the 4.0.0 libraries are built here from
-# the vendored 4.0.0 tarball with the options of 4.0.0-r1 (which applied
-# no patches) and shipped as the three real files plus their soname
-# links.  No headers, no unversioned .so links, no static libraries, no
-# pkg-config or CMake files: nothing new can be built against them.
-OLD_TGZ=libressl-4.0.0.tar.gz
-OLD_SHA256=4d841955f0acc3dfc71d0e3dd35f283af461222350e26843fea9731c0246a1e4
-old_src=$(find_vendored_file "$OLD_TGZ") || { echo "libressl: missing vendored $OLD_TGZ" >&2; exit 1; }
-[ "$(sha256sum "$old_src" | cut -d' ' -f1)" = "$OLD_SHA256" ] || { echo "libressl: $OLD_TGZ sha256 mismatch" >&2; exit 1; }
-mkdir transition
-tar xf "$old_src" -C transition
-cmake -S transition/libressl-4.0.0 -B transition/build -G Ninja \
-  -DCMAKE_INSTALL_PREFIX=/ \
-  -DCMAKE_INSTALL_LIBDIR=lib \
-  -DCMAKE_C_COMPILER=clang \
-  -DBUILD_SHARED_LIBS=ON \
-  -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-  -DLIBRESSL_APPS=OFF \
-  -DLIBRESSL_TESTS=OFF \
-  -DOPENSSLDIR=/etc/ssl \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-  "-DCMAKE_C_FLAGS_INIT=--rtlib=compiler-rt -fuse-ld=lld" \
-  "-DCMAKE_SHARED_LINKER_FLAGS_INIT=--rtlib=compiler-rt -fuse-ld=lld"
-samu -C transition/build -j$(nproc)
-DESTDIR="$PWD/transition/stage" samu -C transition/build install
-# cmake installs prefix / under usr/, as in the main install above.
-old_libdir=transition/stage/lib
-if [ -d transition/stage/usr/lib ]; then old_libdir=transition/stage/usr/lib; fi
-for pair in libcrypto.so.55:libcrypto.so.55.0.0 libssl.so.58:libssl.so.58.0.0 libtls.so.31:libtls.so.31.0.0; do
-    old_soname=${pair%%:*}
-    old_real=${pair#*:}
-    new_link=${old_soname%.so.*}.so
-    [ -f "$old_libdir/$old_real" ] || { echo "libressl: the 4.0.0 build produced no $old_real" >&2; exit 1; }
-    if [ -e "$DESTDIR/lib/$old_soname" ] || [ -e "$DESTDIR/lib/$old_real" ]; then
-        echo "libressl: $old_soname is still a name of the new version" >&2; exit 1
-    fi
-    [ -L "$DESTDIR/lib/$new_link" ] || { echo "libressl: no $new_link link from the new version" >&2; exit 1; }
-    install -m755 "$old_libdir/$old_real" "$DESTDIR/lib/$old_real"
-    llvm-strip --strip-unneeded "$DESTDIR/lib/$old_real"
-    ln -s "$old_real" "$DESTDIR/lib/$old_soname"
-    [ "$(readlink "$DESTDIR/lib/$new_link")" != "$old_soname" ] || { echo "libressl: $new_link points at the 4.0.0 library" >&2; exit 1; }
-done
-# ==== END 1.2.5 transition block ====
-
 # /etc/ssl/cert.pem: made as the ca-certificates recipe makes its bundle
 # (the vendored curl.se file without the LEFT_OUT root, a note in its
 # place) and pinned by the same OUT_SHA256.  The reasons, and the roots
@@ -182,6 +128,36 @@ done < "$pem_src"
 cat block.txt >> cert.pem.new
 [ "$(sha256sum cert.pem.new | cut -d' ' -f1)" = "$OUT_SHA256" ] || { echo "libressl: cert.pem is not the bundle ca-certificates ships" >&2; exit 1; }
 install -m644 cert.pem.new "$DESTDIR/etc/ssl/cert.pem"
+"""
+
+[hooks]
+# Older jpkg clients can upgrade libressl before Toybox and break the
+# commands used by later hooks. Protect partial upgrades and hosts which
+# missed the bridge. Check actual files, including unregistered image tools.
+pre_install = """root=${JPKG_ROOT:-/}
+# New jpkg hooks may be chrooted. Old jpkg may be outside an empty
+# target that has its package database but no /lib yet.
+if [ ! -d "$root/var/db/jpkg" ]; then root=/; fi
+root=${root%/}
+[ -e "$root/lib/libcrypto.so.55" ] || [ -e "$root/lib/libssl.so.58" ] || [ -e "$root/lib/libtls.so.31" ] || exit 0
+for file in "$root"/bin/toybox "$root"/bin/cargo "$root"/bin/curl "$root"/lib/libcurl.so.4 \
+    "$root"/bin/hostapd "$root"/bin/wpa_supplicant "$root"/bin/wpa_passphrase \
+    "$root"/bin/bsdcat "$root"/bin/bsdtar "$root"/bin/bsdcpio "$root"/bin/bsdunzip \
+    "$root"/lib/libarchive.so.* "$root"/lib/libngtcp2_crypto_libressl.so.* \
+    "$root"/bin/ntpd "$root"/bin/ntpctl "$root"/bin/nginx "$root"/bin/valkey-* \
+    "$root"/bin/unbound* "$root"/lib/libunbound.so* "$root"/bin/sudo* \
+    "$root"/bin/cvtsudoers "$root"/bin/visudo "$root"/lib/sudo/*.so* \
+    "$root"/lib/python*/lib-dynload/_ssl*.so "$root"/lib/ruby/*/*/openssl.so \
+    "$root"/lib/erlang/lib/crypto-*/priv/lib/crypto.so; do
+    [ -f "$file" ] || continue
+    if grep -aFq -e libcrypto.so.55 -e libssl.so.58 -e libtls.so.31 "$file"; then
+        echo "libressl: upgrade jpkg first, then run jpkg upgrade before retiring LibreSSL 4.0 ($file still uses it)" >&2
+        exit 1
+    else
+        [ "$?" = 1 ] || { echo "libressl: cannot check $file" >&2; exit 1; }
+    fi
+done
+exit 0
 """
 
 [depends]

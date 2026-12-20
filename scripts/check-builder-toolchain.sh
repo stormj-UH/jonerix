@@ -33,7 +33,7 @@ require_package_version musl 1.2.6-r4
 require_package_version toybox 0.8.11-r17
 require_package_version zlib 1.4
 require_package_version libressl-libs 4.4.1
-require_package_version libressl 4.4.1
+require_package_version libressl 4.4.1-r1
 require_package_version ca-certificates 20261203
 require_package_version libnghttp2 1.71.0
 require_package_version libcurl 8.24.0

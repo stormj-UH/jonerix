@@ -550,35 +550,42 @@ jpkg 2.2.13 installs missing dependency names during a targeted upgrade.
 An installed `libressl` alone can still provide only LibreSSL 4.0. Declare
 `libressl-libs` directly on each 4.4 consumer and include it in the
 build dependencies where CI extracts packages directly. It owns the
-versioned shared objects. `libressl` supplies the headers, linker links,
-trust bundle and temporary 4.0 files. `libcurl` takes over the versioned
-library from `curl` so Cargo also gets a matching TLS backend during a
-Rust-only upgrade. Upgrade jpkg first as described above, then complete the system
-upgrade to update old clients and development files. jpkg 2.2.14 installs
-missing dependencies first and upgrades the split LibreSSL provider last.
+versioned shared objects. `libressl` supplies the headers, linker links
+and trust bundle. Only the 4.4.1 bridge shipped temporary 4.0 libraries.
+`libcurl` takes over the versioned library from `curl` so Cargo also gets
+a matching TLS backend during a Rust-only upgrade. Upgrade jpkg first,
+then complete the system upgrade to update old clients and development
+files. jpkg 2.2.14 installs missing dependencies first and upgrades
+the split LibreSSL provider last.
 This keeps Toybox usable for install hooks even on a host upgrading
 directly from the old repository to the final revision.
 
-Dispatch Publish packages with `package=tls-consumers` and `arch=all`.
-It builds nloxide and the twelve remaining consumers from source, tests
-them on both architectures in clean roots without the old libraries, and
-scans the proposed combined index before uploading any packages. Once
-published, verify the signed rolling INDEX again and run the following
-against its uncompressed contents and both complete package pools.
+The `tls-consumers` batch built nloxide and the twelve remaining consumers
+on both architectures, then tested them in clean roots without the 4.0
+libraries. The proposed index and the published, signature-verified index
+both passed the full scan before the compatibility files were retired.
+
+The `tls-retire` batch (`arch=all`) builds `libressl` 4.4.1-r1 and tests
+all twelve programs and libraries against it. Its pre-install hook checks
+known consumer paths, including image tools outside the package database.
+If it finds a 4.0 dependency, update jpkg and run a full upgrade before
+retrying. Check locally built software separately. The hook cannot discover
+arbitrary third-party paths.
+
+To verify the result, check the signature on the rolling `INDEX.zst`,
+decompress it and run the following against the complete package pools.
 
 ```sh
 python3 scripts/check-libressl-transition.py INDEX aarch64-pool x86_64-pool
 ```
 
-The check verifies each indexed package hash and reports ELF dependencies
-on `libcrypto.so.55`, `libssl.so.58` and `libtls.so.31`. It needs `zstd`
-and `llvm-readelf` or `readelf`. Missing files, errors and remaining consumers
-block retirement. After a clean scan, remove the compatibility block, its
-old tarball and the corresponding source check in a new package revision.
-In that revision, refuse retirement if old consumers are still installed.
-Test both upgrade paths (via the bridge and directly from 4.0) and fresh
-installations before releasing images. Check the hook output for loader
-errors even when the package manager exits successfully.
+The check verifies each indexed package hash and rejects old library files,
+links and ELF dependencies on `libcrypto.so.55`, `libssl.so.58` or
+`libtls.so.31`. It needs `zstd` and `llvm-readelf` or `readelf`.
+For a historical scan of the bridge index only, use `--allow-bridge`.
+Test fresh installations and upgrades both via the bridge and directly
+from 4.0 before releasing images. Check hook output for loader errors
+even when the package manager exits successfully.
 
 ## Publishing
 

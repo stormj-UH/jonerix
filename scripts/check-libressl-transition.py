@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find remaining LibreSSL 4.0 consumers in a verified INDEX and package pool."""
+"""Find remaining LibreSSL 4.0 libraries and consumers in a verified INDEX and package pool."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -12,10 +12,17 @@ import tomllib
 
 OLD = (b"libcrypto.so.55", b"libssl.so.58", b"libtls.so.31")
 ARCHES = ("aarch64", "x86_64")
+OLD_NAMES = tuple(lib.decode() for lib in OLD)
+BRIDGE_FILES = {"lib/" + lib + ".0.0" for lib in OLD_NAMES}
 
 
-def consumers(pkg, name, readelf):
-    # Inspect only regular files. Never unpack package paths or run a binary.
+def legacy_path(path):
+    base = Path(path).name
+    return any(base == lib or base.startswith(lib + ".") for lib in OLD_NAMES)
+
+
+def consumers(pkg, name, readelf, allow_bridge=False):
+    # Never unpack package paths or run a binary.
     with pkg.open("rb", buffering=0) as stream:
         if stream.read(8) != b"JPKG\0\1\0\0":
             raise ValueError(f"invalid package header in {pkg}")
@@ -26,14 +33,16 @@ def consumers(pkg, name, readelf):
         with subprocess.Popen(["zstd", "-dc"], stdin=stream, stdout=subprocess.PIPE) as src:
             with tarfile.open(fileobj=src.stdout, mode="r|") as tar:
                 for entry in tar:
+                    if not allow_bridge and (legacy_path(entry.name) or
+                                             (entry.linkname and legacy_path(entry.linkname))):
+                        raise ValueError(f"obsolete LibreSSL file or link in {pkg}: {entry.name}")
                     if not entry.isfile() or entry.size < 4:
                         continue
                     f = tar.extractfile(entry)
                     if f.read(4) != b"\x7fELF":
                         continue
-                    if name == "libressl" and entry.name.removeprefix("./") in {
-                        "lib/" + soname.decode() + ".0.0" for soname in OLD
-                    }:
+                    if (allow_bridge and name == "libressl" and
+                            entry.name.removeprefix("./") in BRIDGE_FILES):
                         # Only the three temporary providers themselves are exempt.
                         continue
                     data = f.read()
@@ -57,6 +66,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("index", type=Path, help="uncompressed, previously verified INDEX")
     parser.add_argument("pools", nargs="+", type=Path, help="directories of .jpkg archives")
+    parser.add_argument("--allow-bridge", action="store_true",
+                        help="check consumers only for a historical bridge index")
     args = parser.parse_args()
     readelf = shutil.which("llvm-readelf") or shutil.which("readelf")
     if not readelf:
@@ -80,7 +91,7 @@ def main():
         with pkg.open("rb") as f:
             if hashlib.file_digest(f, "sha256").hexdigest() != row["sha256"]:
                 raise ValueError(f"INDEX checksum mismatch for {pkg}")
-        for path, soname in consumers(pkg, name, readelf):
+        for path, soname in consumers(pkg, name, readelf, args.allow_bridge):
             print(filename, path, soname)
             blocked.add((name, arch))
         counts[arch] += 1

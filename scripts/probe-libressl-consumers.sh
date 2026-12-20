@@ -4,7 +4,7 @@ root=$1
 if [ ! -e "$root/dev/urandom" ]; then
     dd if=/dev/urandom of="$root/dev/urandom" bs=4096 count=8 2>/dev/null
 fi
-echo "Testing programs without LibreSSL 4.0 in ${root##*/}"
+echo "Testing LibreSSL 4.4.1 consumers in ${root##*/}"
 run_in_root() { chroot "$root" "$@"; }
 run_in_root /bin/jpkg list |grep -E '^(sudo|libarchive|nginx|ruby|hostapd|openntpd|python3|erlang|valkey|unbound|libngtcp2|wpa_supplicant) '
 run_in_root /bin/python3 -c 'import ssl,hashlib,sqlite3,sys

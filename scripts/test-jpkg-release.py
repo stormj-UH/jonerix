@@ -289,6 +289,43 @@ rustc() {{
             with self.assertRaises(ValueError):
                 batch["check"](Path(tmp), "tls-retire")
 
+    def test_libressl_retirement(self):
+        text = (ROOT / "packages/core/libressl/recipe.toml").read_text()
+        recipe = tomllib.loads(text)
+        self.assertNotIn("libressl-4.0.0", text)
+        self.assertFalse((ROOT / "sources/libressl-4.0.0.tar.gz").exists())
+        self.assertIn("require_package_version libressl " + recipe["package"]["version"] + "\n", PINS)
+        scan = runpy.run_path(str(HERE / "check-libressl-transition.py"))
+        hook = recipe["hooks"]["pre_install"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "var/db/jpkg").mkdir(parents=True)
+            (root / "bin").mkdir()
+            (root / "lib").mkdir()
+
+            def run_hook():
+                return subprocess.run(["sh", "-c", hook], env=dict(os.environ, JPKG_ROOT=tmp),
+                                      capture_output=True, text=True)
+
+            for lib in scan["OLD_NAMES"]:
+                with self.subTest(lib=lib):
+                    self.assertTrue(scan["legacy_path"]("./lib/" + lib + ".0.0"))
+                    self.assertTrue(scan["legacy_path"]("../lib/" + lib))
+                    self.assertFalse(scan["legacy_path"](lib + "0"))
+                    provider = root / "lib" / lib
+                    provider.touch()
+                    for program in ["toybox", "sudo_logsrvd", "wpa_passphrase"]:
+                        exe = root / "bin" / program
+                        exe.write_bytes(b"\x7fELF\0" + lib.encode() + b"\0")
+                        result = run_hook()
+                        self.assertEqual(result.returncode, 1)
+                        self.assertIn(str(exe), result.stderr)
+                        exe.unlink()
+                    provider.unlink()
+            (root / "lib/libssl.so.58").touch()
+            (root / "bin/toybox").write_bytes(b"\x7fELF\0libcrypto.so.57\0libssl.so.60\0")
+            self.assertEqual(run_hook().returncode, 0)
+
     def test_index_publication_order(self):
         for name in ("regen-tag-index", "package-release-state", "publish-packages"):
             workflow = (WORKFLOWS / f"{name}.yml").read_text()

@@ -29,8 +29,8 @@ for name in nloxide libarchive python3 ruby erlang sudo libngtcp2 valkey nginx h
 done
 if [ "$batch" = tls-retire ]; then
     install_one /out libressl
-else
-    # Exercise all new consumers without the three compatibility libraries.
+elif [ -f "/pool/libressl-4.4.1-$arch.jpkg" ]; then
+    # Only the bridge provided temporary compatibility libraries.
     for soname in libcrypto.so.55 libssl.so.58 libtls.so.31; do
         rm "$d/lib/$soname" "$d/lib/$soname.0.0"
     done

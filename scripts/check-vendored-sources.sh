@@ -193,7 +193,6 @@ check_pem() {
 check_pem ca-certificates "$RECIPES/extra/ca-certificates/recipe.toml"
 ssl_recipe=$RECIPES/core/libressl/recipe.toml
 check_pem libressl "$ssl_recipe"
-check_pin libressl-compat "$(build_value OLD_TGZ "$ssl_recipe")" "$(build_value OLD_SHA256 "$ssl_recipe")"
 python_recipe=$RECIPES/develop/python3/recipe.toml
 pip_wheel=$(build_value PIP_WHL "$python_recipe")
 case "$pip_wheel" in

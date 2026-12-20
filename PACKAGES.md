@@ -96,7 +96,7 @@ Generated from tracked `packages/**/recipe.toml` -- **148 recipes**. All jonerix
 | **`libnghttp3`** | `extra` | 1.13.0-r1 | MIT | any | `musl` | `clang`, `make`, `pkgconf` | HTTP/3 C library (nghttp3) — implements RFC 9114 framing and QPACK |
 | **`libngtcp2`** | `extra` | 1.26.0 | MIT | any | `musl`, `libressl-libs`, `libressl` | `clang`, `make`, `pkgconf`, `libressl-libs`, `libressl` | QUIC C library (ngtcp2, RFC 9000/9001) with its LibreSSL crypto helper; no jonerix package uses it (curl is built without HTTP/3) |
 | **`libpng`** | `extra` | 1.6.45 | libpng-2.0 | any | `musl`, `zlib` | `clang`, `cmake`, `samurai`, `zlib` | Reference PNG codec (libpng + pngfix + pnginfo + pngtest) |
-| **`libressl`** | `core` | 4.4.1 | ISC | any | `musl`, `libressl-libs` | `clang`, `cmake`, `samurai` | LibreSSL headers, linker links, trust bundle and temporary 4.0 compatibility libraries |
+| **`libressl`** | `core` | 4.4.1-r1 | ISC | any | `musl`, `libressl-libs` | `clang`, `cmake`, `samurai` | LibreSSL headers, linker links and trust bundle |
 | **`libressl-libs`** | `core` | 4.4.1 | ISC | any | `musl` | `clang`, `cmake`, `samurai` | LibreSSL shared libraries for the libcrypto 57, libssl 60 and libtls 33 ABIs |
 | **`libudev-zero`** | `extra` | 1.0.3 | ISC | any | `musl` | `clang`, `make`, `jonerix-headers` | Drop-in libudev ABI stub (no systemd / no eudev). libinput + Mesa link cleanly; device enumeration returns empty. Compositors use libinput's path backend instead of udev-enumerated devices |
 | **`libxkbcommon`** | `extra` | 1.9.2 | MIT | any | `musl`, `xkeyboard-config` | `clang`, `meson`, `samurai`, `pkgconf`, `byacc`, `wayland`, `wayland-protocols` | XKB keymap handling library for Wayland clients and compositors (libxkbcommon + xkbcli) |

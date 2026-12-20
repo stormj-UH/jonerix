@@ -740,7 +740,7 @@ jobs:
           zstd -19 -f -o "$INDEX_ZST" "$OUT_INDEX"
           echo "INDEX.zst bytes: $(wc -c < "$INDEX_ZST")"
 
-      - name: Scan the complete proposed index for LibreSSL 4.0 consumers
+      - name: Check every indexed package for LibreSSL 4.0 libraries and consumers
         if: inputs.package == 'tls-consumers' || inputs.package == 'tls-retire'
         run: python3 scripts/check-libressl-transition.py /tmp/jpkg-index/INDEX /tmp/jpkg-index
 
