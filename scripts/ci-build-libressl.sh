@@ -23,7 +23,7 @@ if [ "$arch" = aarch64 ]; then
 fi
 [ "$(llvm-config --version)" = 21.1.8 ]
 [ "$(pkg-config --modversion openssl)" = 4.4.1 ]
-[ "$(jpkg --version)" = "jpkg 2.2.14" ]
+[ "$(jpkg --version)" = "jpkg 2.2.15" ]
 sh scripts/check-rust-musl.sh
 case "$batch" in
     tls-consumers)

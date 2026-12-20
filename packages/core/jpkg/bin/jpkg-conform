@@ -20,7 +20,8 @@
 # downgrade, so every later step runs with the newest jpkg -- 2.2.11+
 # keeps admin-edited config files), and then moves every other package
 # that is installed locally AND present in the release to the pinned
-# version: `jpkg upgrade <pkg>` when the pin is newer, `jpkg install
+# version, deferring libressl until its consumers have upgraded. It runs
+# `jpkg upgrade <pkg>` when the pin is newer, `jpkg install
 # --force <pkg>` when it is older.  Then it refreshes the INDEX from the
 # configured mirror and -- only when every package conformed -- writes the
 # matching /etc/os-release (and runs jonerix-os-info's regen.sh, when that
@@ -305,6 +306,10 @@ fi
 # the trailing "-<arch>" is stripped.
 pinned_list="$TMPDIR/pinned.tsv"
 _tab=$(printf '\t')
+# A split LibreSSL provides the new ABI through libressl-libs. Defer the
+# development package until installed consumers (including Toybox) are
+# upgraded. A pre-install refusal must leave the old providers intact.
+deferred_libressl=
 pkg=""
 while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
@@ -320,12 +325,19 @@ while IFS= read -r line || [ -n "$line" ]; do
             if [ -n "$pkg" ]; then
                 ver=${line#*\"}
                 ver=${ver%%\"*}
-                printf '%s%s%s\n' "$pkg" "$_tab" "$ver"
+                if [ "$pkg" = libressl ]; then
+                    deferred_libressl=$ver
+                else
+                    printf '%s%s%s\n' "$pkg" "$_tab" "$ver"
+                fi
                 pkg=""
             fi
             ;;
     esac
 done < "$index_file" > "$pinned_list"
+if [ -n "$deferred_libressl" ]; then
+    printf 'libressl%s%s\n' "$_tab" "$deferred_libressl" >> "$pinned_list"
+fi
 pinned_count=$(wc -l < "$pinned_list")
 printf 'jpkg-conform: %d package(s) pinned for %s in %s INDEX\n' \
     "$pinned_count" "$ARCH" "$TAG"
@@ -392,11 +404,12 @@ while IFS="$_tab" read -r pkg pinned_ver; do
     drift=$((drift + 1))
     printf 'jpkg-conform: drift: %s installed=%s pinned=%s\n' \
         "$pkg" "$installed_ver" "$pinned_ver"
-    # A newer pin: a plain upgrade of this package alone.  Still off (an
-    # older pin): reinstall the pinned version.
-    jpkg upgrade "$pkg" || true
-    if [ "$(installed_version "$pkg")" != "$pinned_ver" ]; then
-        jpkg install --force "$pkg" || true
+    # Only fall back to the pinned older version after a successful
+    # no-op upgrade. Never force a failed upgrade or a refused hook.
+    if jpkg upgrade "$pkg"; then
+        if [ "$(installed_version "$pkg")" != "$pinned_ver" ]; then
+            jpkg install --force "$pkg" || true
+        fi
     fi
     if [ "$(installed_version "$pkg")" = "$pinned_ver" ]; then
         fixed=$((fixed + 1))

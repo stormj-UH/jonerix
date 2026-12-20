@@ -40,7 +40,7 @@ RUN echo "cachebust=$CACHEBUST" && \
       jpkg llvm llvm-extra rust rustdoc rustfmt rustup go \
       cmake jmake samurai flex bc byacc \
       pkgconf \
-      perl python3 nodejs \
+      perl python3 nodejs sqlite \
       gitredoxide \
       strace; \
     do \

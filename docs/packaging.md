@@ -587,6 +587,21 @@ Test fresh installations and upgrades both via the bridge and directly
 from 4.0 before releasing images. Check hook output for loader errors
 even when the package manager exits successfully.
 
+### Runtime package publication
+
+Dispatch Publish packages with `package=runtime` and `arch=all` for the
+coordinated jpkg, Go, zstd, SQLite and Node.js builds. Both native jobs
+verify their inputs, build offline, and test the installed packages before
+the combined index job signs the complete set. After authenticating the
+published index and checking the new pins, dispatch Publish container
+images to refresh the native builders. Keep the OS release marker at its
+current version until the system release is ready.
+
+Use jpkg 2.2.15 or later for a tagged upgrade across the LibreSSL split.
+Update jpkg first so the running conform script knows to leave libressl
+until after Toybox and the other consumers. A refused upgrade stops that
+package from being forced and leaves the old release marker in place.
+
 ## Publishing
 
 Only `main` publishes to the rolling `packages` release:

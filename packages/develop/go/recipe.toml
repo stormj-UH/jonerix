@@ -1,6 +1,6 @@
 [package]
 name = "go"
-version = "1.26.1"
+version = "1.27.5"
 license = "BSD-3-Clause"
 description = "Go programming language compiler and tools"
 
@@ -33,12 +33,12 @@ find_vendored_file() {
 ARCH=$(uname -m)
 case "$ARCH" in
   aarch64)
-    FILE="go1.26.1.linux-arm64.tar.gz"
-    SHA="a290581cfe4fe28ddd737dde3095f3dbeb7f2e4065cab4eae44dfc53b760c2f7"
+    FILE="go1.27.5.linux-arm64.tar.gz"
+    SHA="6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
     ;;
   x86_64)
-    FILE="go1.26.1.linux-amd64.tar.gz"
-    SHA="031f088e5d955bab8657ede27ad4e3bc5b7c1ba281f05f245bcc304f327c987a"
+    FILE="go1.27.5.linux-amd64.tar.gz"
+    SHA="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
     ;;
   *)
     echo "unsupported architecture: $ARCH"
@@ -88,7 +88,9 @@ ln -sf /lib/go/bin/gofmt "$DESTDIR/bin/gofmt"
 find "$DESTDIR/lib/go/bin" "$DESTDIR/lib/go/pkg/tool" -type f \
   -exec llvm-strip --strip-all {} \; 2>/dev/null || true
 
-if rg -n --text '/lib64' "$DESTDIR/lib/go" 2>/dev/null; then
+# grep, not rg: ripgrep is not a build dependency, and a missing rg made
+# this check pass without looking.
+if grep -rl '/lib64' "$DESTDIR/lib/go"; then
   echo "FATAL: go install still contains /lib64 references"
   exit 1
 fi

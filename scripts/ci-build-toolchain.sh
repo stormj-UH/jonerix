@@ -41,8 +41,8 @@ for dir in core/musl core/zlib core/toybox extra/ca-certificates \
     if [ "$name" != toybox ]; then jpkg-local install "$1"; fi
 done
 jpkg verify jpkg jonerix-keys musl
-[ "$(jpkg --version)" = "jpkg 2.2.14" ]
-[ "$(jpkg-local --version)" = "jpkg-local 2.2.14" ]
+[ "$(jpkg --version)" = "jpkg 2.2.15" ]
+[ "$(jpkg-local --version)" = "jpkg-local 2.2.15" ]
 rustdoc --version
 rustfmt --version
 sh scripts/check-rust-musl.sh

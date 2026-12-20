@@ -1,16 +1,24 @@
 [package]
 name = "zstd"
-version = "1.5.6"
+version = "1.6.0"
 license = "BSD-3-Clause"
 description = "Zstandard compression library and tool"
+# 1.6.0 is the only release with the fix for CVE-2026-124851 (streaming
+# decompression of malformed data copies stale buffer contents into the
+# output; 1.5.1 through 1.5.7), and it fixes further out-of-bounds and
+# use-after-free bugs in the library. The soname stays libzstd.so.1.
+# Upstream moved from github.com/facebook/zstd to github.com/meta/zstd.
+# Frames in the pre-1.0 legacy formats are no longer decoded: upstream
+# now leaves ZSTD_LEGACY_SUPPORT off, and the option stays off here
+# because the legacy decoders are where several of those bugs were.
 
 [source]
-url = "https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz"
-sha256 = "8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1"
+url = "https://github.com/meta/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz"
+sha256 = "2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8"
 
 [build]
 system = "cmake"
-configure = "cmake -B build build/cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_INSTALL_PREFIX=/ -DCMAKE_INSTALL_LIBDIR=lib -DZSTD_BUILD_SHARED=ON -DZSTD_BUILD_STATIC=OFF -DZSTD_PROGRAMS_LINK_SHARED=ON"
+configure = "cmake -B build build/cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_INSTALL_PREFIX=/ -DCMAKE_INSTALL_LIBDIR=lib -DZSTD_BUILD_SHARED=ON -DZSTD_BUILD_STATIC=OFF -DZSTD_PROGRAMS_LINK_SHARED=ON -DZSTD_LEGACY_SUPPORT=OFF"
 build = "samu -C build -j$(nproc)"
 install = """DESTDIR=$DESTDIR samu -C build install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi

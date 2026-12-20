@@ -280,7 +280,18 @@ install_target_build_deps() {
                 # fail on their own with a clear "cargo not found".
                 continue ;;
             go|go-bootstrap|go-current)
-                command -v go >/dev/null 2>&1 && continue
+                # Go's tool directory cannot be overlaid safely. Use only a
+                # matching builder or a complete, freshly built package.
+                _go_want=$(package_version /workspace/packages/develop/go/recipe.toml)
+                _go_pkg=$(built_package go)
+                if [ -n "$_go_pkg" ] && [ "${_go_installed:-}" != "$_go_pkg" ]; then
+                    jpkg-local install "$_go_pkg" || return 1
+                    _go_installed=$_go_pkg
+                fi
+                if [ "$(go env GOVERSION)" != "go${_go_want%-r*}" ]; then
+                    echo "FATAL: expected packaged Go $_go_want before building $_rdir" >&2
+                    return 1
+                fi
                 continue ;;
             cmake)
                 command -v cmake >/dev/null 2>&1 && continue ;;

@@ -35,6 +35,6 @@ done
 mkdir -p "$work/empty/bin"
 for bin in jpkg jpkg-local; do
     cp "$work/root/bin/$bin" "$work/empty/bin/"
-    test "$(chroot "$work/empty" "/bin/$bin" --version)" = "$bin 2.2.14"
+    test "$(chroot "$work/empty" "/bin/$bin" --version)" = "$bin 2.2.15"
 done
 "$work/root/bin/jpkg" --root "$work/root" verify jpkg jonerix-keys

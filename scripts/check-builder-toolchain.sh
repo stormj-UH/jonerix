@@ -43,15 +43,24 @@ require_package_version rustdoc 1.100.1
 require_package_version rustfmt 1.100.1
 require_package_version libcxx 21.1.8
 require_package_version jonerix-keys 20261218
-require_package_version jpkg 2.2.14
+require_package_version jpkg 2.2.15
+require_package_version go 1.27.5
+require_package_version nodejs 24.24.0
+require_package_version zstd 1.6.0
+require_package_version sqlite 3.55.0
 require_package_version libllvm 21.1.8
 require_package_version clang 21.1.8
 require_package_version lld 21.1.8
 require_package_version llvm 21.1.8
 require_package_version llvm-extra 21.1.8
 
-[ "$(jpkg --version)" = "jpkg 2.2.14" ] ||
-    fail "jpkg --version does not report 2.2.14"
+[ "$(jpkg --version)" = "jpkg 2.2.15" ] ||
+    fail "jpkg --version does not report 2.2.15"
+
+[ "$(GOTOOLCHAIN=local go env GOVERSION)" = go1.27.5 ] || fail "wrong Go binary"
+[ "$(node --version)" = v24.24.0 ] || fail "wrong Node.js binary"
+[ "$(sqlite3 --version | cut -d' ' -f1)" = 3.55.0 ] || fail "wrong SQLite binary"
+zstd --version 2>&1 | grep -F '1.6.0' >/dev/null || fail "wrong zstd binary"
 
 clang --version | grep 'clang version 21\.1\.8' >/dev/null 2>&1 ||
     fail "clang --version does not report 21.1.8"

@@ -12,14 +12,19 @@ NAMES = ("musl zlib toybox ca-certificates libressl-libs libressl libnghttp2 "
 
 CONSUMERS = ("nloxide libngtcp2 hostapd wpa_supplicant openntpd unbound nginx "
              "sudo libarchive valkey python3 ruby erlang").split()
-BATCHES = {"toolchain": NAMES, "tls-consumers": CONSUMERS, "tls-retire": ["libressl"]}
+BATCHES = {
+    "toolchain": NAMES,
+    "tls-consumers": CONSUMERS,
+    "tls-retire": ["libressl"],
+    "runtime": ["jpkg", "go", "zstd", "sqlite", "nodejs"],
+}
 
 
 def check(directory, batch="toolchain"):
     pins = dict(re.findall(r"^require_package_version (\S+) (\S+)$",
                            (HERE / "check-builder-toolchain.sh").read_text(), re.M))
     names = BATCHES[batch]
-    if batch != "toolchain":
+    if batch not in ("toolchain", "runtime"):
         for name in names:
             recipe, = (HERE.parent / "packages").glob(f"*/{name}/recipe.toml")
             pins[name] = re.search(r'^version = "([^"]+)"', recipe.read_text(), re.M)[1]

@@ -121,3 +121,58 @@ fn an_older_jpkg_on_path_stops_conform_before_any_update() {
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(calls.lines().all(|l| l == "--version"), "only --version may run: {calls:?}");
 }
+
+/// Exercise the real selection loop with fake metadata and a logging jpkg.
+/// No host paths or actual package manager are used.
+fn run_selection(refuse: bool) -> String {
+    let script = std::fs::read_to_string(script()).unwrap();
+    let start = script.find("pinned_list=").unwrap();
+    let end = script.find("# ---------------- step 5:").unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fixture = r#"
+set -eu
+TMPDIR=$PWD
+ARCH=aarch64
+TAG=v1.2.5
+db_installed=$PWD/installed
+index_file=$PWD/INDEX
+for pkg in libressl toybox nginx jpkg libressl-libs; do
+    mkdir -p "$db_installed/$pkg"
+    echo 'version = "1"' > "$db_installed/$pkg/metadata.toml"
+done
+for pkg in libressl jpkg nginx toybox libressl-libs; do
+    echo "[$pkg-aarch64]"
+    echo 'version = "2"'
+    echo "[$pkg-x86_64]"
+    echo 'version = "3"'
+done > "$index_file"
+jpkg() {
+    echo "$*" >> calls
+    if [ "$2" = libressl ] && [ "$REFUSE" = yes ]; then return 1; fi
+    if [ "$2" = nginx ]; then return 0; fi
+    if [ "$1" = install ]; then shift; fi
+    echo 'version = "2"' > "$db_installed/$2/metadata.toml"
+}
+"#;
+    let out = Command::new(shell())
+        .current_dir(tmp.path())
+        .env("REFUSE", if refuse { "yes" } else { "no" })
+        .arg("-c")
+        .arg(format!("{fixture}\n{}\necho \"$failed $fixed $drift\" >> calls", &script[start..end]))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    std::fs::read_to_string(tmp.path().join("calls")).unwrap()
+}
+
+#[test]
+fn conform_defers_libressl_but_keeps_jpkg_first_and_supports_older_pins() {
+    assert_eq!(run_selection(false),
+        "upgrade jpkg\nupgrade nginx\ninstall --force nginx\nupgrade toybox\nupgrade libressl-libs\nupgrade libressl\n0 5 5\n");
+}
+
+#[test]
+fn refused_retirement_is_a_failure_and_is_never_forced() {
+    assert_eq!(run_selection(true),
+        "upgrade jpkg\nupgrade nginx\ninstall --force nginx\nupgrade toybox\nupgrade libressl-libs\nupgrade libressl\n1 4 5\n");
+}

@@ -1,94 +1,92 @@
 [package]
 name = "nodejs"
-version = "24.15.0-r6"
+version = "24.24.0"
 license = "MIT"
 description = "JavaScript runtime built on V8 (libc++ / compiler-rt / small-icu / zero GNU)"
 
-# r6 (jonerix 1.2.4e): patches/0001 drops emSign ECC Root CA - G3, emSign
-# Root CA - C1 and emSign ECC Root CA - C3 from node's compiled-in root
-# store (src/node_root_certs.h, 145 -> 142), as NSS 3.131.1 does.  Node
-# and npm verify TLS against that list, not /etc/ssl, and G3 is the root
-# of the eMudhra intermediates with compromised keys (Mozilla bug
-# 2083449).  Take upstream's root update instead once a 24.x release
-# carries it.
+# 24.24.0 (jonerix 1.2.5): Krypton LTS security release of 2026-12-09.
+# Against 24.15.0 it brings five security releases (24.17.0, 24.18.1,
+# 24.22.1, 24.22.3, 24.24.0), among them CVE-2026-111497 (out-of-bounds
+# write in the bundled Brotli, reachable from fetch() and node:zlib),
+# the HTTP/2 session CVE-2026-123863, CVE-2026-123865 and
+# CVE-2026-143884, and TLS hostname, client-certificate and
+# session-resumption bypasses (CVE-2026-48618 and later).
+# Bundled: OpenSSL 3.5.10, undici 7.30.4, npm 11.21.3.  V8 13.6 and
+# NODE_MODULE_VERSION 137 are those of 24.15.0, so native addons load
+# without a rebuild.
 #
-# r5: cap CI parallelism at -j2 (was -j3). run 25658191102 OOM-killed
-# at file 3318/4386 of v8 compile under -j3 — some torque-generated
-# v8 files peak above 4 GB per cc1, so three in flight blew through
-# the ~14 GB GitHub runners offer. -j2 gives one big file room while
-# a smaller sibling keeps the pipeline warm.
+# Root store: node and npm verify TLS against the list compiled into the
+# binary (src/node_root_certs.h), not against /etc/ssl.  Upstream's list
+# is NSS 3.131.1 (118 roots): the three emSign roots that the 24.15.0
+# recipe patched out are gone, and crypto_context.cc refuses the eMudhra
+# intermediates with compromised keys by public-key hash.  patches/0001
+# takes the list to the roots every trust store of jonerix 1.2.5
+# carries: Mozilla's TLS set as of NSS 3.134 without emSign Root CA - G1,
+# 112 roots, the same certificates as ca-certificates 20261203.  It
+# drops emSign Root CA - G1, which NSS trusts only for certificates
+# issued up to 2026-11-16 (Mozilla bug 2089115) while node has no such
+# cut-off date, and Buypass Class 2 and Class 3 Root CA, Certigna Root
+# CA and QuoVadis Root CA 1 G3 and 3 G3, which NSS 3.134 no longer
+# trusts for TLS.  Once a 24.x release carries that NSS update, only the
+# emSign Root CA - G1 part is still needed.
+# NODE_EXTRA_CA_CERTS adds roots; --use-openssl-ca reads /etc/ssl
+# instead of the compiled-in list.
 #
-# r4: bake distro identity into process.config.variables. Node has no
-# built-in distro-identification API (process.platform is just "linux"),
-# but the gyp variables it was configured with are dumped verbatim into
-# process.config.variables at runtime — that's the well-known place
-# ecosystem tools (npmcli/arborist, prebuild-install, etc.) look for
-# build-environment hints. Post-configure we read /etc/os-release on
-# the build host and add `distro`, `distro_id`, `distro_version` to
-# config.gypi's variables block before samu runs. config.gypi is a
-# plain JSON file (Node's configure.py emits it via json.dumps), so
-# the surgery is one json.load + dict update + json.dump. No new build
-# deps, no source patches, no behavioural change to the build itself —
-# just three extra strings travel into the linked node binary as part
-# of the embedded config blob.
+# ICU: --with-intl=small-icu.  The ICU library (78.3) is complete but
+# its locale data covers English only: String.prototype.normalize(),
+# IDN handling in URL and Unicode property escapes in RegExp work in
+# full, while Intl.* and toLocaleString() accept every locale and format
+# as English.  TextDecoder handles UTF-8, UTF-16 and the single-byte
+# legacy encodings, but not Shift_JIS, EUC-JP, ISO-2022-JP, GBK,
+# gb18030, Big5 or EUC-KR.  Data for all locales can be supplied at run
+# time: NODE_ICU_DATA or --icu-data-dir naming a directory that holds
+# icudt78l.dat.
+#
+# CI builds with -j2: torque-generated V8 sources can take more than
+# 4 GB per compiler process, and three at once ran a ~14 GB GitHub
+# runner out of memory (run 25658191102).
+#
+# process.config.variables carries distro, distro_id and distro_version,
+# added to config.gypi after configure from the build host's
+# /etc/os-release: Node has no API that names the distribution, and
+# this is where ecosystem tools look for build-environment hints.
 
 [source]
-url = "https://nodejs.org/dist/v24.15.0/node-v24.15.0.tar.gz"
-sha256 = "729de494dd2872e5a3a6c32a1cd156a5413d4aca2772b2d873ee86bb5531bcd9"
+url = "https://nodejs.org/dist/v24.24.0/node-v24.24.0.tar.gz"
+sha256 = "df65a3fd8b2fb1a1b17f6d5dcc20c17345f702794784f41f1ca531273c893180"
 
 [build]
 system = "custom"
 build = """
 set -e
 
-# Node 24 from source — zero GNU C++ runtime, full-icu.
+# Node 24 from source: libc++, compiler-rt and libunwind instead of the
+# GNU C++ runtime, bundled OpenSSL, system zlib, small-icu.
 #
-# Changes vs the previous 24.14.1 recipe:
-# - Upstream bump 24.14.1 -> 24.15.0 (latest Krypton LTS patch).
-# - --with-intl=full-icu (was =none). Vite, Intl.*, and userland
-#   regex property escapes like `\\p{Surrogate}` depend on this:
-#   the old build left process.versions.icu undefined and RegExp
-#   threw on Unicode property escapes, breaking downstream builds
-#   (caught during the libreSRS deploy to watchtpwer). ICU data
-#   is downloaded during configure and statically linked into the
-#   node binary — no new runtime dependency, final image just has
-#   a larger `node` binary.
-# - Parallelism heuristic is CI-aware. GitHub ubuntu-latest and
-#   ubuntu-24.04-arm runners are 4 vCPU / ~14 GiB MemAvailable;
-#   V8 compiles want ~2 GB per job plus a ~3 GB linker step, so
-#   -j3 is the largest safe setting. On beefier local hosts we
-#   fall back to the original MemAvailable / 2 rule capped at
-#   nproc.
-#
-# Build notes (see jonerix-built-jpkgs/NODE24_RECIPE_FIXES.md):
-# - Must pass PATH explicitly: Python subprocess doesn't inherit jpkg's env.
-# - Use --ninja; the generated top-level Makefile is GNU-make syntax.
-# - --rtlib=compiler-rt + --unwindlib=libunwind requires that the LLVM
-#   package has been installed with its GCC compat CRT dir populated
-#   (clang_rt.crtbegin.o / crtend.o under lib/gcc/<triple>/<ver>/).
-# - Remove -latomic gyp injections; compiler-rt builtins cover atomics.
-# - asm/hwcap.h (needed by V8/Highway) requires linux-headers as a build
-#   dep. Add linux-headers to [depends].build once that package exists.
+# - PATH is set explicitly: Python subprocesses do not inherit jpkg's env.
+# - --ninja: the generated top-level Makefile is GNU-make syntax.
+# - --rtlib=compiler-rt + --unwindlib=libunwind need the clang package's
+#   GCC-compatible CRT dir (clang_rt.crtbegin.o / crtend.o under
+#   lib/gcc/<triple>/<ver>/).
+# - The -latomic that gyp adds for Linux+Clang is removed; compiler-rt
+#   builtins cover atomics.
+# - asm/hwcap.h (V8, Highway) comes from jonerix-headers.
 
 export PATH=/bin:/usr/bin
 
-# Python 3.14 in jonerix's builder image is currently compiled
-# without the _bz2 extension (no libbz2 at python build time),
-# so `import bz2` in configure.py fails at module load. We
-# satisfy the import with a shim and — more importantly —
-# pre-expand the only real consumer (deps/icu-small's
-# icudt*l.dat.bz2, which configure_intl would otherwise decode
-# via bz2.BZ2File) using libarchive's bsdcat. Once the .dat is
-# present uncompressed, configure_intl takes its
-# "file already exists" branch and never touches bz2.
+# configure.py imports Python's bz2 module to unpack deps/icu-small's
+# icudt*l.dat.bz2.  The build does not depend on that module: the data
+# file is expanded below with a bzcat built from the vendored bzip2
+# source, configure then finds the .dat and decompresses nothing, and
+# this shim only answers the top-level import.
 
 mkdir -p /tmp/py-shim
 cat > /tmp/py-shim/bz2.py <<'PYEOF'
 class _Missing:
     def __call__(self, *a, **kw):
         raise NotImplementedError(
-            "jonerix python3 missing _bz2; shim reached at runtime — "
-            "pre-expand any .bz2 inputs in the recipe before invoking python")
+            "bz2 shim reached: expand .bz2 inputs in the recipe "
+            "before running python")
 BZ2File = _Missing(); BZ2Compressor = _Missing(); BZ2Decompressor = _Missing()
 def compress(*a, **kw): raise NotImplementedError()
 def decompress(*a, **kw): raise NotImplementedError()
@@ -118,12 +116,9 @@ find_vendored_file() {
     return 1
 }
 
-# Pre-expand deps/icu-small's bzipped ICU data file. The
-# builder's libarchive 3.8.6 was compiled without bzip2
-# support and there's no bzip2/bunzip2 binary available
-# either, so bsdcat refuses to touch .bz2. Compile a tiny
-# bzcat from the vendored upstream bzip2 1.0.8 tarball in-place.
-# It is used only at recipe build time and thrown away.
+# Expand deps/icu-small's bzipped ICU data file with a bzcat compiled
+# from the vendored bzip2 1.0.8 tarball.  It is used only during the
+# build and thrown away.
 (
   set -e
   mkdir -p /tmp/bzip2-build
@@ -173,17 +168,13 @@ python3 configure.py \
     --ninja \
     --with-intl=small-icu \
     --shared-zlib \
-    --without-snapshot \
     --without-node-snapshot
-# --with-intl=small-icu uses the ICU source bundled in Node's
-# deps/icu-small/ — no network download, no bz2 decompression.
-# V8 gets its Unicode regex data from ICU either way, so
-# \p{Surrogate} and other property escapes resolve correctly.
-# Full locale data (formatDate/etc.) isn't needed for the
-# build-time tools our consumers run. If a downstream workload
-# needs full-icu, it can either require ICU data at runtime
-# (NODE_ICU_DATA env var pointing to an icu4c-*.dat) or we
-# rebuild this package after the python3 recipe learns _bz2.
+# --with-intl=small-icu builds the ICU code in deps/icu-small and links
+# its English-only data into the node binary; nothing is downloaded.
+# --with-intl=full-icu would link the data for every locale (about
+# 33 MB) instead.
+# --without-node-snapshot: the binary carries no startup snapshot of
+# node's own bootstrap (node_mksnapshot is not run during the build).
 
 # Inject distro identity into config.gypi['variables']. Node's
 # configure.py emits config.gypi as plain JSON (json.dumps); that
@@ -252,18 +243,19 @@ samu -C out/Release -j$JOBS
 # Stage install using Node's own installer.
 python3 tools/install.py install --dest-dir "$DESTDIR" --prefix /
 
-# Verify: warn if GNU C++ runtime leaked in, and confirm ICU is present.
+# Verify: warn if GNU C++ runtime leaked in, confirm ICU is present and
+# that patches/0001 left no emSign root in the compiled-in store.
 echo "=== Verifying node binary dependencies ==="
 readelf -d "$DESTDIR/bin/node" 2>/dev/null | grep NEEDED || true
-if readelf -d "$DESTDIR/bin/node" 2>/dev/null | grep -q 'libstdc++\\|libgcc_s'; then
+if readelf -d "$DESTDIR/bin/node" 2>/dev/null | grep -q -e 'libstdc++' -e 'libgcc_s'; then
     echo "WARNING: GNU C++ runtime dependencies detected in node binary!"
 fi
 echo "=== Verifying ICU is built in ==="
-"$DESTDIR/bin/node" -e 'if(!process.versions.icu){console.error("ICU NOT built in");process.exit(1)}console.log("ICU version:",process.versions.icu)'
-# Quote the `;` terminator. Same TOML + shell escape trap the
-# reforger and bzip2 recipes hit: `\\;` inside a basic string
-# arrives at find as a bare `;` and errors with
-# "find: -exec without \\;". Single-quoted `;` survives both.
+"$DESTDIR/bin/node" -e 'if(!process.versions.icu){console.error("ICU NOT built in");process.exit(1)}console.log("ICU version:",process.versions.icu,"small-icu:",process.config.variables.icu_small)'
+echo "=== Verifying the compiled-in root store ==="
+"$DESTDIR/bin/node" -e 'const {X509Certificate}=require("node:crypto");const roots=require("node:tls").rootCertificates;const bad=roots.filter((pem)=>/emSign|eMudhra/.test(new X509Certificate(pem).subject));if(bad.length){console.error("emSign root in the compiled-in store");process.exit(1)}console.log("compiled-in roots:",roots.length,"OpenSSL:",process.versions.openssl)'
+# The `;` that ends -exec is single-quoted: a backslash would have to
+# survive both TOML and the shell.
 find $DESTDIR/bin -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || true
 find $DESTDIR/lib -name "*.so*" -type f -exec llvm-strip --strip-unneeded {} ';' 2>/dev/null || true
 """
@@ -271,4 +263,4 @@ install = ""
 
 [depends]
 runtime = ["musl", "zlib", "libcxx"]
-build = ["clang", "python3", "samurai", "zlib", "libcxx", "jonerix-headers"]
+build = ["clang", "python3", "samurai", "zlib", "libcxx", "jonerix-headers", "onetrueawk"]

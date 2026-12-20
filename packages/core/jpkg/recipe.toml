@@ -1,8 +1,11 @@
 [package]
 name = "jpkg"
-version = "2.2.14"
+version = "2.2.15"
 license = "0BSD"
 description = "jonerix package manager (Rust 2.0 — supersedes the C jpkg 1.1.5)"
+# 2.2.15 — conform upgrades consumers before retiring LibreSSL 4.0.
+# A failed upgrade no longer triggers a forced reinstall.
+#
 # 2.2.14 — a mirror can no longer feed jpkg old or unsigned data.
 #   * Upgrade jpkg on its own first: jpkg update && jpkg upgrade jpkg (on
 #     an image-built host where jpkg is not registered: jpkg install jpkg),
