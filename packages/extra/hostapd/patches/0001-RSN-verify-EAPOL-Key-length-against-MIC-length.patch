@@ -1,0 +1,31 @@
+From 7da34adc7607970bbf8259c66a9888837b037b34 Mon Sep 17 00:00:00 2001
+From: Laurenz Kruty <oss@proofnet.de>
+Date: Fri, 11 Dec 2026 15:44:39 +0000
+Subject: RSN: Verify EAPOL-Key frame length against the MIC length in use
+
+Upstream commit 7da34adc7607970bbf8259c66a9888837b037b34
+https://w1.fi/cgit/hostap/commit/?id=7da34adc7607970bbf8259c66a9888837b037b34
+
+CVE-2026-151535, part 1 of 2. wpa_verify_key_mic() rejects an EAPOL-Key
+frame that is too short for the Key MIC length it uses, so a state
+machine reused with a different hash algorithm (OWE or SAE-EXT-KEY with
+groups 20/21, SAE followed by SAE-EXT-KEY, FT-SAE-EXT-KEY then FT) can no
+longer read or write past the end of the received frame.
+
+The changed lines are those of the upstream commit. One context line
+differs because 2.12.2's wpa_mic_len() takes three arguments.
+
+Signed-off-by: Laurenz Kruty <oss@proofnet.de>
+---
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -2433,7 +2433,8 @@
+ 	u8 mic[WPA_EAPOL_KEY_MIC_MAX_LEN], *mic_pos;
+ 	size_t mic_len = wpa_mic_len(akmp, pmk_len, PTK->hash_alg);
+ 
+-	if (data_len < sizeof(*hdr) + sizeof(*key))
++	if (mic_len > sizeof(mic) ||
++	    data_len < sizeof(*hdr) + sizeof(*key) + mic_len)
+ 		return -1;
+ 
+ 	hdr = (struct ieee802_1x_hdr *) data;

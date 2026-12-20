@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       package:
-        description: 'Package name, toolchain for both native sets, or empty for all packages'
+        description: 'Package name, toolchain, tls-consumers, tls-retire, or empty for all packages'
         required: false
         default: ''
       arch:
@@ -71,8 +71,8 @@ jobs:
             echo "::error::publish-packages writes the shared packages release and only runs from refs/heads/main (this run: $REF). Merge the recipe change to main first."
             exit 1
           fi
-          if [ "$TARGET" = toolchain ] && { [ "$ARCH" != all ] || [ "$INDEX_ONLY" = true ]; }; then
-            echo "::error::The toolchain batch requires arch=all and a full build."
+          if { [ "$TARGET" = toolchain ] || [ "$TARGET" = tls-consumers ] || [ "$TARGET" = tls-retire ]; } && { [ "$ARCH" != all ] || [ "$INDEX_ONLY" = true ]; }; then
+            echo "::error::Coordinated builds require arch=all and a full build."
             exit 1
           fi
           echo "Publishing from $REF."
@@ -111,11 +111,11 @@ jobs:
           exit 0
 
   toolchain:
-    name: Build and test toolchain (${{ matrix.arch }})
-    if: ${{ inputs.package == 'toolchain' && !inputs.index_only }}
+    name: Build and test ${{ inputs.package }} (${{ matrix.arch }})
+    if: ${{ (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire') && !inputs.index_only }}
     needs: create-release
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: read
@@ -130,6 +130,7 @@ jobs:
             runner: ubuntu-latest
             image: ghcr.io/stormj-uh/jonerix:builder-amd64
     env:
+      BATCH: ${{ inputs.package }}
       ARCH: ${{ matrix.arch }}
       BUILDER: ${{ matrix.image }}
     steps:
@@ -137,12 +138,24 @@ jobs:
         with:
           lfs: false
           persist-credentials: false
+      - name: Fetch the pinned Erlang source
+        if: inputs.package == 'tls-consumers'
+        run: git lfs pull --include="sources/otp_src_29.2.tar.gz" --exclude=""
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch signed LibreSSL build and test dependencies
+        if: inputs.package != 'toolchain'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          mkdir -p /tmp/pool /tmp/out
+          sh scripts/fetch-libressl-deps.sh "$ARCH" "$BATCH"
       - name: Fetch pinned Rust archive and signed native prerequisites
+        if: inputs.package == 'toolchain'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -156,14 +169,27 @@ jobs:
             --pattern "libllvm-21.1.8-$ARCH.jpkg" --pattern "clang-21.1.8-$ARCH.jpkg" \
             --pattern "lld-21.1.8-$ARCH.jpkg" --pattern "llvm-21.1.8-$ARCH.jpkg" \
             --pattern "libcxx-21.1.8-$ARCH.jpkg"
+      - name: Build LibreSSL packages offline
+        if: inputs.package != 'toolchain'
+        run: |
+          docker run --rm --network none --entrypoint /bin/sh \
+            -v "$PWD:/workspace:ro" -v /tmp/pool:/pool:ro -v /tmp/out:/out \
+            "$BUILDER" /workspace/scripts/ci-build-libressl.sh "$BATCH"
+      - name: Test all consumers in a clean root without the old libraries
+        if: inputs.package != 'toolchain'
+        run: |
+          docker run --rm --network none --entrypoint /bin/sh \
+            -v "$PWD:/workspace:ro" -v /tmp/pool:/pool:ro -v /tmp/out:/out:ro \
+            "$BUILDER" /workspace/scripts/test-libressl-consumers.sh "$BATCH"
       - name: Build in dependency order and run jpkg tests offline
+        if: inputs.package == 'toolchain'
         run: |
           docker run --rm --network none --entrypoint /bin/sh \
             -v "$PWD:/workspace:ro" -v /tmp/pool:/pool:ro -v /tmp/out:/out \
             "$BUILDER" /workspace/scripts/ci-build-toolchain.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: toolchain-${{ matrix.arch }}
+          name: ${{ inputs.package }}-${{ matrix.arch }}
           path: /tmp/out/*.jpkg
           if-no-files-found: error
           compression-level: 0
@@ -174,7 +200,7 @@ jobs:
   # jonerix's runtime, not Alpine's.
   build-x86_64:
     name: Build packages (x86_64)
-    if: ${{ inputs.package != 'toolchain' && !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'x86_64') }}
+    if: ${{ (inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire') && !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'x86_64') }}
     needs: create-release
     runs-on: ubuntu-latest
     # 6-hour timeout — needed for cold full-target libllvm/clang/lld/
@@ -372,7 +398,7 @@ jobs:
 
   build-aarch64:
     name: Build packages (aarch64)
-    if: ${{ inputs.package != 'toolchain' && !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'aarch64') }}
+    if: ${{ (inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire') && !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'aarch64') }}
     needs: create-release
     runs-on: ubuntu-24.04-arm
     # 4-hour timeout — needed for libllvm/clang/lld/llvm-extra builds.
@@ -567,12 +593,12 @@ jobs:
   # ------ Generate combined INDEX from all uploaded packages ------------------------------------------------------------
   index:
     name: Generate combined INDEX
-    # Individual builds can publish partial results. The toolchain uses
+    # Individual builds can publish partial results. Coordinated builds use
     # one index update after both jobs finish and every asset is signed.
     if: >-
       always() && needs.create-release.result == 'success' &&
-      ((inputs.package == 'toolchain' && needs.toolchain.result == 'success') ||
-       (inputs.package != 'toolchain' && needs.build-x86_64.result != 'cancelled' &&
+      (((inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire') && needs.toolchain.result == 'success') ||
+       ((inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire') && needs.build-x86_64.result != 'cancelled' &&
         needs.build-aarch64.result != 'cancelled' &&
         (inputs.index_only || needs.build-x86_64.result != 'skipped' || needs.build-aarch64.result != 'skipped')))
     needs: [create-release, build-x86_64, build-aarch64, toolchain]
@@ -615,29 +641,30 @@ jobs:
           ls -lh /tmp/jpkg-index/*.jpkg 2>/dev/null || echo "(none)"
 
       - name: Download published asset manifests
-        if: ${{ !inputs.index_only && inputs.package != 'toolchain' }}
+        if: ${{ !inputs.index_only && (inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire') }}
         uses: actions/download-artifact@v8
         with:
           pattern: published-assets-*
           path: /tmp/published-assets
           merge-multiple: true
 
-      - name: Retrieve both tested toolchain sets
-        if: inputs.package == 'toolchain'
+      - name: Retrieve both native package sets
+        if: (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire')
         uses: actions/download-artifact@v8
         with:
-          pattern: toolchain-*
+          pattern: ${{ inputs.package }}-*
           path: /tmp/toolchain
           merge-multiple: true
 
       - name: Verify the complete batch and sign the packages
-        if: inputs.package == 'toolchain'
+        if: (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire')
         env:
+          BATCH: ${{ inputs.package }}
           JPKG_SIGNING_KEY: ${{ secrets.JPKG_SIGNING_KEY }}
         run: |
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          python3 scripts/check-toolchain-batch.py /tmp/toolchain > "$tmp/list"
+          python3 scripts/check-toolchain-batch.py /tmp/toolchain "$BATCH" > "$tmp/list"
           umask 077
           printf '%s' "$JPKG_SIGNING_KEY" | base64 -d > "$tmp/jonerix.sec"
           mkdir -p /tmp/published-assets
@@ -713,6 +740,10 @@ jobs:
           zstd -19 -f -o "$INDEX_ZST" "$OUT_INDEX"
           echo "INDEX.zst bytes: $(wc -c < "$INDEX_ZST")"
 
+      - name: Scan the complete proposed index for LibreSSL 4.0 consumers
+        if: inputs.package == 'tls-consumers' || inputs.package == 'tls-retire'
+        run: python3 scripts/check-libressl-transition.py /tmp/jpkg-index/INDEX /tmp/jpkg-index
+
       - name: Sign INDEX.zst
         env:
           JPKG_SIGNING_KEY: ${{ secrets.JPKG_SIGNING_KEY }}
@@ -724,8 +755,8 @@ jobs:
           jpkg sign /tmp/jpkg-index/INDEX.zst --key "$tmp/jpkg-sign.sec"
           echo "INDEX.zst.sig: $(wc -c < /tmp/jpkg-index/INDEX.zst.sig) bytes"
 
-      - name: Publish the verified toolchain packages before switching the signed index
-        if: inputs.package == 'toolchain'
+      - name: Publish the verified packages before switching the signed index
+        if: (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

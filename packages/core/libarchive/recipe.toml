@@ -1,23 +1,44 @@
 [package]
 name = "libarchive"
-version = "3.8.6-r5"
-license = "Apache-2.0"
-description = "Multi-format archive and compression library with bsdtar"
+version = "3.8.11"
+license = "BSD-2-Clause AND BSD-3-Clause"
+description = "Multi-format archive and compression library with bsdtar, bsdcpio, bsdcat and bsdunzip"
+# 3.8.7 to 3.8.11 are security releases: CVE-2026-4424 (RAR LZSS heap
+# over-read), CVE-2026-4426 (zisofs), CVE-2026-14164 (RAR5 double free),
+# CVE-2026-5745 (ACL text parser), GHSA-xgqq-r5j8-3mch (ZIP writer heap
+# overflow), CVE-2026-15028 (pax SUN.holesdata heap overflow),
+# CVE-2026-16517 (ZIP writer overflow), CVE-2026-17591 (mac metadata
+# use-after-free), plus unnumbered memory-safety fixes in the tar, RAR,
+# 7-Zip, CAB, ISO9660, ZIP and compress readers and in bsdunzip (no
+# traversing symlink targets or bare ".."). Read errors are now sticky and
+# the parsers stricter. libarchive.so.13 is unchanged.
+#
+# Licence: libarchive is BSD-2-Clause, with BSD-3-Clause files (compress
+# filter, mtree.5) and a public-domain date parser.
+#
+# Compression: zlib, liblzma, zstd and lz4 are linked; the configure step
+# stops if one of them, LibreSSL's libcrypto or iconv is not found. No
+# bzip2, libb2, expat, libxml2, PCRE, ACL or xattr support.
+# Feature checks link real test programs. The link-only options jpkg puts
+# in CFLAGS would make libarchive's -Werror iconv check fail, so
+# unused-argument warnings are turned off. The build step still forces
+# off functions musl does not provide or that libarchive must not use
+# here (readpassphrase: bsdtar and bsdunzip use their bundled copy).
 
 [source]
-url = "https://github.com/libarchive/libarchive/releases/download/v3.8.6/libarchive-3.8.6.tar.xz"
-sha256 = "8ac57c1f5e99550948d1fe755c806d26026e71827da228f36bef24527e372e6f"
+url = "https://github.com/libarchive/libarchive/releases/download/v3.8.11/libarchive-3.8.11.tar.xz"
+sha256 = "a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2"
 
 [build]
 system = "cmake"
-configure = """cmake -B build -G Ninja \
+configure = """set -e
+cmake -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang \
   -DCMAKE_INSTALL_PREFIX=/ \
   -DCMAKE_INSTALL_LIBDIR=lib \
   -DBUILD_SHARED_LIBS=ON \
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-  -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
   -DENABLE_TEST=OFF \
   -DENABLE_ACL=OFF \
   -DENABLE_XATTR=OFF \
@@ -26,29 +47,46 @@ configure = """cmake -B build -G Ninja \
   -DOPENSSL_INCLUDE_DIR=/include \
   -DOPENSSL_SSL_LIBRARY=/lib/libssl.so \
   -DOPENSSL_CRYPTO_LIBRARY=/lib/libcrypto.so \
+  -DENABLE_MBEDTLS=OFF \
+  -DENABLE_NETTLE=OFF \
   -DENABLE_EXPAT=OFF \
   -DENABLE_LIBXML2=OFF \
+  -DENABLE_BSDXML=OFF \
   -DENABLE_LIBB2=OFF \
+  -DENABLE_BZip2=OFF \
+  -DENABLE_LZO=OFF \
+  -DENABLE_PCREPOSIX=OFF \
+  -DENABLE_PCRE2POSIX=OFF \
+  -DPOSIX_REGEX_LIB=LIBC \
+  -DENABLE_ICONV=ON \
   -DENABLE_LZ4=ON \
   -DENABLE_LZMA=ON \
   -DENABLE_ZSTD=ON \
   -DENABLE_ZLIB=ON \
   -DACL_INCLUDE_DIR=NOTFOUND \
   -DACL_LIBRARY=NOTFOUND \
-  "-DCMAKE_C_FLAGS_INIT=--rtlib=compiler-rt -fuse-ld=lld -fPIC" \
+  "-DCMAKE_C_FLAGS_INIT=-fPIC -Wno-unused-command-line-argument" \
   "-DCMAKE_EXE_LINKER_FLAGS_INIT=--rtlib=compiler-rt -fuse-ld=lld" \
   "-DCMAKE_SHARED_LINKER_FLAGS_INIT=--rtlib=compiler-rt -fuse-ld=lld"
+for m in HAVE_LIBZ HAVE_LIBLZMA HAVE_LIBZSTD HAVE_LIBLZ4 HAVE_LIBCRYPTO HAVE_ICONV; do
+  grep -q "^#define $m 1" build/config.h || { echo "libarchive: configure did not find $m" >&2; exit 1; }
+done
 """
 build = "perl -0pi -e \"s{^#define HAVE_READPASSPHRASE 1$}{/* #undef HAVE_READPASSPHRASE */}m; s{^#define HAVE_CLOSEFROM 1$}{/* #undef HAVE_CLOSEFROM */}m; s{^#define HAVE_CLOSE_RANGE 1$}{/* #undef HAVE_CLOSE_RANGE */}m; s{^#define HAVE__FSEEKI64 1$}{/* #undef HAVE__FSEEKI64 */}m; s{^#define HAVE_ARC4RANDOM_BUF 1$}{/* #undef HAVE_ARC4RANDOM_BUF */}m; s{^#define HAVE_GETVFSBYNAME 1$}{/* #undef HAVE_GETVFSBYNAME */}m; s{^#define HAVE_CHFLAGS 1$}{/* #undef HAVE_CHFLAGS */}m; s{^#define HAVE_LCHFLAGS 1$}{/* #undef HAVE_LCHFLAGS */}m; s{^#define HAVE_LCHMOD 1$}{/* #undef HAVE_LCHMOD */}m\" build/config.h && samu -C build -j$(nproc)"
-install = """DESTDIR=$DESTDIR samu -C build install
+install = """set -e
+DESTDIR=$DESTDIR samu -C build install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
 # Remove unprefixed names that conflict with toybox (tar, cpio, cat).
-# The bsd-prefixed binaries (bsdtar, bsdcpio, bsdcat) are kept.
+# The bsd-prefixed binaries (bsdtar, bsdcpio, bsdcat, bsdunzip) are kept.
 rm -f "$DESTDIR/bin/tar" "$DESTDIR/bin/cpio" "$DESTDIR/bin/cat"
+for b in bsdtar bsdcpio bsdcat bsdunzip; do
+  [ -x "$DESTDIR/bin/$b" ] || { echo "libarchive: $b was not installed" >&2; exit 1; }
+done
 find "$DESTDIR/bin" -type f | while read -r f; do llvm-strip --strip-all "$f" 2>/dev/null || true; done
-find "$DESTDIR/lib" -name "*.so*" -type f | while read -r f; do llvm-strip --strip-unneeded "$f" 2>/dev/null || true; done"""
+find "$DESTDIR/lib" -name "*.so*" -type f | while read -r f; do llvm-strip --strip-unneeded "$f" 2>/dev/null || true; done
+"""
 
 [depends]
-runtime = ["musl", "zlib", "xz", "zstd", "lz4", "libressl"]
-build = ["clang", "cmake", "samurai", "libressl", "zlib", "xz", "zstd", "lz4"]
+runtime = ["musl", "zlib", "xz", "zstd", "lz4", "libressl-libs", "libressl"]
+build = ["clang", "cmake", "samurai", "libressl-libs", "libressl", "zlib", "xz", "zstd", "lz4"]

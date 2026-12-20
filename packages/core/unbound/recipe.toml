@@ -1,6 +1,6 @@
 [package]
 name = "unbound"
-version = "1.22.0-r5"
+version = "1.26.3"
 license = "BSD-3-Clause"
 description = "Validating, recursive, and caching DNS resolver"
 # DNS role takeover. jonerix has no other resolver daemon — by default
@@ -17,17 +17,23 @@ description = "Validating, recursive, and caching DNS resolver"
 # sentinel keeps the package on disk without enabling the service or
 # touching DNS (tormenta has one).
 
+# 1.26.3 carries every NLnet Labs security fix published since 1.22.0
+# (no 1.22.x followed it), among them the DNSSEC validator and iterator
+# memory-corruption bugs CVE-2026-33278, CVE-2026-81642, CVE-2026-81634,
+# CVE-2026-82717, CVE-2026-42959 and CVE-2026-129515. libunbound keeps
+# the soname libunbound.so.8. The tarball matches upstream's .sha256 file
+# and its signature by the NLnet Labs releases signing key G2
+# (2310 1869 0C4D 903E F419 146A A144 323D EAAC DF45).
 [source]
-url = "https://nlnetlabs.nl/downloads/unbound/unbound-1.22.0.tar.gz"
-sha256 = "c5dd1bdef5d5685b2cedb749158dd152c52d44f65529a34ac15cd88d4b1b3d43"
+url = "https://nlnetlabs.nl/downloads/unbound/unbound-1.26.3.tar.gz"
+sha256 = "9a5d920d9bfbfda561a9e14fad286f3d76906d037c5a152c75c895539da5df04"
 
 [build]
 system = "autoconf"
 # Background: prior unbound builds produced /bin/unbound DT_NEEDED
 # libssl.so.3 / libcrypto.so.3 (OpenSSL 3 SONAMEs) — jonerix ships
-# libressl 4.x (libssl.so.58 / libcrypto.so.55) only, so the daemon
-# died at runtime with "Error relocating /bin/unbound:
-# OPENSSL_init_crypto symbol not found". r2 papered over this with
+# LibreSSL only, so the daemon died at runtime with "Error relocating
+# /bin/unbound: OPENSSL_init_crypto symbol not found". r2 papered over this with
 # --with-libunbound-only (ship the library, not the daemon) but that
 # left users with no resolver and with stale /bin/unbound from r0/r1
 # still sitting on disk (jpkg upgrade doesn't remove files the new
@@ -62,45 +68,23 @@ system = "autoconf"
 #   - The init script no longer chowns the pidfile's directory, /run
 #     itself, to the unbound user, and refreshes the anchor the config
 #     actually names.
-#   - The OpenSSL 3 DT_NEEDED guard regex had doubled backslashes and
-#     could never match; it now uses bracket expressions.
 #
-#   1. Pre-configure: verify clang's -lssl and -lcrypto resolve
-#      to jonerix's libressl, not to an OpenSSL 3 lib the builder
-#      image happens to carry. Fail LOUD if they don't.
-#   2. Compile-side: -I/include forces libressl headers ahead of
+# How the build keeps to LibreSSL:
+#   1. Compile-side: -I/include puts libressl's headers ahead of
 #      anything at /usr/include.
-#   3. Link-side: -L/lib -Wl,-rpath,/lib forces /lib ahead of
-#      /usr/lib, and LIBS=-l:libssl.so.58 -l:libcrypto.so.55
-#      pins the exact SONAMEs so libtool can't accidentally pull
-#      an /usr/lib/libssl.so.3.
-#   4. Post-install sanity: scan every shipped ELF for an OpenSSL 3
-#      DT_NEEDED and refuse to produce the .jpkg if any is found.
-#      The r2 version of this check had a doubled-backslash bug
-#      (\\.so\\.3 in the TOML survived as literal backslashes into
-#      single-quoted awk, which then matched nothing). r3 moved it to
-#      grep -E but kept the doubled backslashes; r5 matches the dots
-#      with bracket expressions, which need no backslash at all.
-configure = """# Step 1 — confirm the linker sees libressl for -lssl and -lcrypto.
-# If either resolves to libssl.so.3 / libcrypto.so.3, fail BEFORE
-# autoconf can bake the wrong SONAMEs into Makefile recipes.
-for l in ssl crypto; do
-    p=$(clang -print-file-name=lib${l}.so 2>/dev/null)
-    r=$(readlink -f "$p" 2>/dev/null || echo "$p")
-    case "$r" in
-        */libssl.so.3*|*/libcrypto.so.3*)
-            echo "unbound: clang -l${l} resolves to '$r' — OpenSSL 3, not libressl" >&2
-            echo "unbound: /lib/lib${l}.so.* must outrank /usr/lib for this build" >&2
-            exit 1 ;;
-    esac
-    echo "unbound: clang -l${l} -> $r"
-done
-
-# Step 2 — configure with libressl headers + libs pinned. SSL_LIBS is
-# an unbound-specific configure variable for extra SSL link flags.
-CFLAGS="-O2 -fomit-frame-pointer -I/include" \
+#   2. Link-side: -L/lib -Wl,-rpath,/lib puts /lib ahead of /usr/lib,
+#      and plain -lssl -lcrypto take the LibreSSL that the libressl
+#      build dependency installed. (1.22.0-r5 named libssl.so.58 and
+#      libcrypto.so.55 here, so it could not build against LibreSSL
+#      4.4.1's libssl.so.60 and libcrypto.so.57.)
+#   3. Post-install sanity: every shipped ELF that needs libssl or
+#      libcrypto must need exactly the sonames of /lib/libssl.so and
+#      /lib/libcrypto.so, and the daemon must need libssl at all.
+#      Anything else (an OpenSSL 3 library, an older LibreSSL) refuses
+#      the package.
+configure = """CFLAGS="-O2 -fomit-frame-pointer -I/include" \
 LDFLAGS="-L/lib -Wl,-rpath,/lib" \
-LIBS="-l:libssl.so.58 -l:libcrypto.so.55" \
+LIBS="-lssl -lcrypto" \
 PKG_CONFIG_PATH=/lib/pkgconfig \
 ./configure --prefix=/ --sbindir=/bin \
     --sysconfdir=/etc \
@@ -108,7 +92,8 @@ PKG_CONFIG_PATH=/lib/pkgconfig \
     --with-pidfile=/run/unbound.pid \
     CC=clang"""
 build = "make -j$(nproc)"
-install = """make DESTDIR=$DESTDIR install
+install = """set -e
+make DESTDIR=$DESTDIR install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
 if [ -d "$DESTDIR/sbin" ]; then cp -a "$DESTDIR/sbin/." "$DESTDIR/bin/" && rm -rf "$DESTDIR/sbin"; fi
@@ -130,25 +115,36 @@ install -Dm755 "$RECIPE_DIR/init.d/unbound" "$DESTDIR/etc/init.d/unbound"
 install -Dm644 "$RECIPE_DIR/etc/unbound/unbound.conf.default" \
     "$DESTDIR/etc/unbound/unbound.conf.default"
 
-# Post-install sanity. Iterate every file we're about to ship and use
-# grep -E to flag any OpenSSL-3 DT_NEEDED. Any hit refuses the package —
-# better to fail the build than to ship another daemon that won't start
-# on the target.
+# Post-install sanity: the LibreSSL sonames this build linked against,
+# and nothing else, in every shipped ELF that needs libssl or libcrypto.
+soname() {
+    readelf -d "$1" 2>/dev/null | grep SONAME | grep -E -o 'lib(ssl|crypto)[.]so[.][0-9]+' | head -n 1
+}
+ssl_so=$(soname /lib/libssl.so)
+crypto_so=$(soname /lib/libcrypto.so)
+if [ -z "$ssl_so" ] || [ -z "$crypto_so" ]; then
+    echo "unbound: cannot read the sonames of /lib/libssl.so and /lib/libcrypto.so" >&2
+    exit 1
+fi
+echo "unbound: LibreSSL sonames on the builder: $ssl_so $crypto_so"
 failed=""
-for f in "$DESTDIR/bin"/unbound* "$DESTDIR/lib"/libunbound.so* "$DESTDIR/lib"/libunbound.a; do
-    [ -f "$f" ] || continue
-    # Static archive has no DT_NEEDED, skip it.
-    case "$f" in *.a) continue ;; esac
-    bad=$(readelf -d "$f" 2>/dev/null | grep NEEDED | grep -E 'libssl[.]so[.]3|libcrypto[.]so[.]3' || true)
-    if [ -n "$bad" ]; then
-        echo "unbound: $f links against OpenSSL 3 SONAMEs instead of libressl:" >&2
-        echo "$bad" >&2
-        failed="$failed $f"
-    fi
+for f in "$DESTDIR/bin"/unbound* "$DESTDIR/lib"/libunbound.so*; do
+    if [ -L "$f" ] || [ ! -f "$f" ]; then continue; fi
+    for n in $(readelf -d "$f" 2>/dev/null | grep NEEDED | grep -E -o 'lib(ssl|crypto)[.]so[.][0-9a-z.]*' || true); do
+        case "$n" in
+            "$ssl_so"|"$crypto_so") ;;
+            *)
+                echo "unbound: $f needs $n instead of $ssl_so / $crypto_so" >&2
+                failed="$failed $f" ;;
+        esac
+    done
 done
+if ! readelf -d "$DESTDIR/bin/unbound" | grep NEEDED | grep -q -F "[$ssl_so]"; then
+    echo "unbound: /bin/unbound does not link $ssl_so" >&2
+    failed="$failed $DESTDIR/bin/unbound"
+fi
 if [ -n "$failed" ]; then
-    echo "unbound: refusing to ship — rebuild with clean /include and verify" >&2
-    echo "unbound: 'clang -print-file-name=libssl.so' points at libressl on the builder" >&2
+    echo "unbound: refusing to ship:$failed" >&2
     exit 1
 fi
 
@@ -457,5 +453,5 @@ rmdir "$state" 2>/dev/null || true
 """
 
 [depends]
-runtime = ["musl", "libressl", "expat"]
-build = ["clang", "make", "jonerix-headers", "libressl", "expat"]
+runtime = ["musl", "libressl-libs", "libressl", "expat"]
+build = ["clang", "make", "jonerix-headers", "libressl-libs", "libressl", "expat"]

@@ -1,42 +1,44 @@
 [package]
 name = "hostapd"
-version = "2.11-r1"
+version = "2.12.2"
 license = "BSD-3-Clause"
-description = "IEEE 802.11 AP, IEEE 802.1X/WPA/WPA2/EAP/RADIUS Authenticator"
+description = "IEEE 802.11 AP, IEEE 802.1X/WPA/WPA2/WPA3/EAP/RADIUS Authenticator"
 
 [source]
-url = "https://w1.fi/releases/hostapd-2.11.tar.gz"
-sha256 = "2b3facb632fd4f65e32f4bf82a76b4b72c501f995a4f62e330219fe7aed1747a"
+url = "https://w1.fi/releases/hostapd-2.12.2.tar.gz"
+sha256 = "f5288647328d761c618929a5b3f012ab534bbaaff597975f4f53332126e31f44"
 
 [build]
 system = "custom"
-# hostapd shares a Makefile pattern with wpa_supplicant (same hostap.git
-# upstream). Two jmake issues trip it:
+# 2.12.2 fixes the AP side of w1.fi advisory 2026-1 (CVE-2026-58374,
+# multi-link element parsing) and the further fixes of 2.12.1 and 2.12.2.
+# patches/ carries upstream 7da34adc and 09891aa1 (CVE-2026-151535, Key MIC
+# length mismatch in wpa_verify_key_mic()), which no release includes yet.
+#
+# CONFIG_SAE adds WPA3-Personal (SAE). OWE, DPP, mesh and IEEE 802.11be
+# stay off. SAE-EXT-KEY is compiled with SAE but is used only when
+# wpa_key_mgmt lists it. The Host AP driver was removed in 2.12.
+#
+# hostapd shares the wpa_supplicant Makefile pattern (same hostap.git
+# upstream) and the same two jmake workarounds:
 #
 #   1. `-I$(abspath ../src)` / `-I$(abspath ../src/utils)` in
-#      hostapd/Makefile end up as bare `-I` flags that clang
-#      swallows the next arg as. Pre-substitute to absolute paths.
+#      hostapd/Makefile are pre-substituted with absolute paths.
 #
-#   2. `CFLAGS += $(EXTRA_CFLAGS)` and the post-include `CFLAGS +=`
-#      additions don't thread through to `$(CFLAGS)` at recipe-
-#      expansion time when CFLAGS is pre-set via jpkg's environment
-#      (always set by the Rust build sandbox). Inject -I paths into the CFLAGS
-#      env directly.
+#   2. `CFLAGS +=` additions are dropped under jmake when CFLAGS comes
+#      from the environment (jpkg always sets it), so the -I paths go
+#      straight into CFLAGS in the build shell.
 #
-# Same pair of fixes as wpa_supplicant 2.11-r2 — see that recipe's
-# comment block for the full diagnosis and CI reproduction (run
-# 24678196637 + 24679561680).
+# -z relro -z now gives full RELRO.
 configure = """ROOT=$(pwd)
 cd hostapd
 cat > .config << 'CONF'
-CONFIG_DRIVER_HOSTAP=y
 CONFIG_DRIVER_NL80211=y
 CONFIG_DRIVER_NONE=y
 CONFIG_RSN_PREAUTH=y
-CONFIG_IEEE80211W=y
-CONFIG_IEEE80211N=y
 CONFIG_IEEE80211AC=y
 CONFIG_IEEE80211AX=y
+CONFIG_SAE=y
 CONFIG_TLS=openssl
 CONFIG_EAP=y
 CONFIG_EAP_MD5=y
@@ -48,22 +50,25 @@ CONFIG_PKCS12=y
 CONFIG_WPS=y
 CONFIG_ACS=y
 CONF
-cd ..
-sed -i 's#-I$(abspath ../src)#-I'"$ROOT"'/src#g' hostapd/Makefile
-sed -i 's#-I$(abspath ../src/utils)#-I'"$ROOT"'/src/utils#g' hostapd/Makefile"""
+sed -e 's#-I$(abspath ../src)#-I'"$ROOT"'/src#g' -e 's#-I$(abspath ../src/utils)#-I'"$ROOT"'/src/utils#g' Makefile > Makefile.jonerix
+mv Makefile.jonerix Makefile
+grep -n "^CFLAGS += -I$ROOT/src" Makefile"""
 build = """ROOT=$(pwd)
 CFLAGS="${CFLAGS:-} -I$ROOT/src -I$ROOT/src/utils -I/include" \
     jmake V=1 -C hostapd \
         CC=clang \
-        LDFLAGS="--rtlib=compiler-rt -fuse-ld=lld" \
+        LDFLAGS="-Wl,-z,relro,-z,now --rtlib=compiler-rt -fuse-ld=lld" \
         CONFIG_LIBNL32=y \
         LIBNL_INC=/include \
         -j$(nproc)"""
-install = """mkdir -p $DESTDIR/bin $DESTDIR/etc/hostapd
+install = """set -e
+mkdir -p $DESTDIR/bin $DESTDIR/etc/hostapd
 install -m 755 hostapd/hostapd $DESTDIR/bin/hostapd
 install -m 755 hostapd/hostapd_cli $DESTDIR/bin/hostapd_cli
 llvm-strip --strip-all $DESTDIR/bin/hostapd $DESTDIR/bin/hostapd_cli 2>/dev/null || true"""
 
+# readelf -d: libnl-3.so and libnl-genl-3.so (nloxide), libssl.so.60 and
+# libcrypto.so.57 (libressl 4.4.1), libc.so (musl).
 [depends]
-runtime = ["musl", "libressl", "nloxide"]
-build = ["clang", "jmake", "jonerix-headers", "libressl", "nloxide"]
+runtime = ["musl", "libressl-libs", "libressl", "nloxide"]
+build = ["clang", "jmake", "jonerix-headers", "libressl-libs", "libressl", "nloxide"]

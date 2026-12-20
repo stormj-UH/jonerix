@@ -57,12 +57,20 @@ impl NlMsg {
     }
 
     // reserve `len` bytes after current message end; grow buffer if needed
-    // returns pointer to start of reserved region or null
+    // returns pointer to start of reserved region or null.  `pad` is the
+    // alignment the reserved length is rounded up to (nlmsg_reserve and
+    // nlmsg_append callers pass NLMSG_ALIGNTO); the message length always
+    // stays a multiple of NLMSG_ALIGNTO.
     pub fn reserve(&mut self, len: usize, pad: usize) -> *mut u8 {
         let hdr = unsafe { &mut *self.hdr() };
         let cur = hdr.nlmsg_len as usize;
-        let Some(unpadded) = len.checked_add(pad) else {
-            return ptr::null_mut();
+        let unpadded = if pad > 1 {
+            let Some(v) = len.checked_add(pad - 1) else {
+                return ptr::null_mut();
+            };
+            v / pad * pad
+        } else {
+            len
         };
         let Some(aligned) = checked_nlmsg_align(unpadded) else {
             return ptr::null_mut();
@@ -146,7 +154,7 @@ pub unsafe extern "C" fn nlmsg_alloc_simple(nlmsg_type: c_int, flags: c_int) -> 
     if msg.is_null() {
         return ptr::null_mut();
     }
-    if nlmsg_put(msg, NL_AUTO_PID, NL_AUTO_SEQ, nlmsg_type, 0, flags as u16).is_null() {
+    if nlmsg_put(msg, NL_AUTO_PID, NL_AUTO_SEQ, nlmsg_type, 0, flags).is_null() {
         nlmsg_free(msg);
         return ptr::null_mut();
     }
@@ -200,11 +208,10 @@ pub unsafe extern "C" fn nlmsg_set_default_size(size: usize) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nlmsg_get(msg: *mut NlMsg) -> *mut NlMsg {
+pub unsafe extern "C" fn nlmsg_get(msg: *mut NlMsg) {
     if !msg.is_null() {
         (*msg).refcount += 1;
     }
-    msg
 }
 
 #[no_mangle]
@@ -276,46 +283,58 @@ pub unsafe extern "C" fn nlmsg_attrlen(hdr: *const NlMsgHdr, hdrlen: c_int) -> c
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nlmsg_size(payload: usize) -> usize {
-    checked_nlmsg_size(payload).unwrap_or(usize::MAX)
+pub unsafe extern "C" fn nlmsg_size(payload: c_int) -> c_int {
+    if payload < 0 {
+        return 0;
+    }
+    checked_nlmsg_size(payload as usize)
+        .filter(|n| *n <= c_int::MAX as usize)
+        .map_or(c_int::MAX, |n| n as c_int)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nlmsg_total_size(payload: usize) -> usize {
-    checked_nlmsg_size(payload)
+pub unsafe extern "C" fn nlmsg_total_size(payload: c_int) -> c_int {
+    if payload < 0 {
+        return 0;
+    }
+    checked_nlmsg_size(payload as usize)
         .and_then(checked_nlmsg_align)
-        .unwrap_or(usize::MAX)
+        .filter(|n| *n <= c_int::MAX as usize)
+        .map_or(c_int::MAX, |n| n as c_int)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nlmsg_padlen(payload: usize) -> usize {
-    let Some(size) = checked_nlmsg_size(payload) else {
+pub unsafe extern "C" fn nlmsg_padlen(payload: c_int) -> c_int {
+    if payload < 0 {
+        return 0;
+    }
+    let Some(size) = checked_nlmsg_size(payload as usize) else {
         return 0;
     };
     let Some(total) = checked_nlmsg_align(size) else {
         return 0;
     };
-    total - size
+    (total - size) as c_int
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nlmsg_valid_hdr(hdr: *const NlMsgHdr, hdrlen: c_int) -> bool {
+pub unsafe extern "C" fn nlmsg_valid_hdr(hdr: *const NlMsgHdr, hdrlen: c_int) -> c_int {
     if hdr.is_null() || hdrlen < 0 || (*hdr).nlmsg_len < NLMSG_HDRLEN as u32 {
-        return false;
+        return 0;
     }
     let Some(size) = checked_nlmsg_size(hdrlen as usize) else {
-        return false;
+        return 0;
     };
-    size <= u32::MAX as usize && (*hdr).nlmsg_len >= size as u32
+    (size <= u32::MAX as usize && (*hdr).nlmsg_len >= size as u32) as c_int
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nlmsg_ok(hdr: *const NlMsgHdr, remaining: c_int) -> bool {
+pub unsafe extern "C" fn nlmsg_ok(hdr: *const NlMsgHdr, remaining: c_int) -> c_int {
     if hdr.is_null() || remaining < NLMSG_HDRLEN as i32 {
-        return false;
+        return 0;
     }
     let len = (*hdr).nlmsg_len;
-    len >= NLMSG_HDRLEN as u32 && len <= remaining as u32
+    (len >= NLMSG_HDRLEN as u32 && len <= remaining as u32) as c_int
 }
 
 #[no_mangle]
@@ -341,7 +360,7 @@ pub unsafe extern "C" fn nlmsg_put(
     seq: u32,
     nlmsg_type: c_int,
     payload: c_int,
-    flags: u16,
+    flags: c_int,
 ) -> *mut NlMsgHdr {
     if msg.is_null() || payload < 0 {
         return ptr::null_mut();
@@ -352,7 +371,7 @@ pub unsafe extern "C" fn nlmsg_put(
     let hdr = m.buf as *mut NlMsgHdr;
     (*hdr).nlmsg_len = NLMSG_HDRLEN as u32;
     (*hdr).nlmsg_type = nlmsg_type as u16;
-    (*hdr).nlmsg_flags = flags;
+    (*hdr).nlmsg_flags = flags as u16;
     (*hdr).nlmsg_seq = seq;
     (*hdr).nlmsg_pid = pid;
     if payload > 0 && m.reserve(payload as usize, 0).is_null() {
@@ -416,7 +435,7 @@ pub unsafe extern "C" fn nlmsg_parse(
     maxtype: c_int,
     _policy: *const c_void,
 ) -> c_int {
-    if !nlmsg_valid_hdr(hdr, hdrlen) {
+    if nlmsg_valid_hdr(hdr, hdrlen) == 0 {
         return -(crate::error::NLE_INVAL);
     }
     let attrdata = nlmsg_attrdata(hdr, hdrlen);
@@ -430,7 +449,7 @@ pub unsafe extern "C" fn nlmsg_find_attr(
     hdrlen: c_int,
     attrtype: c_int,
 ) -> *mut crate::attr::NlAttr {
-    if !nlmsg_valid_hdr(hdr, hdrlen) {
+    if nlmsg_valid_hdr(hdr, hdrlen) == 0 {
         return ptr::null_mut();
     }
     let attrdata = nlmsg_attrdata(hdr, hdrlen);
@@ -445,7 +464,7 @@ pub unsafe extern "C" fn nlmsg_validate(
     maxtype: c_int,
     _policy: *const c_void,
 ) -> c_int {
-    if !nlmsg_valid_hdr(hdr, hdrlen) {
+    if nlmsg_valid_hdr(hdr, hdrlen) == 0 {
         return -(crate::error::NLE_INVAL);
     }
     let attrdata = nlmsg_attrdata(hdr, hdrlen);
@@ -558,7 +577,7 @@ mod tests {
             let hdr = nlmsg_hdr(msg);
 
             assert!(nlmsg_put(msg, 0, 0, 1, -1, 0).is_null());
-            assert!(!nlmsg_valid_hdr(hdr, -1));
+            assert_eq!(nlmsg_valid_hdr(hdr, -1), 0);
             assert!(nlmsg_attrdata(hdr, -1).is_null());
             assert_eq!(nlmsg_attrlen(hdr, -1), 0);
             assert!(nlmsg_find_attr(hdr, -1, 1).is_null());
@@ -572,6 +591,28 @@ mod tests {
             );
 
             nlmsg_free(msg);
+        }
+    }
+
+    #[test]
+    fn append_pad_is_an_alignment_not_extra_bytes() {
+        unsafe {
+            // a 12-byte rtnetlink header appended with NLMSG_ALIGNTO, as
+            // hostapd does for struct ndmsg, must leave attributes at 16 + 12
+            for (pad, grown) in [(0usize, 12u32), (1, 12), (4, 12), (8, 16)] {
+                let msg = nlmsg_alloc_simple(28, 0);
+                assert!(!msg.is_null());
+                let body = [0xabu8; 12];
+                assert_eq!(
+                    nlmsg_append(msg, body.as_ptr() as *const c_void, body.len(), pad),
+                    0
+                );
+                assert_eq!((*nlmsg_hdr(msg)).nlmsg_len, NLMSG_HDRLEN as u32 + grown);
+                let p = nlmsg_reserve(msg, 3, pad);
+                assert!(!p.is_null());
+                assert_eq!((*nlmsg_hdr(msg)).nlmsg_len % 4, 0);
+                nlmsg_free(msg);
+            }
         }
     }
 

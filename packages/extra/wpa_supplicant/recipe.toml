@@ -1,47 +1,47 @@
 [package]
 name = "wpa_supplicant"
-version = "2.11-r2"
+version = "2.12.2"
 license = "BSD-3-Clause"
 description = "WPA/WPA2/WPA3 supplicant for wireless network authentication"
 
 [source]
-url = "https://w1.fi/releases/wpa_supplicant-2.11.tar.gz"
-sha256 = "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a"
+url = "https://w1.fi/releases/wpa_supplicant-2.12.2.tar.gz"
+sha256 = "69355cba5418b1beefbb0ab1dee8516ad863b19abab942b22535b6cd113012c5"
 
 [build]
 system = "custom"
+# 2.12.2 fixes w1.fi advisories 2026-1 (multi-link element parsing in scan
+# results) and 2026-2 (CVE-2026-78807, PMKSA cache entry used for another
+# network), and the EAP-TTLS, beacon report, OCSP and configuration-write
+# fixes of 2.12.1 and 2.12.2.
+#
+# CONFIG_SAE gives the WPA3-Personal (SAE) support the description
+# promises. OWE, DPP, mesh and IEEE 802.11be stay off. SAE-EXT-KEY is
+# compiled with SAE but is used only when a network block asks for it
+# (key_mgmt=SAE-EXT-KEY); the jonerix defaults never do.
+#
 # wpa_supplicant's Makefile relies on two things jmake mishandles:
 #
-#   1. `-I$(abspath ../src)` / `-I$(abspath ../src/utils)` on
-#      Makefile:50-51. Even when abspath returns the right answer
-#      (verified via `grep -n '^CFLAGS' wpa_supplicant/Makefile`
-#      in CI run 24676141487 which showed concrete absolute paths
-#      after pre-substitution), the compile still errored with
-#      `includes.h file not found` — so the bug is deeper than
-#      abspath. We still pre-substitute so the Makefile is
-#      self-documenting with concrete paths.
+#   1. `-I$(abspath ../src)` / `-I$(abspath ../src/utils)`: pre-substitute
+#      them with absolute paths so the Makefile is self-documenting.
 #
-#   2. `CFLAGS += …` inside the Makefile. Both `CFLAGS += $(EXTRA_CFLAGS)`
-#      (line 49) AND the `-I$(abspath …)` additions silently drop on
-#      the floor under jmake when CFLAGS is set via the environment
-#      (jpkg's Rust build sandbox always sets CFLAGS). We sidestep by writing
-#      the -I paths directly into CFLAGS in the build shell, so jmake
-#      sees them already when it reads the environment. V=1 is left on
-#      so future regressions surface with a concrete CC command line.
+#   2. `CFLAGS += ...` inside the Makefile is dropped under jmake when
+#      CFLAGS comes from the environment (jpkg always sets it). The -I
+#      paths therefore go straight into CFLAGS in the build shell. V=1
+#      prints each compiler command line.
 #
-# CONFIG_LIBNL32=y + LIBNL_INC=/include bypasses the pkg-config probe
-# in src/drivers/drivers.mak so jmake does not need a pkg-config
-# binary.
+# CONFIG_LIBNL32=y + LIBNL_INC=/include bypasses the pkg-config probe in
+# src/drivers/drivers.mak; nloxide 1.2.4 provides the libnl API, including
+# nlmsg_get, which 2.12 calls. -z relro -z now gives full RELRO.
 configure = """ROOT=$(pwd)
 cd wpa_supplicant
 cat > .config << 'CONF'
 CONFIG_DRIVER_NL80211=y
 CONFIG_DRIVER_WEXT=y
 CONFIG_DRIVER_NONE=y
-CONFIG_IEEE80211W=y
-CONFIG_IEEE80211N=y
 CONFIG_IEEE80211AC=y
 CONFIG_IEEE80211AX=y
+CONFIG_SAE=y
 CONFIG_TLS=openssl
 CONFIG_EAP_MD5=y
 CONFIG_EAP_TLS=y
@@ -52,23 +52,26 @@ CONFIG_PKCS12=y
 CONFIG_WPS=y
 CONFIG_CTRL_IFACE=y
 CONF
-cd ..
-sed -i 's#-I$(abspath ../src)#-I'"$ROOT"'/src#g' wpa_supplicant/Makefile
-sed -i 's#-I$(abspath ../src/utils)#-I'"$ROOT"'/src/utils#g' wpa_supplicant/Makefile"""
+sed -e 's#-I$(abspath ../src)#-I'"$ROOT"'/src#g' -e 's#-I$(abspath ../src/utils)#-I'"$ROOT"'/src/utils#g' Makefile > Makefile.jonerix
+mv Makefile.jonerix Makefile
+grep -n "^CFLAGS += -I$ROOT/src" Makefile"""
 build = """ROOT=$(pwd)
 CFLAGS="${CFLAGS:-} -I$ROOT/src -I$ROOT/src/utils -I/include" \
     jmake V=1 -C wpa_supplicant \
         CC=clang \
-        LDFLAGS="--rtlib=compiler-rt -fuse-ld=lld" \
+        LDFLAGS="-Wl,-z,relro,-z,now --rtlib=compiler-rt -fuse-ld=lld" \
         CONFIG_LIBNL32=y \
         LIBNL_INC=/include \
         -j$(nproc)"""
-install = """mkdir -p $DESTDIR/bin $DESTDIR/etc/wpa_supplicant
+install = """set -e
+mkdir -p $DESTDIR/bin $DESTDIR/etc/wpa_supplicant
 install -m 755 wpa_supplicant/wpa_supplicant $DESTDIR/bin/wpa_supplicant
 install -m 755 wpa_supplicant/wpa_cli $DESTDIR/bin/wpa_cli
 install -m 755 wpa_supplicant/wpa_passphrase $DESTDIR/bin/wpa_passphrase
 llvm-strip --strip-all $DESTDIR/bin/wpa_supplicant $DESTDIR/bin/wpa_cli $DESTDIR/bin/wpa_passphrase 2>/dev/null || true"""
 
+# readelf -d: libnl-3.so and libnl-genl-3.so (nloxide), libssl.so.60 and
+# libcrypto.so.57 (libressl 4.4.1), libc.so (musl).
 [depends]
-runtime = ["musl", "libressl", "nloxide"]
-build = ["clang", "jmake", "jonerix-headers", "libressl", "nloxide"]
+runtime = ["musl", "libressl-libs", "libressl", "nloxide"]
+build = ["clang", "jmake", "jonerix-headers", "libressl-libs", "libressl", "nloxide"]

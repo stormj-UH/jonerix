@@ -95,12 +95,12 @@ pub unsafe extern "C" fn genlmsg_attrlen(ghdr: *const GenlMsgHdr, hdrlen: c_int)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn genlmsg_valid_hdr(hdr: *const NlMsgHdr, hdrlen: c_int) -> bool {
+pub unsafe extern "C" fn genlmsg_valid_hdr(hdr: *const NlMsgHdr, hdrlen: c_int) -> c_int {
     if hdr.is_null() || hdrlen < 0 {
-        return false;
+        return 0;
     }
     let dlen = nlmsg_datalen(hdr);
-    dlen >= (GENL_HDRLEN + nlmsg_align(hdrlen as usize)) as i32
+    (dlen >= (GENL_HDRLEN + nlmsg_align(hdrlen as usize)) as i32) as c_int
 }
 
 #[no_mangle]
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn genlmsg_parse(
     maxtype: c_int,
     policy: *const c_void,
 ) -> c_int {
-    if !genlmsg_valid_hdr(hdr, hdrlen) {
+    if genlmsg_valid_hdr(hdr, hdrlen) == 0 {
         return -(NLE_INVAL);
     }
     let ghdr = genlmsg_hdr(hdr);
@@ -138,7 +138,7 @@ pub unsafe extern "C" fn genlmsg_put(
         return ptr::null_mut();
     }
     let payload = GENL_HDRLEN + nlmsg_align(hdrlen as usize);
-    let hdr = crate::message::nlmsg_put(msg, pid, seq, family, payload as c_int, flags as u16);
+    let hdr = crate::message::nlmsg_put(msg, pid, seq, family, payload as c_int, flags);
     if hdr.is_null() {
         return ptr::null_mut();
     }
@@ -323,7 +323,7 @@ unsafe extern "C" fn resolve_grp_valid_cb(msg: *mut NlMsg, arg: *mut c_void) -> 
     let groups_len = nla_len(mcast_attr);
     let mut pos = groups_data;
     let mut rem = groups_len;
-    while nla_ok(pos, rem) {
+    while nla_ok(pos, rem) != 0 {
         let mut gtb: [*mut NlAttr; 3] = [ptr::null_mut(); 3];
         nla_parse(
             gtb.as_mut_ptr(),
@@ -494,7 +494,7 @@ unsafe extern "C" fn cache_fill_valid_cb(msg: *mut NlMsg, arg: *mut c_void) -> c
         let gl = nla_len(mg_a);
         let mut pos = gd;
         let mut rem = gl;
-        while nla_ok(pos, rem) {
+        while nla_ok(pos, rem) != 0 {
             let mut gtb: [*mut NlAttr; 3] = [ptr::null_mut(); 3];
             nla_parse(
                 gtb.as_mut_ptr(),
@@ -624,12 +624,12 @@ pub unsafe extern "C" fn nl_cache_free(cache: *mut GenlCache) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn genl_ctrl_search(cache: *mut GenlCache, id: u16) -> *mut GenlFamily {
+pub unsafe extern "C" fn genl_ctrl_search(cache: *mut GenlCache, id: c_int) -> *mut GenlFamily {
     if cache.is_null() {
         return ptr::null_mut();
     }
     for f in &(*cache).entries {
-        if f.id == id {
+        if c_int::from(f.id) == id {
             return Box::into_raw(Box::new(f.clone()));
         }
     }
@@ -881,7 +881,7 @@ mod tests {
             let msg = nlmsg_alloc_simple(GENL_ID_CTRL as c_int, NLM_F_REQUEST as c_int);
             assert!(!msg.is_null());
             let hdr = nlmsg_hdr(msg);
-            assert!(!genlmsg_valid_hdr(hdr, -1));
+            assert_eq!(genlmsg_valid_hdr(hdr, -1), 0);
             assert_eq!(
                 genlmsg_parse(hdr, -1, ptr::null_mut(), 0, ptr::null()),
                 -(NLE_INVAL)

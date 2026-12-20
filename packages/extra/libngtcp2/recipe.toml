@@ -1,16 +1,27 @@
 [package]
 name = "libngtcp2"
-version = "1.18.0-r1"
+version = "1.26.0"
 license = "MIT"
-description = "QUIC C library (ngtcp2) — implements RFC 9000 / 9001"
-# QUIC transport layer. With --with-libressl, ngtcp2's libressl crypto
-# binding is built so curl can negotiate QUIC over LibreSSL when
-# CURL_USE_NGTCP2=ON is enabled. libnghttp3 is the HTTP/3 framing partner
-# (separate package).
+description = "QUIC C library (ngtcp2, RFC 9000/9001) with its LibreSSL crypto helper; no jonerix package uses it (curl is built without HTTP/3)"
+# Ships libngtcp2.so.16 and libngtcp2_crypto_libressl.so.0, the TLS
+# binding for LibreSSL. Library only; the upstream programs are not built.
+# jonerix's curl is built without HTTP/3, so nothing in the distribution
+# links these libraries today: they are here for software users build
+# themselves, together with libnghttp3.
+#
+# 1.22.1 fixed CVE-2026-40170 (GHSA-f523-465f-8c8f, stack buffer overflow
+# when qlog records large peer transport parameters); 1.23.0 to 1.26.0
+# add QUIC hardening (CRYPTO offset bound, token length limit, ACK and
+# packet-number validation, secrets cleared after use).
+#
+# ngtcp2 has no --with-libressl switch: --with-openssl finds LibreSSL
+# through pkg-config and builds the libressl helper when
+# LIBRESSL_VERSION_NUMBER is defined. The install step fails if that
+# helper is missing.
 
 [source]
-url = "https://github.com/ngtcp2/ngtcp2/releases/download/v1.18.0/ngtcp2-1.18.0.tar.xz"
-sha256 = "aac91fbcb8af77216862cc1bf6e9ddcabfe42b4c373a438b7b1d36b763a4ac5f"
+url = "https://github.com/ngtcp2/ngtcp2/releases/download/v1.26.0/ngtcp2-1.26.0.tar.xz"
+sha256 = "7804aa0fa1c39942ba322a90805824c37231f7675b08d0c3cc4332858a7b085e"
 
 [build]
 system = "autoconf"
@@ -22,8 +33,10 @@ configure = """./configure \
     --enable-lib-only \
     --enable-shared \
     --disable-static \
-    --with-libressl \
-    --without-cunit \
+    --with-openssl \
+    --without-jemalloc \
+    --without-libev \
+    --without-libnghttp3 \
     CC=clang \
     CXX=clang++ \
     CFLAGS="-Os -fomit-frame-pointer --rtlib=compiler-rt --unwindlib=libunwind" \
@@ -35,12 +48,11 @@ install = """set -e
 make install DESTDIR=$DESTDIR
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
+[ -e "$DESTDIR/lib/libngtcp2_crypto_libressl.so.0" ] || { echo "libngtcp2: libngtcp2_crypto_libressl was not built" >&2; exit 1; }
 find $DESTDIR/lib -name '*.so*' -type f -exec llvm-strip --strip-unneeded {} \; 2>/dev/null || true
 rm -rf $DESTDIR/share/man $DESTDIR/share/doc
 """
 
 [depends]
-# ngtcp2 links against the libressl crypto provider for the
-# libngtcp2_crypto_quictls.so backend; that's what curl needs.
-runtime = ["musl", "libressl"]
-build = ["clang", "make", "pkgconf", "libressl"]
+runtime = ["musl", "libressl-libs", "libressl"]
+build = ["clang", "make", "pkgconf", "libressl-libs", "libressl"]

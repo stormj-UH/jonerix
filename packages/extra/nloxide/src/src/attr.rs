@@ -27,6 +27,19 @@ const NLA_STRING: u16 = 5;
 const NLA_FLAG: u16 = 6;
 const NLA_MSECS: u16 = 7;
 const NLA_NESTED: u16 = 8;
+const NLA_NESTED_ARRAY: u16 = 9;
+const NLA_NUL_STRING: u16 = 10;
+const NLA_BINARY: u16 = 11;
+const NLA_S8: u16 = 12;
+const NLA_S16: u16 = 13;
+const NLA_S32: u16 = 14;
+const NLA_S64: u16 = 15;
+const NLA_BITFIELD32: u16 = 16;
+const NLA_REJECT: u16 = 17;
+const NLA_BE16: u16 = 18;
+const NLA_BE32: u16 = 19;
+const NLA_SINT: u16 = 20;
+const NLA_UINT: u16 = 21;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct AttrView {
@@ -105,49 +118,77 @@ fn validate_attr_view(
         .get(attr.payload_offset..attr.payload_offset + attr.payload_len)
         .ok_or(-(crate::error::NLE_INVAL))?;
 
+    // minlen is a minimum for every type; the type's own size is a
+    // minimum too, so a kernel that sends a wider value than the policy
+    // names does not fail the whole parse.
     if pol.minlen != 0 && payload.len() < pol.minlen as usize {
         return Err(-(crate::error::NLE_ATTRSIZE));
     }
-    if pol.maxlen != 0 && payload.len() > pol.maxlen as usize {
+    let min = policy_type_min_len(pol.type_).ok_or(-(crate::error::NLE_RANGE))?;
+    if payload.len() < min {
         return Err(-(crate::error::NLE_ATTRSIZE));
     }
 
     match pol.type_ {
-        NLA_UNSPEC => Ok(()),
-        NLA_U8 => validate_exact_payload(payload.len(), core::mem::size_of::<u8>()),
-        NLA_U16 => validate_exact_payload(payload.len(), core::mem::size_of::<u16>()),
-        NLA_U32 => validate_exact_payload(payload.len(), core::mem::size_of::<u32>()),
-        NLA_U64 | NLA_MSECS => validate_exact_payload(payload.len(), core::mem::size_of::<u64>()),
-        NLA_STRING => validate_string_payload(payload),
-        NLA_FLAG => validate_exact_payload(payload.len(), 0),
-        NLA_NESTED => {
+        NLA_STRING => validate_string_payload(payload, pol.maxlen),
+        NLA_NUL_STRING => validate_nul_string_payload(payload, pol.maxlen),
+        NLA_NESTED | NLA_NESTED_ARRAY => {
+            check_maxlen(payload.len(), pol.maxlen)?;
             if !payload.is_empty() && payload.len() < NLA_HDRLEN {
                 Err(-(crate::error::NLE_ATTRSIZE))
             } else {
                 Ok(())
             }
         }
-        _ => Err(-(crate::error::NLE_RANGE)),
+        NLA_REJECT => Err(-(crate::error::NLE_INVAL)),
+        _ => check_maxlen(payload.len(), pol.maxlen),
     }
 }
 
-fn validate_exact_payload(payload_len: usize, expected: usize) -> Result<(), c_int> {
-    if payload_len == expected {
-        Ok(())
-    } else {
+/// Smallest payload each policy type accepts; None for an unknown type.
+fn policy_type_min_len(type_: u16) -> Option<usize> {
+    match type_ {
+        NLA_UNSPEC | NLA_FLAG | NLA_NESTED | NLA_NESTED_ARRAY | NLA_BINARY | NLA_REJECT => Some(0),
+        NLA_STRING | NLA_NUL_STRING => Some(1),
+        NLA_U8 | NLA_S8 => Some(1),
+        NLA_U16 | NLA_S16 | NLA_BE16 => Some(2),
+        NLA_U32 | NLA_S32 | NLA_BE32 | NLA_SINT | NLA_UINT => Some(4),
+        NLA_U64 | NLA_S64 | NLA_MSECS | NLA_BITFIELD32 => Some(8),
+        _ => None,
+    }
+}
+
+fn check_maxlen(len: usize, maxlen: u16) -> Result<(), c_int> {
+    if maxlen != 0 && len > maxlen as usize {
         Err(-(crate::error::NLE_ATTRSIZE))
+    } else {
+        Ok(())
     }
 }
 
-fn validate_string_payload(payload: &[u8]) -> Result<(), c_int> {
+// NLA_STRING: a NUL must be present; maxlen bounds the length without a
+// trailing NUL.
+fn validate_string_payload(payload: &[u8], maxlen: u16) -> Result<(), c_int> {
     if payload.is_empty() {
         return Err(-(crate::error::NLE_ATTRSIZE));
     }
-    if payload.contains(&0) {
-        Ok(())
-    } else {
-        Err(-(crate::error::NLE_INVAL))
+    if !payload.contains(&0) {
+        return Err(-(crate::error::NLE_INVAL));
     }
+    let len = if payload.last() == Some(&0) {
+        payload.len() - 1
+    } else {
+        payload.len()
+    };
+    check_maxlen(len, maxlen)
+}
+
+// NLA_NUL_STRING: NUL-terminated; maxlen bounds the string before the NUL.
+fn validate_nul_string_payload(payload: &[u8], maxlen: u16) -> Result<(), c_int> {
+    let Some(nul) = payload.iter().position(|b| *b == 0) else {
+        return Err(-(crate::error::NLE_INVAL));
+    };
+    check_maxlen(nul, maxlen)
 }
 
 fn parse_attrs_bytes(
@@ -282,12 +323,12 @@ pub unsafe extern "C" fn nla_len(attr: *const NlAttr) -> c_int {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nla_ok(attr: *const NlAttr, remaining: c_int) -> bool {
+pub unsafe extern "C" fn nla_ok(attr: *const NlAttr, remaining: c_int) -> c_int {
     if attr.is_null() || remaining < NLA_HDRLEN as i32 {
-        return false;
+        return 0;
     }
     let len = (*attr).nla_len as i32;
-    len >= NLA_HDRLEN as i32 && len <= remaining
+    (len >= NLA_HDRLEN as i32 && len <= remaining) as c_int
 }
 
 #[no_mangle]
@@ -301,11 +342,11 @@ pub unsafe extern "C" fn nla_next(attr: *const NlAttr, remaining: *mut c_int) ->
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nla_is_nested(attr: *const NlAttr) -> bool {
+pub unsafe extern "C" fn nla_is_nested(attr: *const NlAttr) -> c_int {
     if attr.is_null() {
-        return false;
+        return 0;
     }
-    (*attr).nla_type & NLA_F_NESTED != 0
+    ((*attr).nla_type & NLA_F_NESTED != 0) as c_int
 }
 
 // ---- attribute parsing ----
@@ -567,8 +608,8 @@ pub unsafe extern "C" fn nla_put_flag(msg: *mut NlMsg, attrtype: c_int) -> c_int
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nla_get_flag(attr: *const NlAttr) -> bool {
-    !attr.is_null()
+pub unsafe extern "C" fn nla_get_flag(attr: *const NlAttr) -> c_int {
+    (!attr.is_null()) as c_int
 }
 
 #[no_mangle]
@@ -808,6 +849,132 @@ mod tests {
             );
             nlmsg_free(msg);
         }
+    }
+
+    fn policy(type_: u16, minlen: u16, maxlen: u16) -> NlaPolicy {
+        NlaPolicy {
+            type_,
+            minlen,
+            maxlen,
+        }
+    }
+
+    #[test]
+    fn signed_binary_and_nul_string_policy_types_are_accepted() {
+        let mut buf = Vec::new();
+        push_attr(&mut buf, 1, &[0xf6]); // NLA_S8 (-10)
+        push_attr(&mut buf, 2, &(-3i16).to_ne_bytes()); // NLA_S16
+        push_attr(&mut buf, 3, &(-70i32).to_ne_bytes()); // NLA_S32
+        push_attr(&mut buf, 4, &(-1i64).to_ne_bytes()); // NLA_S64
+        push_attr(&mut buf, 5, &[1, 2, 3, 4, 5]); // NLA_BINARY
+        push_attr(&mut buf, 6, b"wlan0\0"); // NLA_NUL_STRING
+
+        let mut pol = [NlaPolicy::default(); 7];
+        pol[1] = policy(NLA_S8, 0, 0);
+        pol[2] = policy(NLA_S16, 0, 0);
+        pol[3] = policy(NLA_S32, 0, 0);
+        pol[4] = policy(NLA_S64, 0, 0);
+        pol[5] = policy(NLA_BINARY, 0, 8);
+        pol[6] = policy(NLA_NUL_STRING, 0, 5);
+        let attrs = parse_attrs_bytes(&buf, 6, Some(&pol)).unwrap();
+        assert_eq!(attrs.len(), 6);
+
+        // maxlen of NLA_BINARY and NLA_NUL_STRING is still enforced
+        pol[5] = policy(NLA_BINARY, 0, 4);
+        assert_eq!(
+            parse_attrs_bytes(&buf, 6, Some(&pol)),
+            Err(-(crate::error::NLE_ATTRSIZE))
+        );
+        pol[5] = policy(NLA_BINARY, 0, 0);
+        pol[6] = policy(NLA_NUL_STRING, 0, 4);
+        assert_eq!(
+            parse_attrs_bytes(&buf, 6, Some(&pol)),
+            Err(-(crate::error::NLE_ATTRSIZE))
+        );
+        // NLA_NUL_STRING needs its NUL
+        let mut unterminated = Vec::new();
+        push_attr(&mut unterminated, 1, b"abcd");
+        let nul_only = [NlaPolicy::default(), policy(NLA_NUL_STRING, 0, 0)];
+        assert_eq!(
+            parse_attrs_bytes(&unterminated, 1, Some(&nul_only)),
+            Err(-(crate::error::NLE_INVAL))
+        );
+    }
+
+    #[test]
+    fn integer_policy_sizes_are_minimums() {
+        // a u32 where the policy names u8/u16, and a u64 where it names u32
+        let mut buf = Vec::new();
+        push_attr(&mut buf, 1, &7u32.to_ne_bytes());
+        push_attr(&mut buf, 2, &7u32.to_ne_bytes());
+        push_attr(&mut buf, 3, &7u64.to_ne_bytes());
+        push_attr(&mut buf, 4, &[0, 0, 0, 0]); // flag with a payload
+        let mut pol = [NlaPolicy::default(); 5];
+        pol[1] = policy(NLA_U8, 0, 0);
+        pol[2] = policy(NLA_U16, 0, 0);
+        pol[3] = policy(NLA_U32, 0, 0);
+        pol[4] = policy(NLA_FLAG, 0, 0);
+        assert_eq!(parse_attrs_bytes(&buf, 4, Some(&pol)).unwrap().len(), 4);
+
+        // too short is still an error
+        let mut short = Vec::new();
+        push_attr(&mut short, 1, &[1, 2]);
+        let u32_only = [NlaPolicy::default(), policy(NLA_U32, 0, 0)];
+        assert_eq!(
+            parse_attrs_bytes(&short, 1, Some(&u32_only)),
+            Err(-(crate::error::NLE_ATTRSIZE))
+        );
+        // so is a payload under minlen
+        let min6 = [NlaPolicy::default(), policy(NLA_BINARY, 6, 0)];
+        assert_eq!(
+            parse_attrs_bytes(&short, 1, Some(&min6)),
+            Err(-(crate::error::NLE_ATTRSIZE))
+        );
+    }
+
+    #[test]
+    fn later_kernel_policy_types_are_understood() {
+        let mut buf = Vec::new();
+        push_attr(&mut buf, 1, &[0; 8]); // NLA_BITFIELD32
+        push_attr(&mut buf, 2, &[0, 1]); // NLA_BE16
+        push_attr(&mut buf, 3, &[0, 0, 0, 1]); // NLA_BE32
+        push_attr(&mut buf, 4, &5i32.to_ne_bytes()); // NLA_SINT
+        push_attr(&mut buf, 5, &5u64.to_ne_bytes()); // NLA_UINT
+        push_attr(&mut buf, 6, &[]); // NLA_NESTED_ARRAY, empty
+        let mut pol = [NlaPolicy::default(); 7];
+        pol[1] = policy(NLA_BITFIELD32, 0, 0);
+        pol[2] = policy(NLA_BE16, 0, 0);
+        pol[3] = policy(NLA_BE32, 0, 0);
+        pol[4] = policy(NLA_SINT, 0, 0);
+        pol[5] = policy(NLA_UINT, 0, 0);
+        pol[6] = policy(NLA_NESTED_ARRAY, 0, 0);
+        assert_eq!(parse_attrs_bytes(&buf, 6, Some(&pol)).unwrap().len(), 6);
+
+        // NLA_REJECT refuses the attribute; unknown policy types stay errors
+        pol[6] = policy(NLA_REJECT, 0, 0);
+        assert_eq!(
+            parse_attrs_bytes(&buf, 6, Some(&pol)),
+            Err(-(crate::error::NLE_INVAL))
+        );
+        pol[6] = policy(NLA_UINT + 1, 0, 0);
+        assert_eq!(
+            parse_attrs_bytes(&buf, 6, Some(&pol)),
+            Err(-(crate::error::NLE_RANGE))
+        );
+    }
+
+    #[test]
+    fn string_maxlen_does_not_count_the_terminating_nul() {
+        let mut buf = Vec::new();
+        push_attr(&mut buf, 1, b"abc\0");
+        let mut pol = [NlaPolicy::default(); 2];
+        pol[1] = policy(NLA_STRING, 0, 3);
+        assert!(parse_attrs_bytes(&buf, 1, Some(&pol)).is_ok());
+        pol[1] = policy(NLA_STRING, 0, 2);
+        assert_eq!(
+            parse_attrs_bytes(&buf, 1, Some(&pol)),
+            Err(-(crate::error::NLE_ATTRSIZE))
+        );
     }
 
     #[test]

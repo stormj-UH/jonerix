@@ -10,11 +10,23 @@ NAMES = ("musl zlib toybox ca-certificates libressl-libs libressl libnghttp2 "
          "libcurl curl rust rustdoc rustfmt jonerix-keys jpkg").split()
 
 
-def check(directory):
+CONSUMERS = ("nloxide libngtcp2 hostapd wpa_supplicant openntpd unbound nginx "
+             "sudo libarchive valkey python3 ruby erlang").split()
+BATCHES = {"toolchain": NAMES, "tls-consumers": CONSUMERS, "tls-retire": ["libressl"]}
+
+
+def check(directory, batch="toolchain"):
     pins = dict(re.findall(r"^require_package_version (\S+) (\S+)$",
                            (HERE / "check-builder-toolchain.sh").read_text(), re.M))
+    names = BATCHES[batch]
+    if batch != "toolchain":
+        for name in names:
+            recipe, = (HERE.parent / "packages").glob(f"*/{name}/recipe.toml")
+            pins[name] = re.search(r'^version = "([^"]+)"', recipe.read_text(), re.M)[1]
+        if batch == "tls-retire" and pins["libressl"] == "4.4.1":
+            raise ValueError("the compatibility recipe is still active")
     expected = {f"{name}-{pins[name]}-{arch}.jpkg": (name, pins[name], arch)
-                for name in NAMES for arch in ("x86_64", "aarch64")}
+                for name in names for arch in ("x86_64", "aarch64")}
     found = {p.name for p in directory.iterdir()}
     if found != expected.keys():
         raise ValueError(f"missing {sorted(expected.keys() - found)}, unexpected {sorted(found - expected.keys())}")
@@ -38,5 +50,5 @@ def check(directory):
 
 
 if __name__ == "__main__":
-    for asset in check(Path(sys.argv[1])):
+    for asset in check(Path(sys.argv[1]), *sys.argv[2:]):
         print(asset)

@@ -1,9 +1,16 @@
 [package]
 name = "openntpd"
-version = "7.9p1-r1"
+version = "7.9p1-r2"
 license = "ISC"
 description = "OpenBSD NTP daemon — lightweight, secure time synchronization"
 
+# r2: rebuilt against LibreSSL 4.4.1 (libtls.so.33, libssl.so.60,
+# libcrypto.so.57), the libraries of the HTTPS constraint code; an ntpd
+# built against 4.0.0 needs libtls.so.31 and stops starting once that is
+# gone. configure turns HTTPS constraints on only when it finds libtls, so
+# libressl is now a build dependency and the build fails if ntpd does not
+# link libtls.
+#
 # r1: the no-shadow fallback in post_install appended the _ntp group and
 # user with printf and a doubled backslash, which reaches the shell as two
 # characters: a literal backslash-n and no line terminator. The published
@@ -74,7 +81,12 @@ if grep -q adjtimex ntpd_adjtime.body; then echo 'openntpd: ntpd_adjtime() uses 
 if grep -q 'adjtimex returned' src/ntpd; then echo 'openntpd: binary still has the 6.8p1 adjtimex slew' >&2; exit 1; fi
 # 7.9p1 derives the drift file and control socket from these dirs.
 grep -q '/var/db/ntpd.drift' src/ntpd
-grep -q '/run/ntpd.sock' src/ntpd"""
+grep -q '/run/ntpd.sock' src/ntpd
+# HTTPS constraints (constraint/constraints lines) are compiled in.
+if ! readelf -d src/ntpd | grep NEEDED | grep -q 'libtls[.]so'; then
+    echo 'openntpd: ntpd does not link libtls; HTTPS constraints are missing' >&2
+    exit 1
+fi"""
 install = """set -e
 DESTDIR=$DESTDIR jmake install
 # Merged-usr flatten: autoconf honors --sbindir=/bin but hand-
@@ -265,7 +277,8 @@ rm -f /etc/runlevels/default/ntpd
 exit 0"""
 
 [depends]
-runtime = ["musl", "libressl"]
+runtime = ["musl", "libressl-libs", "libressl"]
 # onetrueawk: 7.9p1's configure/config.status (newer autoconf/libtool)
 # need awk; 6.8p1's did not.
-build = ["clang", "jmake", "exproxide", "onetrueawk"]
+# libressl: libtls for HTTPS constraints.
+build = ["clang", "jmake", "exproxide", "onetrueawk", "libressl-libs", "libressl"]

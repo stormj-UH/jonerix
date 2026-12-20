@@ -1,0 +1,25 @@
+From 09891aa1c512215547c5ec5eafa896c486fdb171 Mon Sep 17 00:00:00 2001
+From: Laurenz Kruty <oss@proofnet.de>
+Date: Fri, 11 Dec 2026 15:44:40 +0000
+Subject: RSN: Clear EAPOL-Key hash algorithm when removing the PTK
+
+Upstream commit 09891aa1c512215547c5ec5eafa896c486fdb171
+https://w1.fi/cgit/hostap/commit/?id=09891aa1c512215547c5ec5eafa896c486fdb171
+
+CVE-2026-151535, part 2 of 2. wpa_auth_sm_event() clears sm->hash_alg
+together with the PTK, so a STA that associates again gets a Key MIC
+length derived from its new PMK instead of the previous association.
+Applies to 2.12.2 unchanged (offset -4 lines).
+
+Signed-off-by: Laurenz Kruty <oss@proofnet.de>
+---
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -2627,6 +2627,7 @@
+ 	if (remove_ptk) {
+ 		sm->PTK_valid = false;
+ 		os_memset(&sm->PTK, 0, sizeof(sm->PTK));
++		sm->hash_alg = RSN_HASH_NOT_SPECIFIED;
+ 
+ 		if (event != WPA_REAUTH_EAPOL)
+ 			wpa_remove_ptk(sm);

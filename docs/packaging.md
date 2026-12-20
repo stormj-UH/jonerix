@@ -559,8 +559,12 @@ missing dependencies first and upgrades the split LibreSSL provider last.
 This keeps Toybox usable for install hooks even on a host upgrading
 directly from the old repository to the final revision.
 
-Before removing the compatibility block, rebuild all consumers and run
-the following against a verified, uncompressed INDEX and both pools.
+Dispatch Publish packages with `package=tls-consumers` and `arch=all`.
+It builds nloxide and the twelve remaining consumers from source, tests
+them on both architectures in clean roots without the old libraries, and
+scans the proposed combined index before uploading any packages. Once
+published, verify the signed rolling INDEX again and run the following
+against its uncompressed contents and both complete package pools.
 
 ```sh
 python3 scripts/check-libressl-transition.py INDEX aarch64-pool x86_64-pool

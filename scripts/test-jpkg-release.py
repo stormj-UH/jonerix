@@ -67,15 +67,8 @@ class Packaging(unittest.TestCase):
             self.assertEqual([item for item in order if item in chain], chain)
 
     def test_transition_recipes(self):
-        # These exact, unchanged recipes predate the ABI split. A new
-        # version of any consumer must declare its own 4.4 dependency.
-        legacy = {
-            "python3": "3.14.5-r2", "libarchive": "3.8.6-r5", "dropbear": "2026.94",
-            "openntpd": "7.9p1-r1", "sudo": "1.9.17p2-r4", "unbound": "1.22.0-r5",
-            "hostapd": "2.11-r1", "valkey": "9.0.4", "erlang": "29.0", "nginx": "1.28.3-r3",
-            "wpa_supplicant": "2.11-r2", "libevent": "2.1.12-stable",
-            "libngtcp2": "1.18.0-r1", "ruby": "3.4.3-r1",
-        }
+        # These two recipes declare LibreSSL but have no old ELF dependency.
+        legacy = {"dropbear": "2026.94", "libevent": "2.1.12-stable"}
         for recipe in (ROOT / "packages").glob("*/*/recipe.toml"):
             text = recipe.read_text()
             version = re.search(r'^version = "([^"]+)"', text, re.M)
@@ -269,6 +262,32 @@ rustc() {{
             path.unlink()
             with self.assertRaisesRegex(ValueError, "missing"):
                 check(pool)
+
+    def test_libressl_batches(self):
+        batch = runpy.run_path(str(HERE / "check-toolchain-batch.py"))
+        consumers = batch["CONSUMERS"]
+        missing = runpy.run_path(str(HERE / "check-image-index.py"))["missing_consumers"]
+        self.assertEqual(13, len(set(consumers)))
+        index = {}
+        for name in consumers:
+            recipe, = (ROOT / "packages").glob(f"*/{name}/recipe.toml")
+            text = recipe.read_text()
+            version = re.search(r'^version = "([^"]+)"', text, re.M)[1]
+            deps = tomllib.loads(text.rsplit("[depends]", 1)[1])["runtime"]
+            for arch in ("x86_64", "aarch64"):
+                index[f"{name}-{arch}"] = dict(version=version, arch=arch, depends=deps)
+        self.assertFalse(list(missing(index)))
+        for key in index:
+            partial = dict(index)
+            del partial[key]
+            self.assertEqual(1, len(list(missing(partial))))
+        index["ruby-x86_64"]["depends"] = ["libressl"]
+        self.assertEqual(["ruby dependency on libressl-libs for x86_64"], list(missing(index)))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "missing"):
+                batch["check"](Path(tmp), "tls-consumers")
+            with self.assertRaises(ValueError):
+                batch["check"](Path(tmp), "tls-retire")
 
     def test_index_publication_order(self):
         for name in ("regen-tag-index", "package-release-state", "publish-packages"):

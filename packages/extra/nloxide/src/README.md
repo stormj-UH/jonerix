@@ -1,4 +1,4 @@
-# nloxide
+# nloxide  - part of the GNO stack
 
 A clean-room, BSD-2-Clause licensed compatibility layer for the subset of
 `libnl-3` and `libnl-genl-3` used by the `hostapd` and `wpa_supplicant`
@@ -7,10 +7,26 @@ decompilation of the Alpine Linux `libnl3-3.11.0-r0.apk` binary.  No libnl
 source code was consulted at any point.
 
 Built for the **jonerix** Linux distribution, where GPL and LGPL runtimes are
-prohibited.  The `aarch64-jonerix-linux-musl` target builds a static archive for
-linking into jonerix `hostapd` and `wpa_supplicant` builds, with packaging
-responsible for exposing the expected libnl link names.  It is not intended to be
-a general drop-in replacement for arbitrary libnl consumers.
+prohibited.  The crate builds a shared library (`libnloxide.so`, which the
+jonerix package installs as `libnl-3.so.200` with the `libnl-3` and
+`libnl-genl-3` link names) and a static archive.  The C headers that go with it
+are in `include/netlink/`.  It is not intended to be a general drop-in
+replacement for arbitrary libnl consumers.
+
+## Testing
+
+```sh
+cargo test --release --frozen --offline
+cargo build --release --frozen --offline
+cc -Iinclude tests/abi/abi_test.c -Ltarget/release -lnloxide -o target/abi_test
+LD_LIBRARY_PATH=target/release target/abi_test
+```
+
+`src/abi_tests.rs` pins the Rust signature of every exported function to the
+type the header declares, so a `bool` where C reads an `int` does not compile.
+`tests/abi/abi_test.c` is compiled against the headers and calls the library
+the way hostapd and wpa_supplicant do; on x86_64 it calls the int predicates
+with garbage in RAX, which catches a callee that writes only AL.
 
 ---
 
@@ -63,7 +79,7 @@ Every function in this group is fully implemented.
 | `nl_wait_for_ack` | Clone cb, set one-shot ACK handler, loop recvmsgs |
 | `nl_send_sync` | `send_auto` + free msg + `wait_for_ack` |
 | `nl_pickup` / `nl_pickup_keep_syserr` | Receive one reply via parser callback |
-| `nl_has_capability` | Stub, always returns false |
+| `nl_has_capability` | Stub, always returns 0 |
 
 The `nl_recvmsgs_report` dispatch loop handles all five netlink message types:
 `NLMSG_NOOP` → `NL_CB_SKIPPED`, `NLMSG_OVERRUN` → `NL_CB_OVERRUN`,
@@ -104,8 +120,8 @@ stored and dispatched.
 | `nlmsg_attrdata` | Attributes start (after nlmsghdr + hdrlen) |
 | `nlmsg_attrlen` | Attribute region length |
 | `nlmsg_put` | Append nlmsghdr to buffer |
-| `nlmsg_reserve` | Reserve `len` bytes, return pointer |
-| `nlmsg_append` | Append data with optional padding |
+| `nlmsg_reserve` | Reserve `len` bytes rounded up to the `pad` alignment, return pointer |
+| `nlmsg_append` | Append data, length rounded up to the `pad` alignment |
 | `nlmsg_expand` | Grow buffer by at least N bytes |
 | `nlmsg_parse` | Walk attrs, fill `tb[]` pointer array |
 | `nlmsg_find_attr` | Find first attr of given type |
@@ -133,9 +149,9 @@ All primary attribute accessors are implemented:
 | `nla_get_u8/u16/u32/u64` | Typed integer gets |
 | `nla_get_s8/s16/s32/s64` | Signed integer gets |
 | `nla_get_string` | Returns pointer to attr data |
-| `nla_get_flag` | Returns true if attr present |
+| `nla_get_flag` | Returns 1 if attr present, else 0 |
 | `nla_get_msecs` | u64 milliseconds |
-| `nla_parse` | Walk attr list, fill `tb[]` by type |
+| `nla_parse` / `nla_validate` | Walk attr list, fill `tb[]` by type; policy types `NLA_UNSPEC` through `NLA_UINT` (see below) |
 | `nla_parse_nested` | Parse nested attrs from parent attr |
 | `nla_find` | Find first attr of type in list |
 | `nla_ok` / `nla_next` | List iteration |
@@ -146,6 +162,17 @@ All primary attribute accessors are implemented:
 | `nla_memcpy` / `nla_memcmp` / `nla_strcmp` | Attr data comparisons |
 | `nla_is_nested` | NLA_F_NESTED flag check |
 | `nla_copy` | Append copy of another attr |
+
+Attribute policies: every type from `NLA_UNSPEC` to `NLA_UINT` is understood.
+The size of an integer type is a minimum, as is `minlen`, so a kernel that sends
+a wider value than the policy names does not fail the parse.  `NLA_STRING` and
+`NLA_NUL_STRING` need a NUL and `maxlen` bounds the string without it;
+`NLA_BINARY` and the other types honour `maxlen` as a payload limit;
+`NLA_REJECT` refuses the attribute.  An unknown type is `-NLE_RANGE`.
+
+Every function the libnl API documents as returning `int` returns a C `int`
+(`nla_ok`, `nla_get_flag`, `nla_is_nested`, `nlmsg_ok`, `nlmsg_valid_hdr`,
+`genlmsg_valid_hdr`, `nl_has_capability`, the `nl_addr_*` predicates).
 
 ### Generic netlink (`genl.rs`)
 

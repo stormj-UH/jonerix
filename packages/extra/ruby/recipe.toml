@@ -1,12 +1,19 @@
 [package]
 name = "ruby"
-version = "3.4.3-r1"
+version = "3.4.13"
 license = "BSD-2-Clause AND Ruby"
 description = "Ruby programming language interpreter"
+# 3.4.13 brings the regexp and String case-conversion memory-safety fixes
+# of 3.4.12 and 3.4.13 (CVE-2026-132825 and others), CVE-2026-89078,
+# CVE-2026-93577, CVE-2026-110264, and the default/bundled gem CVEs fixed
+# up to 3.4.11 (net-imap, resolv, uri, rexml, zlib, erb). patches/ fixes
+# CVE-2026-54696 in the json 2.9.1 it ships, and takes the main thread's
+# stack size from /proc/self/maps on musl (without it SystemStackError hit
+# after about 90 levels of recursion through a block).
 
 [source]
-url = "https://cache.ruby-lang.org/pub/ruby/3.4/ruby-3.4.3.tar.gz"
-sha256 = "55a4cd1dcbe5ca27cf65e89a935a482c2bb2284832939266551c0ec68b437f46"
+url = "https://cache.ruby-lang.org/pub/ruby/3.4/ruby-3.4.13.tar.gz"
+sha256 = "d0d3bf3dd8c224a3c3b7ecd816a0f1b2cbcf4f87b5afcbdbe91d3fef177f351a"
 
 [build]
 system = "custom"
@@ -18,11 +25,13 @@ set -e
 # Build notes:
 # - YJIT disabled: requires rustc; enable later with --enable-yjit if rust is
 #   a build dep.
-# - --with-bundled-libyaml: libyaml is not yet a standalone jonerix package;
-#   use the copy bundled in Ruby's ext/psych/yaml/.
+# - psych links the system libyaml (Ruby 3.4 bundles no libyaml copy) and
+#   fiddle links the system libffi; both are declared dependencies.
 # - --without-gdbm --without-readline: neither gdbm nor readline/libedit are
-#   jonerix packages yet.  Ruby core is fully functional without them.
-# - --with-openssl-dir=/: LibreSSL 4.0.0 installs headers/libs under /.
+#   jonerix packages.  Ruby core is fully functional without them (irb uses
+#   the pure-Ruby reline).
+# - --without-gmp: GMP is LGPL; never pick it up from the build root.
+# - --with-openssl-dir=/: LibreSSL installs headers/libs under /.
 # - --enable-load-relative: required on musl so extension .so files are found
 #   relative to the ruby binary rather than relying on DT_RPATH/RUNPATH tricks.
 # - --disable-install-doc: skips rdoc/ri generation (large, slow, optional).
@@ -45,9 +54,9 @@ LDFLAGS="" \
   --disable-install-rdoc \
   --disable-dependency-tracking \
   --with-openssl-dir=/ \
-  --with-bundled-libyaml \
   --without-gdbm \
   --without-readline \
+  --without-gmp \
   --without-valgrind \
   --without-dtrace \
   --disable-yjit
@@ -73,5 +82,5 @@ find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || tr
 find "$DESTDIR/lib" -name '*.so*' -type f -exec llvm-strip --strip-unneeded {} \; 2>/dev/null || true"""
 
 [depends]
-runtime = ["musl", "libressl", "zlib"]
-build = ["clang", "jmake", "onetrueawk", "mksh"]
+runtime = ["musl", "libressl-libs", "libressl", "zlib", "libyaml", "libffi"]
+build = ["clang", "jmake", "onetrueawk", "mksh", "libressl-libs", "libressl", "zlib", "libyaml", "libffi"]

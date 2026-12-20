@@ -771,7 +771,7 @@ pub unsafe extern "C" fn nl_recvmsgs_report(sk: *mut NlSock, cb: *mut NlCb) -> c
     let mut remaining = n;
     let mut ret = 0;
 
-    'outer: while crate::message::nlmsg_ok(pos, remaining) {
+    'outer: while crate::message::nlmsg_ok(pos, remaining) != 0 {
         let msg = crate::message::nlmsg_convert(pos);
 
         // MSG_IN callback
@@ -1013,8 +1013,8 @@ pub unsafe extern "C" fn nl_pickup_keep_syserr(
 
 // has_capability stub
 #[no_mangle]
-pub unsafe extern "C" fn nl_has_capability(_cap: c_int) -> bool {
-    false
+pub unsafe extern "C" fn nl_has_capability(_cap: c_int) -> c_int {
+    0
 }
 
 #[cfg(test)]

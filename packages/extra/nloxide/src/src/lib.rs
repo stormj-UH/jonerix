@@ -4,6 +4,7 @@
 
 #![allow(dead_code, non_camel_case_types, clippy::missing_safety_doc)]
 
+mod abi_tests;
 mod attr;
 mod callback;
 mod error;
@@ -52,12 +53,12 @@ pub unsafe extern "C" fn nl_addr_cmp_prefix(_a: *const c_void, _b: *const c_void
     -1
 }
 #[no_mangle]
-pub unsafe extern "C" fn nl_addr_iszero(_a: *const c_void) -> bool {
-    true
+pub unsafe extern "C" fn nl_addr_iszero(_a: *const c_void) -> c_int {
+    1
 }
 #[no_mangle]
-pub unsafe extern "C" fn nl_addr_valid(_a: *const c_void, _b: c_int) -> bool {
-    false
+pub unsafe extern "C" fn nl_addr_valid(_a: *const c_void, _b: c_int) -> c_int {
+    0
 }
 #[no_mangle]
 pub unsafe extern "C" fn nl_addr_guess_family(_a: *const c_void) -> c_int {
@@ -116,8 +117,8 @@ pub unsafe extern "C" fn nl_addr_info(_a: *const c_void, _r: *mut *mut c_void) -
     -1
 }
 #[no_mangle]
-pub unsafe extern "C" fn nl_addr_shared(_a: *const c_void) -> bool {
-    false
+pub unsafe extern "C" fn nl_addr_shared(_a: *const c_void) -> c_int {
+    0
 }
 
 // ---- utility string stubs ----
@@ -162,16 +163,25 @@ pub unsafe extern "C" fn nl_str2ip_proto(_s: *const u8) -> c_int {
     0
 }
 #[no_mangle]
-pub unsafe extern "C" fn nl_cancel_down_bytes(_b: u64, _u: *mut *const u8) -> u64 {
-    _b
+pub unsafe extern "C" fn nl_cancel_down_bytes(b: u64, unit: *mut *const u8) -> f64 {
+    if !unit.is_null() {
+        *unit = c"".as_ptr() as *const u8;
+    }
+    b as f64
 }
 #[no_mangle]
-pub unsafe extern "C" fn nl_cancel_down_bits(_b: u64, _u: *mut *const u8) -> u64 {
-    _b
+pub unsafe extern "C" fn nl_cancel_down_bits(b: u64, unit: *mut *const u8) -> f64 {
+    if !unit.is_null() {
+        *unit = c"".as_ptr() as *const u8;
+    }
+    b as f64
 }
 #[no_mangle]
-pub unsafe extern "C" fn nl_cancel_down_us(_b: u64, _u: *mut *const u8) -> u64 {
-    _b
+pub unsafe extern "C" fn nl_cancel_down_us(b: u32, unit: *mut *const u8) -> f64 {
+    if !unit.is_null() {
+        *unit = c"".as_ptr() as *const u8;
+    }
+    b as f64
 }
 #[no_mangle]
 pub unsafe extern "C" fn nl_size2int(_s: *const u8) -> c_int {

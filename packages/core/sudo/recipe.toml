@@ -1,6 +1,6 @@
 [package]
 name = "sudo"
-version = "1.9.17p2-r4"
+version = "1.9.17p2-r5"
 license = "ISC"
 description = "Privilege escalation utility"
 # r3 (built from the unmerged lava-goat/dropbear-pq-kex branch) moved the
@@ -8,6 +8,16 @@ description = "Privilege escalation utility"
 # r4 lands that on main and adds a post_install chmod: jpkg releases up to
 # 2.2.9 extract with the tar crate's default mode mask (0o777) and would
 # otherwise install /bin/sudo without its setuid bit.
+#
+# r5: patches/ backports upstream db669167ca and 1820a34968 (CVE-2026-96512:
+# sudoers NOTBEFORE/NOTAFTER were evaluated in the caller's TZ) and
+# 3e474c2f20 (CVE-2026-35535: a failed privilege drop before running the
+# mailer was not fatal). Built with --disable-log-server and
+# --disable-log-client: sudo_logsrvd (CVE-2026-149763, CVE-2026-150135) and
+# sudo_sendlog are gone, and with them the libssl/libcrypto linkage, so
+# libressl is no longer a dependency. --without-sendmail: no default
+# mailer. zlib (I/O log compression) is the system zlib, declared; r4
+# picked it up from the build root without declaring it.
 
 [source]
 url = "https://www.sudo.ws/dist/sudo-1.9.17p2.tar.gz"
@@ -16,7 +26,8 @@ sha256 = "4a38a1ab3adb1199257edc2a7c4a2bd714665eb605b04368843b06dada2cfcfb"
 [build]
 system = "custom"
 build = """set -e
-GREP=/bin/grep EGREP="/bin/grep -E" FGREP="/bin/grep -F" CFLAGS="-O2 -fomit-frame-pointer" LDFLAGS="-Wl,--disable-new-dtags" ./configure --prefix=/ --bindir=/bin --sbindir=/bin --libexecdir=/lib --sysconfdir=/etc --with-rundir=/run/sudo --with-vardir=/var/db/sudo --with-logpath=/var/log/sudo.log --without-pam --without-skey --without-opie --disable-nls --disable-rpath --disable-intercept --disable-noexec --enable-static-sudoers --with-env-editor CC=clang
+GREP=/bin/grep EGREP="/bin/grep -E" FGREP="/bin/grep -F" CFLAGS="-O2 -fomit-frame-pointer" LDFLAGS="-Wl,--disable-new-dtags" ./configure --prefix=/ --bindir=/bin --sbindir=/bin --libexecdir=/lib --sysconfdir=/etc --with-rundir=/run/sudo --with-vardir=/var/db/sudo --with-logpath=/var/log/sudo.log --without-pam --without-skey --without-opie --disable-nls --disable-rpath --disable-intercept --disable-noexec --enable-static-sudoers --with-env-editor --disable-log-server --disable-log-client --without-sendmail --enable-zlib=system CC=clang
+if grep -q '^#define HAVE_OPENSSL 1' config.h; then echo "sudo: configure enabled OpenSSL" >&2; exit 1; fi
 make -j$(nproc)
 """
 install = """set -e
@@ -28,6 +39,9 @@ if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DE
 if [ -d "$DESTDIR/sbin" ]; then cp -a "$DESTDIR/sbin/." "$DESTDIR/bin/" && rm -rf "$DESTDIR/sbin"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
 rm -rf "$DESTDIR/share/doc" "$DESTDIR/include"
+# No log server or client is built: drop their manual pages too.
+rm -f "$DESTDIR/share/man/man5/sudo_logsrv.proto.5" "$DESTDIR/share/man/man5/sudo_logsrvd.conf.5" \
+      "$DESTDIR/share/man/man8/sudo_logsrvd.8" "$DESTDIR/share/man/man8/sudo_sendlog.8"
 rm -f "$DESTDIR/lib/sudo/libsudo_util.a" "$DESTDIR/lib/sudo/libsudo_util.la"
 find $DESTDIR/lib -name "*.la" -delete
 
@@ -87,5 +101,5 @@ fi
 exit 0"""
 
 [depends]
-runtime = ["musl", "libressl"]
-build = ["clang", "make", "exproxide", "jonerix-headers"]
+runtime = ["musl", "zlib"]
+build = ["clang", "make", "exproxide", "jonerix-headers", "zlib"]

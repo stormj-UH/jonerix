@@ -1,12 +1,20 @@
 [package]
 name = "nginx"
-version = "1.28.3-r3"
+version = "1.30.9"
 license = "BSD-2-Clause"
 description = "High-performance HTTP server and reverse proxy"
 
+# 1.30.9 (stable): 1.28 got no fixes after 1.28.3. Fixes the HTTP/2,
+# TLS 1.3 and rewrite/map/alias/charset/resolver advisories published
+# since (CVE-2026-123007, CVE-2026-123633, CVE-2026-118899,
+# CVE-2026-141128, CVE-2026-97629, CVE-2026-137663, CVE-2026-42945,
+# CVE-2026-9256 and others), and has max_headers (default 1000), which
+# limits the HTTP/2 HPACK header bomb. Tarball signature checked against
+# the nginx.org key of Roman Arutyunyan
+# (4338 7825 DDB1 BB97 EC36 BA5D 007C 8D7C 15D8 7369).
 [source]
-url = "https://nginx.org/download/nginx-1.28.3.tar.gz"
-sha256 = "2c96a946bfb0882a21744ed429770a2123ae1828c7c48665092993ddee91a918"
+url = "https://nginx.org/download/nginx-1.30.9.tar.gz"
+sha256 = "ac9d2bdee6da1f98e12eedf25775048dab2ca2253a4979f54f0402eaaf414039"
 
 [build]
 system = "custom"
@@ -23,6 +31,8 @@ chmod +x /tmp/clang-jonerix
 # with a shared-only libssl fails that test and aborts configure.  Link
 # dynamically throughout (-lssl -lcrypto -lpcre2-8 -lz).
 # All jonerix libraries live under /; no prefix variables needed.
+# --user/--group: jonerix has the group nobody; without them configure
+# picks the default group from the builder's /etc/group.
 ./configure \
   --prefix=/etc/nginx \
   --sbin-path=/bin/nginx \
@@ -32,6 +42,8 @@ chmod +x /tmp/clang-jonerix
   --http-log-path=/var/log/nginx/access.log \
   --pid-path=/run/nginx.pid \
   --lock-path=/run/nginx.lock \
+  --user=nobody \
+  --group=nobody \
   --with-http_ssl_module \
   --with-http_v2_module \
   --with-http_realip_module \
@@ -50,5 +62,5 @@ find $DESTDIR/bin -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true
 rm -rf "$DESTDIR/etc/nginx/html" """
 
 [depends]
-runtime = ["musl", "libressl", "zlib", "pcre2"]
-build = ["clang", "make", "mksh", "libressl", "zlib", "pcre2"]
+runtime = ["musl", "libressl-libs", "libressl", "zlib", "pcre2"]
+build = ["clang", "make", "mksh", "libressl-libs", "libressl", "zlib", "pcre2"]

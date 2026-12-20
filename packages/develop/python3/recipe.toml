@@ -1,41 +1,51 @@
 [package]
 name = "python3"
-version = "3.14.5-r2"
+version = "3.14.11"
 license = "PSF-2.0"
 description = "Python programming language interpreter (PGO/LTO, computed-gotos, with _bz2)"
 
 [source]
-url = "https://www.python.org/ftp/python/3.14.5/Python-3.14.5.tar.xz"
-sha256 = "7e32597b99e5d9a39abed35de4693fa169df3e5850d4c334337ffd6a19a36db6"
+url = "https://www.python.org/ftp/python/3.14.11/Python-3.14.11.tar.xz"
+sha256 = "700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335"
 
 [build]
 system = "custom"
-# 3.14.5 (2026-05-10): bumped from 3.14.3-r10.
-#   --with-computed-gotos   → faster CPython interpreter dispatch via
-#                             threaded code (clang accepts label-as-value
-#                             extension). Default-on with clang/gcc but
-#                             explicit pin keeps the choice intentional.
-#   --enable-loadable-sqlite-extensions → lets the _sqlite3 stdlib module
-#                             load extension .so files (e.g. SQLean).
-#                             No runtime cost when not used.
+# 3.14.11 (jonerix 1.2.5): the 3.14.6 to 3.14.11 security fixes (ssl
+# sni_callback use-after-free CVE-2026-19445, wrap_bio hostname check
+# CVE-2026-19553, eMudhra key denylist CVE-2026-115557, bz2 CVE-2026-9669,
+# tarfile, http.client, cookies) and the bundled expat 2.11.0.  patches/
+# carries three 3.14-branch fixes made after 3.14.11 (CVE-2026-147483,
+# CVE-2026-19552, gh-160279 venv) and the LibreSSL build fix for _hashlib.
+#   --with-computed-gotos   → threaded-code interpreter dispatch.
+#   --enable-loadable-sqlite-extensions → no effect while the sqlite
+#                             package is built with SQLITE_OMIT_LOAD_EXTENSION
+#                             (configure reports n/a, so sqlite3 connections
+#                             have no enable_load_extension); kept so that
+#                             extension loading follows sqlite if it changes.
+#   --enable-optimizations --with-lto=full → PGO and LTO; llvm-extra ships
+#                             libclang_rt.profile.a and llvm-profdata.
 #
-# 3.14.5-r1 (2026-05-12): enable CPython's PGO/LTO build now that:
-#   - jmake 1.2.6 is published for both arches, so the Python Makefile
-#     multi-rule prerequisite merge no longer feeds headers to clang.
-#   - llvm-extra 21.1.2-r1 ships libclang_rt.profile.a in clang's
-#     per-triple runtime directory for the PGO link.
+# LibreSSL 4.4.1: _ssl builds unchanged.  4.4.1 has
+# X509_VERIFY_PARAM_get_hostflags, so the 4.0.0-era sed that made
+# SSLContext.hostname_checks_common_name misbehave is gone.  configure's
+# hashlib probe also asks for NID_blake2b512 and EVP_PBE_scrypt, which
+# LibreSSL lacks: ac_cv_working_openssl_hashlib=yes answers it and
+# patches/0004 makes _hashopenssl.c build without them (no hashlib.scrypt;
+# BLAKE2 and SHAKE come from the built-in modules).  Before 3.14.11 the
+# probe failed and the package shipped without _hashlib.
 #
-# 3.14.5-r2 (2026-10-20): ensurepip bundles pip 26.2.2 instead of 26.1.1.
-#   pip 26.1.1 vendors certifi 2026.2.25, which trusts emSign ECC Root
-#   CA - G3, the root of the compromised eMudhra intermediates (Mozilla
-#   bug 2083449), and pip loads certifi on top of the system store, so a
-#   new /etc/ssl bundle alone does not fix pip.  26.2.2 vendors certifi
-#   2026.10.19 (no G3).  post_install's `ensurepip --upgrade` moves the
-#   system pip on; existing venvs need `python3 -m pip install -U pip`.
-configure = """mkdir -p .jpkg-tools
+# pip: ensurepip bundles pip 26.3, whose certifi 2026.10.23 holds 118
+# roots, emSign Root CA - G1 among them, and pip trusts certifi on top of
+# the system store.  The configure step makes the bundle ca-certificates
+# 20261203 ships (curl.se cacert-2026-12-03.pem without emSign Root CA -
+# G1, 112 roots), as that recipe makes it and pinned by the same
+# OUT_SHA256, and keeps in the wheel's pip/_vendor/certifi/cacert.pem
+# (certifi's ASCII format) only those 112 roots, updating its RECORD
+# line.  Change the three recipes together.
+configure = """set -e
+mkdir -p .jpkg-tools
 printf '#!/bin/sh\nexec cmp -s "$@"\n' > .jpkg-tools/diff
 chmod 755 .jpkg-tools/diff
-sed -i 's/X509_VERIFY_PARAM_get_hostflags(ssl_verification_params)/0 \/* LibreSSL lacks get_hostflags *\//' Modules/_ssl.c
 python3 - <<'PY'
 from pathlib import Path
 
@@ -83,27 +93,143 @@ if old not in text:
     raise SystemExit("check_extension_modules get_builddir stanza not found")
 path.write_text(text.replace(old, new))
 PY
-PIP_WHL=pip-26.2.2-py3-none-any.whl
-PIP_WHL_SHA256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70
-pip_src=""
-oldifs=$IFS
-IFS=:
-for dir in ${JPKG_SOURCE_CACHE:-}; do
-    if [ -n "$dir" ] && [ -f "$dir/$PIP_WHL" ]; then pip_src="$dir/$PIP_WHL"; break; fi
-done
-IFS=$oldifs
-if [ -z "$pip_src" ] && [ -f "$RECIPE_DIR/../../../sources/$PIP_WHL" ]; then
-    pip_src="$RECIPE_DIR/../../../sources/$PIP_WHL"
-fi
-[ -n "$pip_src" ] || { echo "python3: missing vendored $PIP_WHL" >&2; exit 1; }
-[ "$(sha256sum "$pip_src" | cut -d' ' -f1)" = "$PIP_WHL_SHA256" ] || { echo "python3: $PIP_WHL sha256 mismatch" >&2; exit 1; }
-[ -f Lib/ensurepip/_bundled/pip-26.1.1-py3-none-any.whl ] || { echo "python3: bundled pip-26.1.1 wheel not found" >&2; exit 1; }
-rm -f Lib/ensurepip/_bundled/pip-*.whl
-cp "$pip_src" Lib/ensurepip/_bundled/
-sed 's/^_PIP_VERSION = "26.1.1"$/_PIP_VERSION = "26.2.2"/' Lib/ensurepip/__init__.py > Lib/ensurepip/__init__.py.new
-mv Lib/ensurepip/__init__.py.new Lib/ensurepip/__init__.py
-grep -qx '_PIP_VERSION = "26.2.2"' Lib/ensurepip/__init__.py || { echo "python3: ensurepip _PIP_VERSION not updated" >&2; exit 1; }
+# pip's certifi bundle: see the comment above.
+find_vendored_file() {
+    want=$1
+    oldifs=$IFS
+    IFS=:
+    for dir in ${JPKG_SOURCE_CACHE:-}; do
+        [ -n "$dir" ] || continue
+        if [ -f "$dir/$want" ]; then
+            IFS=$oldifs
+            printf '%s\n' "$dir/$want"
+            return 0
+        fi
+    done
+    IFS=$oldifs
+    dir="$RECIPE_DIR/../../../sources"
+    if [ -f "$dir/$want" ]; then
+        printf '%s\n' "$dir/$want"
+        return 0
+    fi
+    return 1
+}
+PIP_WHL=Lib/ensurepip/_bundled/pip-26.3-py3-none-any.whl
+PEM_NAME=cacert-2026-12-03.pem
+PEM_SHA256=e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12
+OUT_SHA256=e324219fe3052d7acb1162000bec2a8a7d8e5459fac38d96601b35173e19a347
+LEFT_OUT="40f6af0346a99aa1cd1d555a4e9cce62c7f9634603ee406615833dc8c8d00367"
+[ -f "$PIP_WHL" ] || { echo "python3: $PIP_WHL not found" >&2; exit 1; }
+grep -qx '_PIP_VERSION = "26.3"' Lib/ensurepip/__init__.py || { echo "python3: ensurepip no longer bundles pip 26.3" >&2; exit 1; }
+pem_src=$(find_vendored_file "$PEM_NAME") || { echo "python3: missing vendored $PEM_NAME" >&2; exit 1; }
+[ "$(sha256sum "$pem_src" | cut -d' ' -f1)" = "$PEM_SHA256" ] || { echo "python3: $PEM_NAME sha256 mismatch" >&2; exit 1; }
+command -v base64 >/dev/null 2>&1 || { echo "python3: base64 not found" >&2; exit 1; }
+inside=0
+title=""
+: > .jpkg-tools/cert.b64
+: > .jpkg-tools/block.txt
+: > .jpkg-tools/cacert.pem
+while IFS= read -r line; do
+    case "$line" in
+        "-----BEGIN CERTIFICATE-----")
+            inside=1
+            : > .jpkg-tools/cert.b64
+            printf '%s\n' "$line" >> .jpkg-tools/block.txt
+            ;;
+        "-----END CERTIFICATE-----")
+            inside=0
+            printf '%s\n' "$line" >> .jpkg-tools/block.txt
+            fp=$(base64 -d < .jpkg-tools/cert.b64 | sha256sum | cut -d' ' -f1)
+            if printf '%s\n' "$LEFT_OUT" | grep -qx "$fp"; then
+                echo "python3: leaving out $title ($fp)"
+                printf '\n## %s: left out by jonerix, see the ca-certificates recipe\n' "$title" >> .jpkg-tools/cacert.pem
+            else
+                cat .jpkg-tools/block.txt >> .jpkg-tools/cacert.pem
+            fi
+            : > .jpkg-tools/block.txt
+            title=""
+            ;;
+        *)
+            if [ "$inside" -eq 1 ]; then
+                printf '%s\n' "$line" >> .jpkg-tools/cert.b64
+            elif [ -z "$title" ]; then
+                case "$line" in
+                    ""|"#"*) ;;
+                    *) title=$line ;;
+                esac
+            fi
+            printf '%s\n' "$line" >> .jpkg-tools/block.txt
+            ;;
+    esac
+done < "$pem_src"
+cat .jpkg-tools/block.txt >> .jpkg-tools/cacert.pem
+[ "$(sha256sum .jpkg-tools/cacert.pem | cut -d' ' -f1)" = "$OUT_SHA256" ] || { echo "python3: the trust bundle made here is not the one ca-certificates ships" >&2; exit 1; }
+python3 - "$PIP_WHL" .jpkg-tools/cacert.pem "$LEFT_OUT" <<'PY'
+import base64, hashlib, os, re, sys, zipfile
+
+whl, bundle_path, left_out = sys.argv[1:4]
+member = "pip/_vendor/certifi/cacert.pem"
+record = "pip-26.3.dist-info/RECORD"
+nl = chr(10)
+pem_re = re.compile(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", re.S)
+
+def fingerprints(text):
+    return [hashlib.sha256(base64.b64decode("".join(b.split()))).hexdigest()
+            for b in pem_re.findall(text)]
+
+# The roots to trust: those of the pinned bundle checked above.
+allowed = set(fingerprints(open(bundle_path, encoding="utf-8").read()))
+if len(allowed) != 112 or left_out in allowed:
+    raise SystemExit("python3: the pinned bundle does not hold the 112 expected roots")
+src = zipfile.ZipFile(whl)
+names = src.namelist()
+if member not in names or record not in names:
+    raise SystemExit("python3: unexpected pip wheel layout")
+# certifi's own file is ASCII (certifi.contents() reads it so): keep its
+# entries, one root each, for the allowed roots only.
+entries = src.read(member).decode("ascii").split(nl + nl)
+kept = []
+for entry in entries:
+    fps = fingerprints(entry)
+    if len(fps) != 1:
+        raise SystemExit("python3: unexpected certifi entry layout")
+    if fps[0] in allowed:
+        kept.append(entry)
+pem = (nl + nl).join(kept)
+if not pem.endswith("-----END CERTIFICATE-----" + nl):
+    raise SystemExit("python3: unexpected end of certifi bundle")
+got = fingerprints(pem)
+if len(got) != 112 or set(got) != allowed:
+    raise SystemExit("python3: certifi lacks roots of the pinned bundle")
+pem = pem.encode("ascii")
+digest = base64.urlsafe_b64encode(hashlib.sha256(pem).digest()).rstrip(b"=").decode()
+lines = src.read(record).decode().split(nl)
+hits = [i for i, l in enumerate(lines) if l.startswith(member + ",")]
+if len(hits) != 1:
+    raise SystemExit("python3: no RECORD line for " + member)
+record_line = member + ",sha256=" + digest + "," + str(len(pem))
+lines[hits[0]] = record_line
+tmp = whl + ".new"
+with zipfile.ZipFile(tmp, "w") as out:
+    for info in src.infolist():
+        if info.filename == member:
+            data = pem
+        elif info.filename == record:
+            data = nl.join(lines).encode()
+        else:
+            data = src.read(info.filename)
+        out.writestr(info, data)
+src.close()
+os.replace(tmp, whl)
+check = zipfile.ZipFile(whl)
+if check.testzip() is not None or check.read(member) != pem:
+    raise SystemExit("python3: rewritten pip wheel is corrupt")
+if record_line not in check.read(record).decode().split(nl):
+    raise SystemExit("python3: RECORD not updated")
+print("python3: pip 26.3 certifi: %d of %d roots kept" % (len(kept), len(entries)))
+PY
 PATH="$PWD/.jpkg-tools:$PATH" \
+  ac_cv_working_openssl_hashlib=yes \
   CFLAGS="$CFLAGS -I/include/ncursesw" \
   CC=clang CXX=clang++ ./configure \
   --prefix=/usr \
@@ -115,13 +241,8 @@ PATH="$PWD/.jpkg-tools:$PATH" \
   --with-ensurepip=no \
   --with-openssl=/ \
   --disable-test-modules"""
-# r4 (2026-04-27): dropped LIBSQLITE3_/LIBLZMA_/LIBBZIP2_CFLAGS/LIBS env-var
-# overrides. They were short-circuits for Python's PKG_CHECK_MODULES probe
-# back when jonerix had no pkgconf and the .pc files weren't shipped. Both
-# conditions are now resolved: pkgconf is a build-dep (see [depends].build
-# below) and the sqlite/xz/bzip2 recipes ship sqlite3.pc, liblzma.pc, and
-# bzip2.pc respectively. configure now finds them via the regular
-# pkg-config probe and the manual env-var bypass is no longer needed.
+# configure finds sqlite3, liblzma, bzip2, zlib, libzstd, libffi and
+# ncursesw through pkgconf: the dependency packages ship the .pc files.
 # --prefix=/usr (not /) because Python 3.14's bootstrap chokes on
 # sys.prefix='' during _bootstrap_python → site.py import:
 #   AttributeError: module 'sys' has no attribute 'prefix'
@@ -133,20 +254,18 @@ PATH="$PWD/.jpkg-tools:$PATH" \
 # being `/` (pip's file-path prefix check gets confused by double-
 # slashes and reports "trying to install outside target directory").
 # Force mksh for make's $(SHELL): Python 3.14's Makefile rules
-# (check-app-store-compliance at line 974, check-clean-src at 956,
-# python-gdb.py at 1193) use shell if/then syntax that toybox sh
-# (the jonerix builder's default /bin/sh) can't parse — "syntax
-# error: unexpected 'then'". mksh handles it cleanly.
+# (check-app-store-compliance, check-clean-src, python-gdb.py) use shell
+# if/then syntax that toybox sh (the jonerix builder's default /bin/sh)
+# can't parse — "syntax error: unexpected 'then'". mksh handles it.
 #
 # jmake correctness is still required here: Python 3.14's Makefile has
 # thousands of header prereqs, and older jmake releases also merged
-# multi-rule prereqs incorrectly during the PGO build. Keep jmake, but
-# do not run this optimized build at full host parallelism by default:
-# full LTO links are memory-heavy enough to OOM the small local builder
-# VM. CI or larger builders can override with PYTHON_BUILD_JOBS.
-build = """PYTHON_BUILD_JOBS=${PYTHON_BUILD_JOBS:-1}
+# multi-rule prereqs incorrectly during the PGO build. Full LTO links are
+# memory-heavy: the job count is BUILD_JOBS (the builder's setting) or
+# PYTHON_BUILD_JOBS, and 1 when neither is set.
+build = """PYTHON_BUILD_JOBS=${PYTHON_BUILD_JOBS:-${BUILD_JOBS:-1}}
 jmake -j"$PYTHON_BUILD_JOBS" SHELL=/bin/mksh"""
-install = """jmake install DESTDIR=$DESTDIR SHELL=/bin/mksh
+install = """jmake install DESTDIR=$DESTDIR SHELL=/bin/mksh || exit 1
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
 # NOTE: ensurepip is deliberately disabled at configure (--with-
@@ -158,12 +277,8 @@ if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm 
 # cancelled). Running on the target system post-install sidesteps
 # the issue entirely since sys.prefix is cleanly /usr.
 find "$DESTDIR" -type f -name '*.py' -exec grep -l '/lib64' {} + 2>/dev/null | while read f; do sed -i 's|/lib64|/lib|g' "$f"; done
-# Stale python packages bundled shared libs that already belong to other
-# runtime packages; drop any duplicates from the staged payload so the
-# jpkg we ship doesn't conflict with the authoritative packages.
-# libbz2 now genuinely comes from the `bzip2` jpkg; if python's install
-# step copies one into staging we still want the bzip2 package's
-# version on disk instead.
+# Shared libraries that belong to other runtime packages must not be
+# shipped here even if the install step copied one into staging.
 rm -f "$DESTDIR"/lib/libbz2.so* \
       "$DESTDIR"/lib/libexpat.so* \
       "$DESTDIR"/lib/libffi.so* \
@@ -173,20 +288,19 @@ rm -f "$DESTDIR"/lib/libbz2.so* \
       "$DESTDIR"/lib/libreadline.so* \
       "$DESTDIR"/lib/libstdc++.so*
 ln -sf python3 $DESTDIR/bin/python 2>/dev/null || true
-# Verify optional stdlib modules that we depend on at later build
-# steps (or that downstream recipes silently expect). A missing
-# _bz2 took out the node 24 build in April 2026 — fail loud here
-# instead of shipping a half-broken interpreter.
+# Fail loud when an optional stdlib module that jonerix relies on was not
+# built (configure leaves a module out silently when its library is not
+# found): a missing _bz2 took out the node 24 build in April 2026.
 python_mod_check() {
     local name=$1
-    if ! find "$DESTDIR/lib/python3.14/lib-dynload" -name "${name}*.so" 2>/dev/null | grep -q .; then
+    if ! find "$DESTDIR/lib/python3.14/lib-dynload" -name "${name}.cpython-*.so" 2>/dev/null | grep -q .; then
         echo "ERROR: python3 built without ${name} module" >&2
         return 1
     fi
 }
-python_mod_check _bz2     || exit 1
-python_mod_check _lzma    || exit 1
-python_mod_check _sqlite3 || exit 1
+for m in _bz2 _lzma _sqlite3 _ssl _hashlib _ctypes _curses _curses_panel zlib _zstd; do
+    python_mod_check "$m" || exit 1
+done
 find $DESTDIR/bin -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true
 find $DESTDIR/lib -name '*.so*' -exec llvm-strip --strip-unneeded {} \; 2>/dev/null || true"""
 
@@ -211,20 +325,10 @@ post_remove = """# Leave pip scripts in place — user may have installed things
 exit 0"""
 
 [depends]
-# sqlite added in 3.14.3-r8 so the `_sqlite3` stdlib module gets built.
-# Needed by AWS CLI v2 and anything else that imports sqlite3. The sqlite
-# package installs libsqlite3.so + headers to /lib and /include, where
-# Python's setup.py auto-detects them.
-#
-# bzip2 added in 3.14.3-r9 so `_bz2` gets built — Python 3.14's
-# setup.py links the stdlib bz2 extension iff bzlib.h + libbz2 are
-# visible at configure time. Without it, `import bz2` throws
-# ModuleNotFoundError, which breaks e.g. node configure.py.
-runtime = ["musl", "zlib", "zstd", "ncurses", "libressl", "xz", "libffi", "sqlite", "bzip2"]
-# xz added to build deps 2026-04-20: python's _lzma stdlib module
-# needs lzma.h at configure / compile time. It was already a runtime
-# dep (for libreadline-independent xz import) but was missing from
-# the build list, so a clean aarch64 CI runner hit `'lzma.h' file
-# not found` mid-build. Matches the sqlite / bzip2 / libffi pattern
-# (headers needed both at build and runtime).
-build = ["clang", "llvm-extra", "jmake", "libffi", "sqlite", "bzip2", "xz", "pkgconf"]
+# The stdlib modules link: libssl/libcrypto (_ssl, _hashlib), libffi
+# (_ctypes), libsqlite3, liblzma, libbz2, libz, libzstd (_zstd) and
+# libncursesw/libpanelw (_curses, _curses_panel).  Every one of them is
+# a build dependency too, so a fresh builder has the headers and .pc
+# files and configure does not leave the module out.
+runtime = ["musl", "zlib", "zstd", "ncurses", "libressl-libs", "libressl", "xz", "libffi", "sqlite", "bzip2"]
+build = ["clang", "llvm-extra", "jmake", "pkgconf", "libressl-libs", "libressl", "libffi", "sqlite", "bzip2", "xz", "zlib", "zstd", "ncurses"]

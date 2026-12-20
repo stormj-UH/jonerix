@@ -1,0 +1,54 @@
+gh-160279: keep the venv directory off the import path when running pip.
+
+"python3 -m venv DIR" ran ensurepip and pip with DIR as the working
+directory and the working directory on sys.path, so an ensurepip.py or
+subprocess.py planted in an existing DIR was imported and run.  venv now
+sets PYTHONSAFEPATH for those subprocesses.  No CVE id.
+
+Backport of upstream commit 741d432f087b622df32eb4f29358f6b8c4a90d70
+(python/cpython, 3.14 branch, gh-160279, 2026-12-17; cherry-pick of
+d9825d504ad738a5160d3c3ecd8cd575a1713e98), not in any release up to
+3.14.11.  Unchanged except that the Misc/NEWS.d entry is left out
+(the release tarball has no Misc/NEWS.d).
+
+diff --git a/Lib/test/test_venv.py b/Lib/test/test_venv.py
+index da842ce80921da6..8b94adf5477a99f 100644
+--- a/Lib/test/test_venv.py
++++ b/Lib/test/test_venv.py
+@@ -1052,7 +1052,13 @@ def test_devnull(self):
+ 
+     def do_test_with_pip(self, system_site_packages):
+         rmtree(self.env_dir)
++        os.mkdir(self.env_dir)
++        # Both ensurepip and its pip subprocess run with the venv as cwd.
++        for name in ('ensurepip.py', 'subprocess.py'):
++            pathlib.Path(self.env_dir, name).write_text(
++                'raise AssertionError(__file__)\n', encoding='utf-8')
+         with EnvironmentVarGuard() as envvars:
++            envvars["PYTHONSAFEPATH"] = ""
+             # pip's cross-version compatibility may trigger deprecation
+             # warnings in current versions of Python. Ensure related
+             # environment settings don't cause venv to fail.
+diff --git a/Lib/venv/__init__.py b/Lib/venv/__init__.py
+index 988fa29edf3be02..3fc7eee692204ac 100644
+--- a/Lib/venv/__init__.py
++++ b/Lib/venv/__init__.py
+@@ -441,14 +441,15 @@ def setup_python(self, context):
+     def _call_new_python(self, context, *py_args, **kwargs):
+         """Executes the newly created Python using safe-ish options"""
+         # gh-98251: We do not want to just use '-I' because that masks
+-        # legitimate user preferences (such as not writing bytecode). All we
+-        # really need is to ensure that the path variables do not overrule
+-        # normal venv handling.
++        # legitimate user preferences (such as not writing bytecode).
+         args = [context.env_exec_cmd, *py_args]
+         kwargs['env'] = env = os.environ.copy()
+         env['VIRTUAL_ENV'] = context.env_dir
+         env.pop('PYTHONHOME', None)
+         env.pop('PYTHONPATH', None)
++        # Keep the working directory off sys.path, including in the
++        # subprocess that ensurepip starts to run pip.
++        env['PYTHONSAFEPATH'] = '1'
+         kwargs['cwd'] = context.env_dir
+         kwargs['executable'] = context.env_exec_cmd
+         subprocess.check_output(args, **kwargs)

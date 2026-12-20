@@ -1,21 +1,24 @@
 [package]
 name = "valkey"
-version = "9.0.4"
+version = "9.0.9"
 license = "BSD-3-Clause"
 description = "High-performance in-memory data store (Redis-compatible fork)"
-# 9.0.4 is the first jonerix release of valkey. We built and ran this
-# binary end-to-end on tormenta (Pi 5) on 2026-05-11 against jmake
-# 1.2.6 — the build is what surfaced (and motivated the fixes for) the
-# two cosmetic stderr bugs that 1.2.5 → 1.2.6 closed. Smoke-tested:
-# valkey-server starts, PING → PONG, SET/GET round-trip, with the
-# bundled jemalloc 5.3.0 as the allocator.
+# 9.0.9 is the newest release of the 9.0 series, which the libreSRS
+# sidecar runs. 9.0.5 to 9.0.9 are security releases: among others the
+# TLS connection use-after-free CVE-2026-56684 (remote code execution
+# through CLIENT KILL), the RESTORE use-after-frees CVE-2026-63639 and
+# CVE-2026-125940, the script debugger CVE-2026-125939 and the Sentinel
+# CVE-2026-125944/125945. The tag archive's sha256 is the one upstream
+# lists in valkey-io/valkey-hashes.
 #
-# Vendored deps that travel inside the source tarball (no extra jonerix
-# packages needed): jemalloc 5.3.0, hiredis (libvalkey fork), lua 5.1
-# fork, linenoise, fpconv, hdr_histogram, lzf, sha1/sha256.
+# Bundled deps that travel inside the source tarball (no extra jonerix
+# packages needed): libvalkey (hiredis fork), lua 5.1 fork, linenoise,
+# fpconv, hdr_histogram, lzf, sha1/sha256. The bundled jemalloc is not
+# built (MALLOC=libc, below).
 #
 # TLS support (`BUILD_TLS=yes`) is enabled and links against jonerix's
-# libressl shared library (provides libssl/libcrypto symbols). RDMA
+# libressl shared library (libssl/libcrypto), so libressl is a build
+# dependency as well as a runtime one. RDMA
 # (`BUILD_RDMA=module`) is intentionally NOT enabled — it requires
 # librdmacm + libibverbs which jonerix doesn't ship and the Pi 5 has
 # no RDMA fabric anyway.
@@ -27,8 +30,8 @@ description = "High-performance in-memory data store (Redis-compatible fork)"
 # server hosting.
 
 [source]
-url = "https://github.com/valkey-io/valkey/archive/refs/tags/9.0.4.tar.gz"
-sha256 = "8d65e12cc9edb14d117b56fd33300e7b8cde2c087356de3f055d44689667670b"
+url = "https://github.com/valkey-io/valkey/archive/refs/tags/9.0.9.tar.gz"
+sha256 = "4447a73a28212777aaac6509d348fc2dccddb42571e6fe12b2e86b85a347f95c"
 
 [build]
 system = "custom"
@@ -45,17 +48,16 @@ exec clang --rtlib=compiler-rt -fuse-ld=lld -Wno-unused-command-line-argument "$
 WRAPPER
 chmod +x /tmp/clang-jonerix"""
 # Top-level `make` recurses into src/ which builds the bundled
-# jemalloc, hiredis (vendored as deps/libvalkey), lua, linenoise,
-# fpconv, and hdr_histogram before linking the three binaries
-# (valkey-server, valkey-cli, valkey-benchmark) and installing four
-# symlinks that share the server binary
-# (valkey-sentinel/valkey-check-rdb/valkey-check-aof).
+# hiredis fork (deps/libvalkey), lua, linenoise, fpconv, and
+# hdr_histogram before linking the three binaries (valkey-server,
+# valkey-cli, valkey-benchmark); `make install` adds three symlinks
+# that share the server binary (valkey-sentinel/valkey-check-rdb/
+# valkey-check-aof) and the redis-* compatibility symlinks.
 #
 # CC=/tmp/clang-jonerix routes both Valkey's own compiles and the
-# nested jemalloc/hiredis configure+compile through the wrapper.
+# nested libvalkey/lua compiles through the wrapper.
 # BUILD_TLS=yes pulls in tls.c and links -lssl -lcrypto from
-# jonerix libressl.  USE_JEMALLOC=yes is the Linux default but we
-# spell it out so the recipe is platform-explicit.
+# jonerix libressl.
 # MALLOC=libc skips the bundled jemalloc subbuild entirely.  Two
 # motivations: (1) the stale CI builder image has jmake 1.2.3 which
 # hits the static-pattern-rule bug in jemalloc's deps Makefile (fixed
@@ -96,5 +98,5 @@ find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || t
 """
 
 [depends]
-runtime = ["musl", "libressl"]
-build = ["clang", "make", "jonerix-headers"]
+runtime = ["musl", "libressl-libs", "libressl"]
+build = ["clang", "make", "jonerix-headers", "libressl-libs", "libressl"]
