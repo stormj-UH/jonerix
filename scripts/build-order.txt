@@ -64,11 +64,11 @@ pkgconf
 # /include/asm during their build. Keep early so recipes do not fetch
 # distro headers opportunistically.
 jonerix-headers
-# jonerix-autotools-vendor — CONFIG_SITE + patched config.guess/sub so
+# jonerix-autotools-vendor — CONFIG_SITE and native target helpers so
 # autoconf-generated ./configure scripts identify as *-jonerix-linux-musl
 # instead of *-unknown-linux-musl. libllvm declares it as a runtime dep
-# so the entire compiler toolchain transitively drags it in. No deps,
-# no source — pure local-build, ships in any tier. Listed here so the
+# so the entire compiler toolchain uses the defaults. No external
+# source archive is required. Listed here so the
 # jpkg is in /var/cache/jpkg before libllvm tries to install_target_runtime_deps.
 jonerix-autotools-vendor
 # Tier 3: depends on musl only (medium)
