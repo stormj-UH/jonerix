@@ -36,9 +36,9 @@ configure = "CFLAGS=\"-O2 -fomit-frame-pointer\" ./configure --prefix=/ --with-s
 # `all libs :: ...` rules that have no recipe, and jmake 1.2.7 run with -jN
 # finds nothing to do for such a target. The programs were then linked
 # against the libncursesw already in /lib.
-build = "make -C include && make"
+build = "MAKEFLAGS= make -C include && MAKEFLAGS= make"
 install = """set -e
-make DESTDIR=$DESTDIR install
+MAKEFLAGS= make DESTDIR=$DESTDIR install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
 # A package without the library, its .pc file or the terminfo database is

@@ -132,7 +132,6 @@ RUN TRIPLE=$(/bin/clang-21 -dumpmachine 2>/dev/null || echo "unknown") && \
     ln -sf jmake /bin/make 2>/dev/null || true && \
     ln -sf samu /bin/ninja 2>/dev/null || true && \
     ln -sf python3 /bin/python 2>/dev/null || true && \
-    ln -sf byacc /bin/yacc 2>/dev/null || true && \
     ln -sf flex /bin/lex 2>/dev/null || true && \
     # Linker fixups (provide GCC-compatible names via LLVM libs)
     ln -sf libunwind.so.1 /lib/libgcc_s.so.1 2>/dev/null || true && \
@@ -140,6 +139,10 @@ RUN TRIPLE=$(/bin/clang-21 -dumpmachine 2>/dev/null || echo "unknown") && \
     ln -sf libc++.so.1 /lib/libstdc++.so.6 2>/dev/null || true && \
     ln -sf libstdc++.so.6 /lib/libstdc++.so 2>/dev/null || true && \
     printf '!<arch>\n' > /lib/libssp_nonshared.a 2>/dev/null || true
+
+# byacc supplies /bin/yacc and a /bin/byacc link to it. Validate both
+# names after the alias setup so replacing the real binary breaks the build.
+RUN /bin/yacc -V && /bin/byacc -V
 
 WORKDIR /root
 ENTRYPOINT ["/bin/zsh"]

@@ -60,4 +60,5 @@ runtime = ["musl"]
 # clang compiles and links the cgo parts (libcontainer/nsenter); musl
 # because /lib/libc.a is linked in, so the build must use the current
 # musl, not the one the builder image was made with.
-build = ["go", "clang", "musl"]
+# nsenter also includes linux/limits.h.
+build = ["go", "clang", "musl", "jonerix-headers"]

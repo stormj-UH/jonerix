@@ -38,6 +38,10 @@
 #
 # Exit status: 0 when there is no finding, 1 otherwise.
 set -u
+command -v awk >/dev/null 2>&1 || {
+    printf '%s\n' 'docker29-replay-nftables requires awk to count rules' >&2
+    exit 2
+}
 
 NFT=${NFT:-nft}
 LIST_NFT=${LIST_NFT:-$NFT}

@@ -65,6 +65,10 @@ require_package_version llvm-extra 21.1.8
 [ "$(sqlite3 --version | cut -d' ' -f1)" = 3.55.0 ] || fail "wrong SQLite binary"
 zstd --version 2>&1 | grep -F '1.6.0' >/dev/null || fail "wrong zstd binary"
 
+for tool in yacc byacc; do
+    "/bin/$tool" -V || fail "$tool does not run"
+done
+
 clang --version | grep 'clang version 21\.1\.8' >/dev/null 2>&1 ||
     fail "clang --version does not report 21.1.8"
 

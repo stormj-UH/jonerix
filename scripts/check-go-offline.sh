@@ -48,26 +48,41 @@ check_go_flags() {
     done
 }
 
-# See check-cargo-offline.sh for why tar stderr is dropped here — same
-# `LIBARCHIVE.xattr.com.apple.provenance` warning flood from macOS-created
-# vendor tarballs, same workaround.
-check_vendor_tarball() {
-    label=$1
-    file=$2
-    src=${SOURCES}/${file}
+# Resolve the same cache names as jpkg build. GitHub tag URLs are
+# frequently renamed to <package>-<version>.tar.* in sources/.
+recipe_value() {
+    sed -n "s/^$1[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$2" | head -n 1
+}
 
-    if [ ! -f "$src" ]; then
-        fail "GO: missing vendored tarball for $label: $file"
+check_vendor_tarball() {
+    label=$(recipe_value name "$1")
+    version=$(recipe_value version "$1")
+    url=$(recipe_value url "$1")
+    if [ -z "$label" ] || [ -z "$version" ] || [ -z "$url" ]; then
+        fail "GO: missing name, version or source URL in $1"
         return
     fi
-
-    if ! tar tf "$src" 2>/dev/null | grep '/go\.mod$' >/dev/null 2>&1; then
-        fail "GO: $label tarball has no go.mod: $file"
-    fi
-    if ! tar tf "$src" 2>/dev/null | grep '/vendor/modules\.txt$' >/dev/null 2>&1; then
-        fail "GO: $label tarball has no vendor/modules.txt: $file"
-    fi
+    upstream=$(printf '%s\n' "$version" | sed 's/-r[0-9][0-9]*$//')
+    for src in "$SOURCES/${url##*/}" "$SOURCES/$label-$version."* "$SOURCES/$label-$upstream."*; do
+        [ -f "$src" ] || continue
+        if ! tar tf "$src" >"$listing" 2>/dev/null; then
+            fail "GO: unreadable source archive for $label: $src"
+            return
+        fi
+        if ! grep -Eq '(^|/)go\.mod$' "$listing"; then
+            fail "GO: $label tarball has no go.mod: $src"
+        fi
+        if ! grep -Eq '(^|/)vendor/modules\.txt$' "$listing"; then
+            fail "GO: $label tarball has no vendor/modules.txt: $src"
+        fi
+        return
+    done
+    fail "GO: missing vendored tarball for $label $version"
 }
+
+listing=$(mktemp)
+trap 'rm -f "$listing"' EXIT
+trap 'exit 1' HUP INT TERM
 
 for recipe in "${RECIPES}"/core/*/recipe.toml \
               "${RECIPES}"/develop/*/recipe.toml \
@@ -76,15 +91,10 @@ for recipe in "${RECIPES}"/core/*/recipe.toml \
     if ! check_go_flags "$recipe"; then
         failures=$((failures + 1))
     fi
+    if grep -Eq '^build[[:space:]]*=[[:space:]]*\[.*"go"' "$recipe"; then
+        check_vendor_tarball "$recipe"
+    fi
 done
-
-check_vendor_tarball iproute-go iproute-go-0.16.0.tar.gz
-check_vendor_tarball containerd containerd-2.2.2.tar.gz
-check_vendor_tarball cni-plugins cni-plugins-1.9.1.tar.gz
-check_vendor_tarball derper derper-1.96.5.tar.gz
-check_vendor_tarball headscale headscale-0.28.0.tar.gz
-check_vendor_tarball nerdctl nerdctl-2.2.1.tar.gz
-check_vendor_tarball runc runc-1.4.1.tar.gz
 
 if [ "$failures" -ne 0 ]; then
     printf 'go offline check failed: %s issue(s)\n' "$failures" >&2
