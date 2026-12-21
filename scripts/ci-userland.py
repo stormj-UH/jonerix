@@ -62,6 +62,8 @@ def plan(group, arch):
                     visit(child)
                 install.append(f"/built/{dep}-{field(dep, 'version')}-{arch}.jpkg")
             elif dep in PREREQS and dep not in ("jmake", "byacc", "m4oxide", "reforger"):
+                for child in dependencies(dep, "runtime"):
+                    visit(child)
                 install.append(f"/pool/{dep}-{field(dep, 'version')}-{arch}.jpkg")
 
         if name != "onetrueawk":

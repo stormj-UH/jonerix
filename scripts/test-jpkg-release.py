@@ -296,6 +296,8 @@ rustc() {{
                     jobs = list(native["plan"](group, arch))
                     self.assertTrue(jobs)
                     for name, deps in jobs:
+                        if name in ("wlroots", "cage", "tinywl"):
+                            self.assertTrue(any(d.startswith("/built/libpng-") for d in deps))
                         self.assertNotIn(name, seen)
                         seen.add(name)
                         version = native["field"](name, "version")
