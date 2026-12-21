@@ -1,6 +1,6 @@
 [package]
 name = "pkgconf"
-version = "2.5.1-r1"
+version = "3.0.11"
 license = "ISC"
 description = "Drop-in replacement for pkg-config (canonical pkg-config implementation since freedesktop.org adopted it)"
 # Ships /bin/pkgconf and a /bin/pkg-config symlink so consumers that hard-code
@@ -11,8 +11,8 @@ description = "Drop-in replacement for pkg-config (canonical pkg-config implemen
 # python3) once it's installed in the builder image.
 
 [source]
-url = "https://distfiles.dereferenced.org/pkgconf/pkgconf-2.5.1.tar.xz"
-sha256 = "cd05c9589b9f86ecf044c10a2269822bc9eb001eced2582cfffd658b0a50c243"
+url = "https://distfiles.dereferenced.org/pkgconf/pkgconf-3.0.11.tar.xz"
+sha256 = "d0cd841bc8e55b9da888106c00dc256d05b7d1d8e5a46f4be4eb4c5125bd2dc4"
 
 [build]
 system = "autoconf"

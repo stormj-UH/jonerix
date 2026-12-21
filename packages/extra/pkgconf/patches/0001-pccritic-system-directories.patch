@@ -1,0 +1,12 @@
+Use the merged library directory when checking .pc files on Jonerix.
+--- a/cli/pccritic/critic.c
++++ b/cli/pccritic/critic.c
+@@ -258,6 +258,6 @@
+ 		return true;
+ #endif
+-	return !strcmp(path, "/usr/lib") || !strcmp(path, "/usr/lib64") ||
+-	       !strcmp(path, "/lib") || !strcmp(path, "/lib64") ||
++	return !strcmp(path, "/usr/lib") ||
++	       !strcmp(path, "/lib") ||
+ 	       !strcmp(path, "/usr/local/lib");
+ }

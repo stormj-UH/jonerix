@@ -1,17 +1,18 @@
 [package]
 name = "onetrueawk"
-version = "20240728-r2"
+version = "20261106"
 license = "MIT"
 description = "Brian Kernighan's one true awk"
 
 [source]
-url = "https://github.com/onetrueawk/awk/archive/refs/tags/20240728.tar.gz"
-sha256 = "2d479817f95d5997fc4348ecebb1d8a1b25c81cebedb46ca4f59434247e08543"
+url = "https://github.com/onetrueawk/awk/archive/refs/tags/20261106.tar.gz"
+sha256 = "1b354fe6fa0089a959ef912085e7a064236d15a7d3c9e6ce86456c3b87d3f464"
 
 [build]
 system = "custom"
 configure = ""
-build = """# byacc is the build dep; in Alpine CI it may be installed as 'yacc'.
+build = """set -e
+# byacc is the build dep; in Alpine CI it may be installed as 'yacc'.
 # Try byacc first, then yacc as fallback so the build works in both
 # the jonerix-native and Alpine bootstrap environments.
 if command -v byacc >/dev/null 2>&1; then
@@ -27,7 +28,7 @@ cp y.tab.h awkgram.tab.h
 clang -O2 --rtlib=compiler-rt -fuse-ld=lld maketab.c -o maketab
 ./maketab awkgram.tab.h > proctab.c
 clang -O2 --rtlib=compiler-rt -fuse-ld=lld \
-  awkgram.tab.c b.c lex.c lib.c main.c parse.c proctab.c run.c tran.c \
+  awkgram.tab.c b.c lex.c lib.c main.c math.c parse.c proctab.c run.c tran.c \
   -lm -o awk"""
 install = """mkdir -p $DESTDIR/bin $DESTDIR/share/man/man1
 install -m 755 awk $DESTDIR/bin/awk

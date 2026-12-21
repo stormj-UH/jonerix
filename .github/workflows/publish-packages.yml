@@ -211,12 +211,13 @@ jobs:
           mkdir -p /tmp/pool /tmp/out
           gh release download source-rust-v1.100.1 --clobber --dir sources \
             --pattern "rust-1.100.1-$ARCH-jonerix-linux-musl.tar.gz"
-          gh release download packages --dir /tmp/pool \
-            --pattern "onetrueawk-20240728-r2-$ARCH.jpkg" \
-            --pattern "jonerix-headers-4.19.88-r3-$ARCH.jpkg" \
-            --pattern "libllvm-21.1.8-$ARCH.jpkg" --pattern "clang-21.1.8-$ARCH.jpkg" \
-            --pattern "lld-21.1.8-$ARCH.jpkg" --pattern "llvm-21.1.8-$ARCH.jpkg" \
-            --pattern "libcxx-21.1.8-$ARCH.jpkg"
+          set --
+          for dep in onetrueawk jonerix-headers libllvm clang lld llvm libcxx; do
+            ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' packages/*/"$dep"/recipe.toml | head -n 1)
+            test -n "$ver"
+            set -- "$@" --pattern "$dep-$ver-$ARCH.jpkg"
+          done
+          gh release download packages --dir /tmp/pool "$@"
       - name: Build LibreSSL packages offline
         if: inputs.package == 'tls-consumers' || inputs.package == 'tls-retire'
         run: |
