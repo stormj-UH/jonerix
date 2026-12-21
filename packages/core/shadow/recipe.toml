@@ -1,6 +1,6 @@
 [package]
 name = "shadow"
-version = "4.19.4-r11"
+version = "4.20.5"
 license = "BSD-3-Clause"
 # REPLACES toybox for the user-management + login surface.
 # Installing this package redirects these /bin entries away from
@@ -18,9 +18,8 @@ license = "BSD-3-Clause"
 #     /bin/chpasswd /bin/chage /bin/chfn /bin/chgpasswd
 #     /bin/gpasswd /bin/newgrp /bin/newusers /bin/nologin
 #     /bin/vipw /bin/pwck /bin/grpck /bin/pwconv /bin/pwunconv
-#     /bin/grpconv /bin/grpunconv /bin/expiry /bin/logoutd
-#     /bin/newgidmap /bin/newuidmap /bin/faillog /bin/lastlog
-#     /bin/sulogin
+#     /bin/grpconv /bin/grpunconv /bin/newgidmap /bin/newuidmap
+#     /bin/faillog /bin/lastlog
 #
 # /bin/chsh stays with jonerix-util for the friendlier list-and-pick
 # UX; the shadow chsh implementation is still installed at
@@ -40,6 +39,16 @@ license = "BSD-3-Clause"
 # shell without auth. shadow-maint gives us real login(1) +
 # passwd(1) + useradd(8), BSD-3-Clause, static-musl.
 description = "shadow-utils (login, passwd, user/group management) — REPLACES toybox's passwd / login / useradd / userdel / usermod / groupadd / groupdel / groupmod. /bin/chsh is owned by jonerix-util; shadow's chsh is at /bin/shadow-chsh and jonerix-util's chsh execs it for the privileged passwd write."
+
+# 4.20.5: CVE-2026-150246 (--prefix/--root were taken from anywhere on the
+# command line) and CVE-2026-135901 (newuidmap/newgidmap fd:N form; they
+# now open /proc maps with openat2(2), so they need Linux 5.6 or later).
+# jonerix-headers (4.19.88) has no <linux/openat2.h>; compat/ supplies it
+# when the system headers lack it. Upstream removed expiry, logoutd,
+# groupmems, DES/MD5 ENCRYPT_METHOD, PASS_MIN_DAYS, chage -m and passwd -n.
+# login.defs ships ENCRYPT_METHOD SHA512 (new passwords hash as $6$; the
+# 4.19 package left it unset, which meant DES). Existing DES hashes still
+# verify through musl crypt() until the password is changed.
 
 # r10: /etc/init.d/shadow-login is multiplexed by service name.
 # `ln -s shadow-login /etc/init.d/shadow-login.tty2` gives a supervised
@@ -62,24 +71,26 @@ description = "shadow-utils (login, passwd, user/group management) — REPLACES 
 # them, and the takeover survives indefinitely.
 replaces = ["toybox"]
 
-# r10: re-assert upstream's setuid set (passwd chsh chfn chage expiry
-# gpasswd newgrp newuidmap newgidmap, shipped as /bin/shadow-<name>) after
-# llvm-strip, and again in post_install. jpkg releases up to 2.2.9 extract
-# with the tar crate's default 0o777 mode mask, so r9 installed every one of
-# them 0755: non-root `passwd` and newuidmap/newgidmap stopped working.
+# The setuid set (upstream's suidubins: passwd chsh chfn chage gpasswd
+# newgrp newuidmap newgidmap, shipped as /bin/shadow-<name>) is re-asserted
+# after llvm-strip and again in post_install: jpkg releases up to 2.2.9
+# extract with the tar crate's default 0o777 mode mask.
 
 [source]
-url = "https://github.com/shadow-maint/shadow/releases/download/4.19.4/shadow-4.19.4.tar.xz"
-sha256 = "ce57a313e315a0a7cb04a8f50cc20753e994e487bbe9b78a2a824ca75cb486c0"
+url = "https://github.com/shadow-maint/shadow/releases/download/4.20.5/shadow-4.20.5.tar.xz"
+sha256 = "31bd734264278d49e6098282274a20f6bc2fe7224ccecd722a4d21cc45dc980b"
 
 [build]
 system = "autoconf"
 # Minimal feature set: no PAM, no SELinux, no audit, no NLS, no sssd,
 # no tcb, no utmpx/wtmp via libbsd — we sync with toybox's login
-# record path (/var/log/lastlog, /var/run/utmp, /var/log/wtmp). Keep
-# sha-crypt / yescrypt / bcrypt enabled so existing /etc/shadow
-# hashes keep verifying after the swap. Disable shared libraries
-# to avoid dragging a libshadow.so onto every runtime image.
+# record path (/var/log/lastlog, /var/run/utmp, /var/log/wtmp).
+# Verifying a password goes through musl crypt() whatever is
+# configured here (DES, MD5, bcrypt, SHA-256, SHA-512; no yescrypt),
+# so --with-bcrypt only lets ENCRYPT_METHOD BCRYPT be chosen; yescrypt
+# is not offered because musl cannot hash or verify it. SHA-256/512
+# are always built in 4.20. Disable shared libraries to avoid
+# dragging a libshadow.so onto every runtime image.
 #
 # shadow's configure unconditionally probes pkg-config to gate
 # libbsd / libpam / cmocka detection — even though we disable every
@@ -88,7 +99,13 @@ system = "autoconf"
 # query, which is exactly the answer we want, and configure
 # proceeds. The previous /tmp/pkgconf-stub shell script in r1 is
 # obsolete now that packages/extra/pkgconf is shipping.
-configure = """CFLAGS="-Os -fstack-protector-strong --rtlib=compiler-rt --unwindlib=libunwind -fuse-ld=lld" \
+configure = """# <linux/openat2.h> from compat/ only when the kernel headers lack it.
+COMPAT_INC=
+if ! printf '#include <linux/openat2.h>\n' | clang -E -x c - >/dev/null 2>&1; then
+    COMPAT_INC="-I$RECIPE_DIR/compat"
+    echo "shadow: using compat/linux/openat2.h"
+fi
+CFLAGS="-Os -fstack-protector-strong --rtlib=compiler-rt --unwindlib=libunwind -fuse-ld=lld $COMPAT_INC" \
 LDFLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=libunwind" \
 ./configure \
     --prefix=/ \
@@ -107,14 +124,11 @@ LDFLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=libunwind" \
     --enable-shadowgrp \
     --enable-lastlog \
     --enable-subordinate-ids \
-    --with-sha-crypt \
     --with-bcrypt \
-    --with-yescrypt \
     --without-libpam \
     --without-audit \
     --without-selinux \
     --without-acl \
-    --without-attr \
     --without-skey \
     --without-tcb \
     --without-btrfs \
@@ -123,17 +137,7 @@ LDFLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=libunwind" \
     --without-nscd \
     --without-su \
     CC=clang"""
-build = """export PATH=/tmp/pkgconf-stub:$PATH
-# Force the latest jmake — 1.1.5 landed the "parser: only treat TAB-
-# prefixed lines as recipes while inside a rule's recipe block" fix
-# (commit 977491f) which is the closest thing in the changelog to
-# shadow's automake-generated Makefile line-191 failure. The
-# jonerix:builder images baked 2026-04-13 still ship jmake 1.1.4,
-# so pin up before invoking make.
-jpkg update >/dev/null 2>&1 || true
-jpkg install jmake 2>&1 | tail -3 || true
-jmake --version 2>&1 | head -1 || true
-make -j$(nproc)"""
+build = """make -j$(nproc)"""
 install = """set -e
 make DESTDIR=$DESTDIR install
 
@@ -158,7 +162,7 @@ done
 # creates the user-facing /bin/passwd etc symlinks that point
 # at the shadow copy, preserving the original toybox targets in
 # /etc/jpkg/shadow/toybox-prev/ so uninstall reverts cleanly.
-SHADOW_BINS="login passwd chpasswd chage chfn chsh chgpasswd useradd userdel usermod groupadd groupdel groupmod gpasswd newgrp newusers nologin vipw pwck grpck pwconv pwunconv grpconv grpunconv expiry logoutd newgidmap newuidmap faillog lastlog sulogin"
+SHADOW_BINS="login passwd chpasswd chage chfn chsh chgpasswd useradd userdel usermod groupadd groupdel groupmod gpasswd newgrp newusers nologin vipw pwck grpck pwconv pwunconv grpconv grpunconv newgidmap newuidmap faillog lastlog"
 for b in $SHADOW_BINS; do
     if [ -f "$DESTDIR/bin/$b" ]; then
         mv "$DESTDIR/bin/$b" "$DESTDIR/bin/shadow-$b"
@@ -180,7 +184,7 @@ done
 # Upstream's install-am chmods these 4755 (src/Makefile.am suidubins with
 # subordinate IDs enabled). Re-assert it here, after every step that
 # rewrites the binaries, so the archive always carries the setuid bits.
-for b in passwd chsh chfn chage expiry gpasswd newgrp newuidmap newgidmap; do
+for b in passwd chsh chfn chage gpasswd newgrp newuidmap newgidmap; do
     if [ ! -f "$DESTDIR/bin/shadow-$b" ]; then
         echo "shadow: expected setuid binary bin/shadow-$b is missing" >&2
         exit 1
@@ -188,15 +192,20 @@ for b in passwd chsh chfn chage expiry gpasswd newgrp newuidmap newgidmap; do
     chmod 4755 "$DESTDIR/bin/shadow-$b"
 done
 
-# /etc/login.defs: keep tty prompts open indefinitely. The default
-# LOGIN_TIMEOUT=60 caused idle HDMI logins to exit every minute.
-if [ -f "$DESTDIR/etc/login.defs" ]; then
-    if grep -q '^[[:space:]]*LOGIN_TIMEOUT[[:space:]]' "$DESTDIR/etc/login.defs" 2>/dev/null; then
-        sed -i 's/^[[:space:]]*LOGIN_TIMEOUT[[:space:]].*/LOGIN_TIMEOUT	0/' "$DESTDIR/etc/login.defs"
-    else
-        echo 'LOGIN_TIMEOUT	0' >> "$DESTDIR/etc/login.defs"
-    fi
-fi
+# /etc/login.defs: LOGIN_TIMEOUT 0 keeps tty prompts open (the default
+# 60 made idle HDMI logins exit every minute), and ENCRYPT_METHOD SHA512
+# is set explicitly (4.20 defaults to it, but other readers of login.defs
+# may still default to DES).
+defs="$DESTDIR/etc/login.defs"
+[ -f "$defs" ] || { echo "shadow: etc/login.defs was not installed" >&2; exit 1; }
+sed -e 's/^[[:space:]]*LOGIN_TIMEOUT[[:space:]].*/LOGIN_TIMEOUT	0/' \
+    -e 's/^#[[:space:]]*ENCRYPT_METHOD[[:space:]][[:space:]]*SHA512[[:space:]]*$/ENCRYPT_METHOD SHA512/' \
+    "$defs" > "$defs.tmp"
+mv "$defs.tmp" "$defs"
+chmod 644 "$defs"
+grep -q '^LOGIN_TIMEOUT	0$' "$defs" || printf 'LOGIN_TIMEOUT\t0\n' >> "$defs"
+grep -q '^ENCRYPT_METHOD SHA512$' "$defs" || printf 'ENCRYPT_METHOD SHA512\n' >> "$defs"
+[ "$(grep -c '^[[:space:]]*ENCRYPT_METHOD[[:space:]]' "$defs")" = 1 ] || { echo "shadow: login.defs must set ENCRYPT_METHOD once" >&2; exit 1; }
 
 # shadow-getty: a ~100-line C helper that does the full agetty dance
 # (setsid → open tty → TIOCSCTTY → dup2 0/1/2 → tcsetattr → execl
@@ -231,7 +240,7 @@ install -Dm755 "$RECIPE_DIR/init.d/shadow-login" \
 #
 # This mirrors raspi5-fixups 1.6.17 (commit f05526a9) shipping
 # /bin/adduser -> adduser-safe the same way.
-SHADOW_BINS_LINK="passwd login chpasswd chage chfn chgpasswd useradd userdel usermod groupadd groupdel groupmod gpasswd newgrp newusers nologin vipw pwck grpck pwconv pwunconv grpconv grpunconv expiry logoutd newgidmap newuidmap faillog lastlog sulogin"
+SHADOW_BINS_LINK="passwd login chpasswd chage chfn chgpasswd useradd userdel usermod groupadd groupdel groupmod gpasswd newgrp newusers nologin vipw pwck grpck pwconv pwunconv grpconv grpunconv newgidmap newuidmap faillog lastlog"
 for bin in $SHADOW_BINS_LINK; do
     [ -e "$DESTDIR/bin/shadow-$bin" ] || continue
     ln -sf "shadow-$bin" "$DESTDIR/bin/$bin"
@@ -259,7 +268,7 @@ case "$_root" in
     /) _root= ;;
 esac
 [ -e "$_root/bin/shadow-passwd" ] || _root=
-for b in passwd chsh chfn chage expiry gpasswd newgrp newuidmap newgidmap; do
+for b in passwd chsh chfn chage gpasswd newgrp newuidmap newgidmap; do
     f="$_root/bin/shadow-$b"
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     chmod 4755 "$f" || echo "shadow: could not set the setuid bit on $f" >&2
@@ -268,7 +277,7 @@ done
 backup_dir=/etc/jpkg/shadow/toybox-prev
 mkdir -p "$backup_dir"
 
-SHADOW_BINS="passwd login chpasswd chage chfn chgpasswd useradd userdel usermod groupadd groupdel groupmod gpasswd newgrp newusers nologin vipw pwck grpck pwconv pwunconv grpconv grpunconv expiry logoutd newgidmap newuidmap faillog lastlog sulogin"
+SHADOW_BINS="passwd login chpasswd chage chfn chgpasswd useradd userdel usermod groupadd groupdel groupmod gpasswd newgrp newusers nologin vipw pwck grpck pwconv pwunconv grpconv grpunconv newgidmap newuidmap faillog lastlog"
 for bin in $SHADOW_BINS
 do
     src=/bin/shadow-$bin
@@ -299,6 +308,11 @@ if [ -L /bin/chsh ] && [ "$(readlink /bin/chsh 2>/dev/null)" = "shadow-chsh" ]; 
     rm -f /bin/chsh
 fi
 rm -f "$backup_dir/chsh" "$backup_dir/chsh.bin"
+
+# 4.20 has no expiry or logoutd. Their snapshots named a toybox applet
+# that does not exist; drop them so post_remove does not restore a
+# /bin/expiry or /bin/logoutd that only prints an error.
+rm -f "$backup_dir/expiry" "$backup_dir/expiry.bin" "$backup_dir/logoutd" "$backup_dir/logoutd.bin"
 
 # login.defs ships with LOGIN_TIMEOUT 0 already set (install step).  jpkg
 # replaces an untouched copy and, from 2.2.11, keeps one the operator

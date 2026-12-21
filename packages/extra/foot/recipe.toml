@@ -1,20 +1,40 @@
 # foot — fast, lightweight Wayland-native terminal emulator (dnkl).
 # Cairo-free; uses pixman + fcft for all rendering.  MIT throughout.
+#
+# 1.28.0 fixes memory-safety bugs in the escape-sequence parser that any
+# program output can reach (DECCRA destination not clamped, issue 2352;
+# OSC 66 with empty text, 2364; unbounded sixel pan/pad, 2371; sixel
+# shared-palette NULL dereference, 2370; CHT/CBT hang, 2360) and in
+# clipboard / drag-and-drop URI handling (2353, 2363).  patches/:
+#   0001-0003  upstream fixes not in a release yet (OSC 99 reply
+#              overflow; sixel size clamp from pull request 2355, issue
+#              2343; --server use-after-free, issue 2432)
+#   0004       tllist 1.1.0 vendored as subprojects/tllist, so meson
+#              does not clone tllist's master branch at configure time
+#   0005       the packaged foot.ini sets [tweak] sixel=no while the
+#              sixel heap overflows 2343 and 2372 are open upstream
+# 1.28.0 removed the [colors] and [colors2] sections (deprecated since
+# 1.26.0); the packaged foot.ini already uses [colors-dark] and
+# [colors-light].
 
 [package]
 name = "foot"
-version = "1.27.0"
+version = "1.28.0"
 license = "MIT"
-description = "Fast, lightweight Wayland-native terminal emulator. Cairo-free (pixman + fcft); footclient daemon mode"
+description = "Fast, lightweight Wayland-native terminal emulator. Cairo-free (pixman + fcft); footclient daemon mode; sixel graphics off in the shipped foot.ini"
 
 [source]
-url = "https://codeberg.org/dnkl/foot/archive/1.27.0.tar.gz"
+url = "https://codeberg.org/dnkl/foot/archive/1.28.0.tar.gz"
 # Codeberg regenerates tag archives, so the byte hash can change while
 # the contents do not.  This hash is of the copy vendored in sources/,
-# whose tree matches upstream's GPG-signed 1.27.0 tag exactly.
-sha256 = "f5917cad2d7b723b99873e53d78fd10ea202923d189aed5086591fc53b70b7e3"
+# whose tree matches upstream's GPG-signed 1.28.0 tag exactly (key
+# B199 64FB BA09 664C C810 27ED 5BBD 4992 C116 573F, as for 1.27.0).
+sha256 = "4296be402b5684d049534598e69db92b918f92beac9dab76b585207045f0b037"
 
 [build]
+# --wrap-mode=nodownload: fcft, wayland-protocols and tllist must come
+# from the build dependencies or from subprojects/tllist (patch 0004),
+# never from the network.
 system = "custom"
 configure = """
 set -e
@@ -26,6 +46,7 @@ meson setup build \
   --prefix=/ \
   --libdir=lib \
   --buildtype=release \
+  --wrap-mode=nodownload \
   -Dterminfo=enabled \
   -Dime=true \
   -Dgrapheme-clustering=disabled \
@@ -37,9 +58,15 @@ install = """set -e
 DESTDIR=$DESTDIR samu -C build install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
+grep -q '^sixel=no$' "$DESTDIR/etc/xdg/foot/foot.ini"
 find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || true
 """
 
 [depends]
-runtime = ["musl", "wayland", "libxkbcommon", "fcft", "pixman", "freetype", "fontconfig", "harfbuzz", "ncurses"]
-build = ["clang", "meson", "samurai", "pkgconf", "wayland", "wayland-protocols", "libxkbcommon", "fcft", "pixman", "freetype", "fontconfig", "harfbuzz", "ncurses", "jonerix-headers"]
+# Runtime: what bin/foot and bin/footclient link (readelf -d) — libc,
+# wayland-client/-cursor, xkbcommon, fontconfig, fcft, pixman.  fcft
+# brings freetype.
+runtime = ["musl", "wayland", "libxkbcommon", "fcft", "pixman", "fontconfig"]
+# Build: freetype for fcft.pc's Requires.private, ncurses for tic
+# (terminfo), python3 runs scripts/generate-builtin-terminfo.py.
+build = ["clang", "meson", "samurai", "pkgconf", "python3", "wayland", "wayland-protocols", "libxkbcommon", "fcft", "pixman", "freetype", "fontconfig", "ncurses", "jonerix-headers"]

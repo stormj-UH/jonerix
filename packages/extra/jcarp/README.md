@@ -1,8 +1,10 @@
 # jcarp
 
-`jcarp` is a Rust OpenBSD-CARP-compatible failover daemon for Linux. It speaks
-CARP v2 against OpenBSD peers and is wire-compatible with VRRPv2 in restricted
-modes. License: BSD-2-Clause.
+`jcarp` is a CARP failover daemon for Linux, written in Rust. It uses the
+CARP v2 advertisement format, HMAC and election rules of OpenBSD: one virtual
+host (VHID) per daemon, failover only, no load balancing. It does not speak
+VRRP. What has and has not been tested against OpenBSD is in
+[`src/README.md`](src/README.md). License: BSD-2-Clause.
 
 This directory is the in-tree jonerix package — the upstream Rust project lives
 under [`src/`](src/), packaged by [`recipe.toml`](recipe.toml).
@@ -18,14 +20,14 @@ curl -sSfL https://raw.githubusercontent.com/stormj-UH/jonerix/main/packages/ext
 Or with options:
 
 ```sh
-sh install.sh --version 0.1.0-r1 --prefix /usr/local --arch aarch64
+sh install.sh --version 0.1.1 --prefix /usr/local --arch aarch64
 ```
 
 Flags:
 
 | Flag                 | Default       | Meaning                                              |
 |----------------------|---------------|------------------------------------------------------|
-| `--version VER`      | `0.1.0-r1`    | Published `.jpkg` version to fetch                   |
+| `--version VER`      | `0.1.1`       | Published `.jpkg` version to fetch                   |
 | `--prefix DIR`       | `/usr/local`  | Install root                                         |
 | `--arch ARCH`        | `uname -m`    | `aarch64` or `x86_64`                                |
 | `--with-init-script` | off           | Install OpenRC service to `$PREFIX/etc/init.d/jcarp` |
@@ -40,15 +42,16 @@ Flags:
 Long-form `--key=value` is accepted alongside `--key value`.
 
 The script downloads `jcarp-<VERSION>-<ARCH>.jpkg` from the
-`stormj-UH/jonerix` `packages` release pool, verifies the JPKG header magic,
-and extracts the zstd-compressed tar payload.
+`stormj-UH/jonerix` `packages` release pool, checks the JPKG header magic,
+and extracts the zstd-compressed tar payload. It does not check a signature
+or a checksum: the download is trusted as far as HTTPS to GitHub is. On
+jonerix, `jpkg install jcarp` verifies the package signature.
 
 **Default install (minimal)** lays down only:
 
 ```
 $PREFIX/bin/jcarp
 $PREFIX/share/licenses/jcarp/LICENSE
-$PREFIX/share/man/...                  (if shipped)
 ```
 
 The OpenRC service, default config, and `setcap` step are **opt-in** — pass
@@ -95,14 +98,15 @@ jcarp is a privileged daemon — it will fail without `CAP_NET_ADMIN` +
    sh install.sh --prefix /usr/local --with-config --no-prompt
    ```
 
-   Then copy and edit it:
+   Then copy it for root alone and set your own passphrase (`jcarp` refuses
+   to start with the placeholder `change-me`):
 
    ```sh
-   cp /usr/local/etc/jcarp/jcarp.conf.default /usr/local/etc/jcarp/jcarp.conf
+   install -m 600 /usr/local/etc/jcarp/jcarp.conf.default /usr/local/etc/jcarp/jcarp.conf
    $EDITOR /usr/local/etc/jcarp/jcarp.conf
    ```
 
-2. Privileges. CARP/VRRP needs raw sockets and link-layer manipulation. Run
+2. Privileges. CARP needs raw sockets and link-layer manipulation. Run
    the installer with `--setcap`, or do it by hand as root:
 
    ```sh

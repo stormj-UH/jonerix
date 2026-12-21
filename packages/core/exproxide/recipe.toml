@@ -6,7 +6,7 @@
 # ./configure scripts resolve `expr` to the Rust implementation
 # instead of toybox's multicall.
 name = "exproxide"
-version = "0.1.1-r0"
+version = "0.1.2"
 license = "MIT"
 description = "Clean-room Rust implementation of expr for jonerix"
 # Claim /bin/expr from whichever package was previously providing it
@@ -22,11 +22,17 @@ replaces = ["toybox", "uutils"]
 # unreachable from GitHub-hosted runners, so the tarball is mirrored
 # to a jonerix GH release tag for CI to fetch.
 #
-# Forgejo URL (primary, reachable from inside the jonerix network):
-#   https://castle.great-morpho.ts.net:3000/jonerik/exproxide/archive/v0.1.1.tar.gz
-#   (or commit ed9ddcf which the v0.1.1 tag points to)
-url = "https://github.com/stormj-UH/jonerix/releases/download/source-exproxide-v0.1.1/exproxide-0.1.1.tar.gz"
-sha256 = "c59a941317b69d9330368a004ee7ba958956aed7025b0af75f96c40394b145d9"
+# 0.1.2 (commit a3b15b9 on jonerik/exproxide): its own POSIX basic
+# regular expression matcher on byte strings replaces the fancy-regex
+# translation, which anchored only the first \| alternative, matched
+# leftmost-first instead of longest, misread [ and \ inside bracket
+# expressions and replaced non-UTF-8 bytes. Back-reference searches
+# remember their branch states, so short subjects answer like GNU expr
+# instead of hitting the step limit. cargo test checks 1321 probes
+# recorded from GNU expr 9.7 and needs no reference binary. The package
+# ships the MIT licence text.
+url = "https://github.com/stormj-UH/jonerix/releases/download/source-exproxide-v0.1.2/exproxide-0.1.2.tar.gz"
+sha256 = "570f296407dc839a2a27f869c24753441c2a7e9c5534db947950b140c32b52cc"
 
 [build]
 system = "custom"
@@ -47,6 +53,7 @@ set -e
 BIN="$PWD/target/release/exproxide"
 install -Dm755 "$BIN" "$DESTDIR/bin/exproxide"
 ln -sf exproxide "$DESTDIR/bin/expr"
+install -Dm644 LICENSE "$DESTDIR/share/licenses/exproxide/LICENSE"
 llvm-strip --strip-all "$DESTDIR/bin/exproxide" 2>/dev/null || true
 """
 

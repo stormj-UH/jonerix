@@ -1,34 +1,34 @@
-# fcft — font caching wrapper around freetype + fontconfig with
-# harfbuzz-based text shaping and pixman-based glyph composition.
-# The shared library every dnkl-family Wayland tool uses for text
-# rendering: foot (the terminal), fnott (the notification daemon),
-# yambar (the status bar).
+# fcft — font loading and glyph rasterisation library for Wayland
+# clients: foot (the terminal), fnott (the notification daemon), yambar
+# (the status bar).
 #
-# Composition: fcft talks to fontconfig to resolve a `family-name : size
-# : style` pattern to a concrete font file, freetype to rasterise
-# glyphs, harfbuzz to shape complex scripts and ligatures, and pixman
-# to assemble the resulting glyph buffers into the surface a Wayland
-# client hands off to wl_shm.
+# fcft asks fontconfig to resolve a `family-name : size : style` pattern
+# to a font file, rasterises glyphs with freetype and composes them with
+# pixman into the buffers a Wayland client hands to wl_shm.
 #
-# We disable grapheme-clustering (which would need utf8proc, not yet
-# in jonerix).  Without it, fcft falls back to harfbuzz's built-in
-# cluster boundaries — slightly less correct on rare Indic / emoji
-# sequences, but every CJK + Latin + Cyrillic + Arabic + Hebrew text
-# renders correctly.
+# Built without text shaping: grapheme shaping needs harfbuzz and run
+# shaping also utf8proc (not in jonerix), so fcft renders one glyph per
+# code point; ligatures and complex-script shaping are not available.
+# Built without SVG glyph support (-Dsvg-backend=none).
+#
+# r1: description and dependencies now match the library (libfcft.so.4
+# links only fontconfig, freetype and pixman; harfbuzz and libxkbcommon
+# were never used), and tllist is vendored (patches/) instead of being
+# cloned from its master branch at configure time.
 #
 # MIT-licensed.
 
 [package]
 name = "fcft"
-version = "3.3.3"
+version = "3.3.3-r1"
 license = "MIT"
-description = "Font caching + shaping library for Wayland clients (foot, fnott, yambar) — wraps freetype, fontconfig, harfbuzz, pixman; grapheme clustering disabled (utf8proc not in jonerix)"
+description = "Font loading and glyph rasterisation library for Wayland clients (foot, fnott, yambar); wraps fontconfig, freetype and pixman; no text shaping, no SVG glyphs"
 
 [source]
 # Codeberg archive — codeberg's "archive/<ref>.tar.gz" route extracts
 # the source under a directory named after the REPO, not the
-# repo-version pair.  So this tarball expands to `fcft/`, not
-# `fcft-3.3.3/`.  We handle this with `cd fcft` in configure.
+# repo-version pair: this tarball expands to `fcft/`.  jpkg enters the
+# single top-level directory by itself.
 url = "https://codeberg.org/dnkl/fcft/archive/3.3.3.tar.gz"
 # Codeberg regenerates tag archives, so the byte hash can change while
 # the contents do not.  This hash is of the copy vendored in sources/,
@@ -36,21 +36,15 @@ url = "https://codeberg.org/dnkl/fcft/archive/3.3.3.tar.gz"
 sha256 = "b0c0f4a599f43723736c8565b8b84337c4195077f07f1bb8bb3252bb13a2306a"
 
 [build]
-# Meson + samurai.
-#
-# Tarball extraction quirk: codeberg's archive tarball extracts as
-# plain `fcft/` (no version in the dir name).  All build steps must
-# cd into that directory first.
+# Meson + samurai.  --wrap-mode=nodownload: tllist comes from
+# subprojects/tllist (patch 0001), nothing is fetched.
 #
 # Build matrix:
-#   grapheme-clustering   disabled — needs utf8proc.  ARCHITECTURAL
-#                                    CHOICE: re-enable later if/when
-#                                    we ship utf8proc.  Falls back to
-#                                    harfbuzz cluster boundaries.
-#   test-text-shaping     false    — needs harfbuzz test data; no
-#                                    runtime impact.
-#   docs                  disabled — would need scdoc.
-#   run-shaping-tests     false    — same reasoning as test-text-shaping.
+#   grapheme-shaping   disabled — would need harfbuzz
+#   run-shaping        disabled — would need harfbuzz and utf8proc
+#   svg-backend        none     — no SVG glyphs (OT-SVG emoji fonts)
+#   test-text-shaping  false    — needs harfbuzz test data
+#   docs               disabled — would need scdoc
 system = "custom"
 configure = """
 set -e
@@ -58,13 +52,13 @@ set -e
 # phase — see fontconfig recipe.
 export CFLAGS="-Os -pipe -fstack-protector-strong -fPIE -D_FORTIFY_SOURCE=2"
 export LDFLAGS="-Wl,-z,relro,-z,now -pie --rtlib=compiler-rt --unwindlib=libunwind -fuse-ld=lld"
-# Tarball extracts as fcft/ (codeberg layout) — see [source] comment.
 CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib STRIP=llvm-strip \
 meson setup build \
   --prefix=/ \
   --libdir=lib \
   --buildtype=release \
   --default-library=both \
+  --wrap-mode=nodownload \
   -Dgrapheme-shaping=disabled \
   -Drun-shaping=disabled \
   -Dsvg-backend=none \
@@ -83,12 +77,6 @@ find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || t
 """
 
 [depends]
-# Runtime: the full graphics + text stack fcft wraps.
-#   freetype       — glyph rasterisation
-#   harfbuzz       — text shaping (OpenType)
-#   fontconfig     — font discovery / pattern matching
-#   pixman         — glyph buffer composition
-#   libxkbcommon   — fcft uses xkbcommon's keysym mapping for the
-#                    `fcft_glyph_for_keysym` API consumed by foot.
-runtime = ["musl", "freetype", "harfbuzz", "fontconfig", "pixman", "libxkbcommon"]
-build = ["clang", "meson", "samurai", "pkgconf", "freetype", "harfbuzz", "fontconfig", "pixman", "libxkbcommon"]
+# Runtime: what libfcft.so.4 links (readelf -d) besides libc.
+runtime = ["musl", "fontconfig", "freetype", "pixman"]
+build = ["clang", "meson", "samurai", "pkgconf", "fontconfig", "freetype", "pixman"]

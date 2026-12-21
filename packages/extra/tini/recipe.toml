@@ -1,8 +1,8 @@
 [package]
 name = "tini"
-version = "0.19.0-r2"
+version = "0.19.0-r3"
 license = "MIT"
-description = "Tiny init for containers — reaps zombies and forwards signals; used by 'docker run --init'"
+description = "Tiny init for containers — reaps zombies and forwards signals; /bin/docker-init is the init 'docker run --init' starts"
 
 [source]
 url = "https://github.com/krallin/tini/archive/refs/tags/v0.19.0.tar.gz"
@@ -11,41 +11,47 @@ sha256 = "0fd35a7030052acd9f58948d1d900fe1e432ee37103c5561554408bdac6bbf0d"
 [build]
 system = "custom"
 build = """set -e
-# Build the static tini binary with cmake + Ninja (samurai).
-# -DMINIMAL=ON strips the CLI flag parser and shaves ~5 kB from the binary.
+# Static tini, built with cmake + Ninja (samurai).
 #
-# tini's CMakeLists.txt declares cmake_minimum_required(VERSION 2.8.2);
+# The full build, not -DMINIMAL=ON: dockerd starts the init as
+# `docker-init -- PROGRAM ARGS`, and a minimal tini has no option parser,
+# so it tried to execute "--".
+#
+# tini's CMakeLists.txt declares cmake_minimum_required(VERSION 2.8.0);
 # CMake 4.x removed compat for <3.5 and refuses to configure.  Set the
 # policy-version floor at the command line so the build proceeds.
+#
+# CMakeLists.txt asks for -Werror -pedantic-errors, which clang does not
+# pass on the empty-parentheses prototypes in tini.c, hence -Wno-error and
+# the two prototype flags.  Calls to undeclared functions and format
+# mismatches stay errors: that is how the basename() crash fixed by
+# patches/0001 got into r2.
 cmake -B build -G Ninja \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=clang \
     -DCMAKE_C_FLAGS="-Wno-unused-command-line-argument" \
-    -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -Wno-error -Wno-strict-prototypes -Wno-deprecated-non-prototype -Wno-format -Wno-implicit-function-declaration" \
+    -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -Wno-error -Wno-strict-prototypes -Wno-deprecated-non-prototype -Werror=implicit-function-declaration -Werror=int-conversion -Werror=format" \
     -DCMAKE_EXE_LINKER_FLAGS="-static" \
-    -DMINIMAL=ON \
     .
 cmake --build build
+
+# The usage text must print (r2 crashed here) and "--" must end the options.
+build/tini-static -h | grep -qF 'Usage: tini-static [OPTIONS] PROGRAM'
+[ "$(build/tini-static -s -- /bin/sh -c 'echo ok')" = ok ]
 """
 install = """set -e
-# Install the static binary as /bin/tini.
-# tini-static is produced when linking with -static; fall back to tini
-# if the static variant was not built (cmake variable MINIMAL=ON forces it).
-if [ -f build/tini-static ]; then
-    install -Dm755 build/tini-static "$DESTDIR/bin/tini"
-else
-    install -Dm755 build/tini "$DESTDIR/bin/tini"
-fi
-# r2: dropped the /sbin/tini compat symlink.  jonerix is merged-usr-flat
-# with no /sbin in the rootfs; container images that hard-code /sbin/tini
-# (e.g. `ENTRYPOINT ["/sbin/tini"]`) need to be edited to point at
-# /bin/tini.  This is a deliberate breaking change for those container
-# images — the upside is that /sbin can disappear from the rootfs
-# entirely now that no shipped package re-creates it.
+install -Dm755 build/tini-static "$DESTDIR/bin/tini"
 llvm-strip --strip-all "$DESTDIR/bin/tini" 2>/dev/null || true
+# dockerd looks for an init named docker-init in its libexec directories
+# and then on PATH.
+ln -s tini "$DESTDIR/bin/docker-init"
+# No /sbin/tini link (dropped in r2): jonerix has no /sbin.  Container
+# images that hard-code /sbin/tini must point at /bin/tini.
 """
 
 [depends]
 runtime = ["musl"]
-build = ["clang", "cmake", "samurai"]
+# musl is a build dependency because /lib/libc.a is linked in: the build
+# must use the current musl, not the one the builder image was made with.
+build = ["clang", "cmake", "samurai", "musl"]

@@ -10,16 +10,25 @@
 # everything in one .dat blob rather than splitting per-locale; ICU
 # memory-maps the file, so installed-but-unused data costs disk, not RAM.
 #
-# 76.1-r1: install the data tools (escapesrc, genccode, gencmn, gennorm2,
-# gensprep, icupkg) into /bin.  r0 left ICU's default sbindir in place,
-# so they landed in /sbin, which the merged layout keeps empty and which
-# is not on PATH.
+# 76.1-r2: two security fixes on 76.1 (patches/, applied by jpkg with
+# patch -p1 in the icu/ directory of the tarball):
+#   0001  CVE-2025-5222: stack buffer overflow in genrb on long table
+#         keys and collation subtags (upstream 2c667e31, in ICU 77.1).
+#   0002  CVE-2026-137326: use after free and double free when an
+#         x11-compound-text converter is cloned (ucnv_safeClone,
+#         ucnv_clone, ucnv_setSubstString).  Upstream 589ae9b8, in no
+#         release yet; 79.1 is affected too.
+# Staying on 76.1 keeps the libicu*.so.76 names, so harfbuzz is not rebuilt.
+#
+# The data tools (escapesrc, genccode, gencmn, gennorm2, gensprep, icupkg)
+# go to /bin: ICU's default sbindir is /sbin, which the merged layout keeps
+# empty and which is not on PATH.
 
 [package]
 name = "icu"
-version = "76.1-r1"
+version = "76.1-r2"
 license = "Unicode-3.0"
-description = "International Components for Unicode (libicuuc, libicui18n, libicudata, libicuio + uconv/genrb tools)"
+description = "International Components for Unicode (libicuuc, libicui18n, libicudata, libicuio and the data tools such as genrb, makeconv and icupkg)"
 
 [source]
 url = "https://github.com/unicode-org/icu/releases/download/release-76-1/icu4c-76_1-src.tgz"
@@ -36,7 +45,8 @@ sha256 = "dfacb46bfe4747410472ce3e1144bf28a102feeaa4e3875bac9b4c6cf30f4f3e"
 #   no /sbin, so the data tools go to /bin with everything else.
 # --enable-static --enable-shared: ship both.
 # --disable-tests --disable-samples --disable-extras: trim build time
-#   and binary count.  `extras` includes legacy demos we don't need.
+#   and binary count.  `extras` is uconv and the scrptrun sample, so the
+#   package has no /bin/uconv.
 # --with-data-packaging=archive: ONE icudt*.dat file (memory-mappable)
 #   under /share/icu/<ver>/.  Alternatives are `library` (built into
 #   libicudata.so — 30 MB shared object; harder to update locales) and

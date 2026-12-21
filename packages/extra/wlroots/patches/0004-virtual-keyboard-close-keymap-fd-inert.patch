@@ -1,0 +1,18 @@
+Backport of upstream wlroots commit 4ce0bb2b182c3e900a780f11e5389cc9dc609c5a
+(master, 2026-12-08; not on the 0.20 branch), "virtual-keyboard: close
+keymap fd on early returns" (upstream issue 4173), reduced to the hunk
+that applies to 0.20.3: a keymap request on an inert virtual keyboard
+leaked the file descriptor the client passed, so a client could exhaust
+the compositor's descriptors.  (The other upstream hunk is for a keymap
+format check that 0.20.3 does not have.)  No CVE.
+
+--- a/types/wlr_virtual_keyboard_v1.c
++++ b/types/wlr_virtual_keyboard_v1.c
+@@ -41,6 +41,7 @@
+ 	struct wlr_virtual_keyboard_v1 *keyboard =
+ 		wlr_virtual_keyboard_v1_from_resource(resource);
+ 	if (keyboard == NULL) {
++		close(fd);
+ 		return;
+ 	}
+ 

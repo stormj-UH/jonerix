@@ -12,7 +12,12 @@
 #                  with a key.
 #   DROPBEAR_PORT  [address:]port to listen on (default 22).
 #
-# Host keys live in /etc/dropbear and are generated on first start.
+# The service offers one host key, /etc/dropbear/dropbear_ed25519_host_key,
+# generated on first start. Older versions also generated and offered an
+# ECDSA P-256 key (dropbear_ecdsa_host_key), which dropbear 2026.94 and
+# earlier could leak through signing time (CVE-2026-146431); it is no
+# longer generated or offered and may be deleted. To offer another key as
+# well, add "-r /etc/dropbear/<file>" to DROPBEAR_OPTS.
 #
 # There is deliberately no reload: dropbear has no SIGHUP handler, so a
 # HUP kills the listener. New flags take effect on `rc-service sshd restart`,
@@ -25,7 +30,7 @@ name="sshd"
 description="Dropbear SSH daemon"
 
 command="/bin/dropbear"
-command_args="-R -p ${DROPBEAR_PORT} -P /run/dropbear.pid ${DROPBEAR_OPTS}"
+command_args="-r /etc/dropbear/dropbear_ed25519_host_key -p ${DROPBEAR_PORT} -P /run/dropbear.pid ${DROPBEAR_OPTS}"
 pidfile="/run/dropbear.pid"
 
 depend() {
@@ -40,10 +45,5 @@ start_pre() {
     if [ ! -f /etc/dropbear/dropbear_ed25519_host_key ]; then
         einfo "Generating Ed25519 host key"
         dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key || return 1
-    fi
-
-    if [ ! -f /etc/dropbear/dropbear_ecdsa_host_key ]; then
-        einfo "Generating ECDSA host key"
-        dropbearkey -t ecdsa -s 256 -f /etc/dropbear/dropbear_ecdsa_host_key || return 1
     fi
 }

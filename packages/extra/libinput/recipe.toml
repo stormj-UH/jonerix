@@ -6,26 +6,31 @@
 # scroll method selection, etc.
 #
 # We deliberately skip libwacom (drawing-tablet metadata DB — needs
-# glib + json-glib, neither in jonerix) and udev (no udev in jonerix).
-# The non-udev path is supported upstream via the libinput.h "path"
-# backend: callers (compositors) open /dev/input/event* manually and
-# pass FDs into libinput_path_create_context().  Compositors targeting
-# jonerix must use this backend.
+# glib + json-glib, neither in jonerix) and the Lua plugin loader.
+# libudev comes from libudev-zero (no udev daemon in jonerix): the udev
+# backend (libinput_udev_create_context, used by wlroots) enumerates
+# devices through it, and the path backend works as well.
 #
 # MIT-licensed.
 
 [package]
 name = "libinput"
-version = "1.31.2"
+version = "1.31.3"
+# 1.31.3: CVE-2026-50292 (libinput-device-group printed a device's phys
+# unescaped: udev property injection) and hardening against malicious
+# devices (extreme or inverted absinfo ranges, totem division by zero,
+# invalid pad strip values).  patches/0001 (upstream a487280e, 1.32.0)
+# completes the sanitizer for strings longer than 512 bytes.
+# Lua plugins are disabled explicitly (an auto feature).
 license = "MIT"
-description = "Input handling for Wayland compositors and X.Org evdev driver (path backend only — no udev/libwacom). Acceleration, gestures, tap-to-click, palm rejection."
+description = "Input handling for Wayland compositors (libinput library and libinput tool): pointer acceleration, gestures, tap-to-click, palm rejection. Devices found through libudev-zero; no libwacom, no Lua plugins"
 
 [source]
-# GitLab archive tarball.  Extracts as `libinput-1.31.2/` (the dash-
-# version naming GitLab uses for tag archives), so no extraction-path
-# workaround needed.
-url = "https://gitlab.freedesktop.org/libinput/libinput/-/archive/1.31.2/libinput-1.31.2.tar.gz"
-sha256 = "507a40b8a74568ed7c2bd05acf2e15ee3d9f4703102dca86d4f6a804e73bf1f6"
+# GitLab archive tarball (upstream publishes no release tarball).
+# Extracts as `libinput-1.31.3/` (the dash-version naming GitLab uses for
+# tag archives), so no extraction-path workaround needed.
+url = "https://gitlab.freedesktop.org/libinput/libinput/-/archive/1.31.3/libinput-1.31.3.tar.gz"
+sha256 = "b6749bf6f1890f6631c0a70a027c35fec9d2e096a39f720548896e41474a9854"
 
 [build]
 # Meson + samurai.
@@ -41,15 +46,14 @@ sha256 = "507a40b8a74568ed7c2bd05acf2e15ee3d9f4703102dca86d4f6a804e73bf1f6"
 #                             ARCHITECTURAL CHOICE consistent with
 #                             libevdev (matching style for the input
 #                             stack).
-#   udev-dir       /lib/udev — installs the (otherwise harmless)
-#                             quirks data files here.  No udev daemon
-#                             reads them on jonerix; consumers using
-#                             libinput's path backend reference the
-#                             files via /lib/udev/quirks-*.quirks
-#                             explicitly via the libinput context.
-#                             ARCHITECTURAL CHOICE: shipping the data
-#                             files is cheap (<200 KB) and keeps the
-#                             library functional if udev is ever added.
+#   lua-plugins    disabled — an auto feature; keeps the plugin loader
+#                             out even when lua is on the build host.
+#   udev-dir       /lib/udev — the udev callouts (libinput-device-group,
+#                             libinput-fuzz-*) and their rules go here.
+#                             No udev daemon runs them on jonerix; they
+#                             are shipped so the package matches upstream
+#                             if a device manager that runs udev rules
+#                             is ever added.
 #   zshcompletiondir  no    — we ship zsh but completions live in
 #                             /share/zsh/site-functions; libinput's
 #                             default would write to /share/zsh/vendor-
@@ -59,6 +63,10 @@ sha256 = "507a40b8a74568ed7c2bd05acf2e15ee3d9f4703102dca86d4f6a804e73bf1f6"
 system = "custom"
 configure = """
 set -e
+if ! grep -qF 'return strndup(str, slen);' src/util-strings.h; then
+    echo "libinput: patches/0001-util-str_sanitize-truncate-unsanitized-return.patch is not applied" >&2
+    exit 1
+fi
 # Strip jpkg's --rtlib/--unwindlib from CFLAGS for the meson probe
 # phase — see fontconfig recipe.
 export CFLAGS="-Os -pipe -fstack-protector-strong -fPIE -D_FORTIFY_SOURCE=2"
@@ -73,6 +81,7 @@ meson setup build \
   -Ddocumentation=false \
   -Ddebug-gui=false \
   -Dtests=false \
+  -Dlua-plugins=disabled \
   -Dudev-dir=/lib/udev \
   -Dzshcompletiondir=no
 """
@@ -89,9 +98,8 @@ find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || t
 # Runtime:
 #   libevdev      — input event handling on top of which libinput sits.
 #   mtdev         — multitouch translation (always loaded).
-#   libudev-zero  — drop-in libudev ABI stub (no systemd/eudev).
-#                   Compositors must use libinput's path backend; the
-#                   stub's enumeration API returns empty.
+#   libudev-zero  — libudev replacement (no systemd/eudev) that the
+#                   udev backend and the tools enumerate devices with.
 runtime = ["musl", "libevdev", "mtdev", "libudev-zero"]
 # Build:
 #   python3          — meson runs python3 helpers for quirks generation.

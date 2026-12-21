@@ -5,7 +5,7 @@
 # Exit 0 on success (state confirmed off, or already off).
 # Exit non-zero only if both attempts (with and without -b) fail.
 #
-# Part of jonerix-raspi5-fixups — MIT License
+# Part of jonerix-raspi5-fixups — 0BSD License
 
 IFACE="${1:-eth0}"
 

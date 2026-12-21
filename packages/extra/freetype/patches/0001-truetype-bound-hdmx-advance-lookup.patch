@@ -1,0 +1,36 @@
+From 023fd06e3dbe84ab7327ddddd9fe851824fe1ade Mon Sep 17 00:00:00 2001
+From: Alejandro Pacheco <alepacheco99@gmail.com>
+Date: Wed, 14 Oct 2026 09:52:54 +0200
+Subject: [PATCH] [truetype] Bound 'hdmx' advance lookup for incremental
+ glyphs.
+
+With the incremental interface, `tt_glyph_load` accepts glyph indices beyond
+`num_glyphs`, but the 'hdmx' records only hold `num_glyphs` widths.
+
+* src/truetype/ttgload.c (TT_Load_Glyph): Don't use `loader.widthp`
+  for glyph indices outside of the font's glyph range.
+
+Upstream commit: https://gitlab.freedesktop.org/freetype/freetype/-/commit/023fd06e3dbe84ab7327ddddd9fe851824fe1ade
+jonerix: not in a FreeType release yet (2.15.0 is the newest). Bounds
+the hdmx advance lookup for glyph indices beyond the table (incremental
+glyph loading).
+
+diff --git a/src/truetype/ttgload.c b/src/truetype/ttgload.c
+index f66536164..b2f15042b 100644
+--- a/src/truetype/ttgload.c
++++ b/src/truetype/ttgload.c
+@@ -2642,6 +2642,14 @@
+     if ( error )
+       goto Exit;
+ 
++#ifdef FT_CONFIG_OPTION_INCREMENTAL
++    /* The incremental interface accepts glyph indices beyond   */
++    /* `num_glyphs`, but the `hdmx` records only cover the font */
++    /* glyphs; use the scaled advance for the others.           */
++    if ( glyph_index >= (FT_UInt)face->root.num_glyphs )
++      loader.widthp = NULL;
++#endif
++
+     /* done if we are only interested in the `hdmx` advance */
+     if ( load_flags & FT_LOAD_ADVANCE_ONLY         &&
+          !( load_flags & FT_LOAD_VERTICAL_LAYOUT ) &&

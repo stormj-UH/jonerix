@@ -1,48 +1,48 @@
-# Mesa — the OpenGL / OpenGL ES / EGL / GBM / Vulkan stack.  Built for
-# the two hardware paths jonerix actually targets:
+# Mesa: OpenGL, OpenGL ES, EGL and GBM for Wayland compositors and
+# clients.  Drivers built:
 #
-#   * Raspberry Pi 5 (aarch64)  — VideoCore VII GPU
-#       Gallium driver: v3d        (OpenGL ES 3.1, OpenGL 3.3)
-#       Vulkan driver:  broadcom   (Vulkan 1.2)
-#       Also kmsro for headless KMS + zink for OpenGL-on-Vulkan fallback.
-#   * WSL2 on Windows 11/12 (x86_64)
-#       Gallium driver: TBD       (d3d12 driver requires DirectX-Headers
-#                                   from microsoft/DirectX-Headers; the
-#                                   meson wrap tries to git-clone a tag
-#                                   but jonerix's gitredoxide doesn't
-#                                   resolve `--branch <tag>` against
-#                                   refs/tags. Needs a separate
-#                                   directx-headers package or a vendored
-#                                   subprojects/ tarball.  llvmpipe is
-#                                   the working WSL fallback for now —
-#                                   software OpenGL via host CPU.)
+#   * v3d       Raspberry Pi 5 (VideoCore VII) OpenGL ES 3.1 / OpenGL 3.3;
+#               kmsro pairs it with the vc4 display controller.
+#   * llvmpipe  CPU rendering on both architectures; also what a WSL2
+#               guest gets (the d3d12 driver needs DirectX-Headers, which
+#               jonerix does not package).
+#   * broadcom  Vulkan driver for the Pi 5, and zink (OpenGL on Vulkan).
+#               Both need a Vulkan loader (libvulkan.so.1), which jonerix
+#               does not ship yet: the ICD manifest is installed, but
+#               nothing loads it.
 #
-# Plus llvmpipe as the universal CPU fallback (for both archs), and
-# zink to bridge OpenGL to Vulkan on the Pi (lets GL apps go through
-# the better-featured BCM driver).
-#
-# Mesa is MIT.  The big optional pieces we don't ship — vaapi, vdpau,
-# omx, xa — are also MIT, but pull in non-permissive deps (libva is
-# MIT-licensed but pulls libdrm-amdgpu / nouveau drivers via udev
-# probes; we disable them at the source level).
+# Not built: X11/GLX, VA-API, OpenCL (rusticl), Mesa's tools.
 
 [package]
 name = "mesa"
-version = "25.0.7-r1"
-# 25.0.7-r1: declare libudev-zero as a runtime and build dependency (the
-# loader and libgbm link libudev.so.1), and take mako/yaml/packaging from
-# vendored sdists instead of pip at build time.
+version = "26.3.2"
+# 26.3.2: fixes CVE-2026-40393 (NIR/SPIR-V stack arrays sized from shader
+# data) and the confidential issues 15052 (glGenerateMipmap level clamp)
+# and 13281 (nir_opt_if constant replacement); the 25.0 series is closed.
+# 26.x removed the osmesa, gallium-vdpau, gallium-xa, gallium-nine and
+# intel-clc options, so they are no longer passed. patches/0001 keeps the
+# GLSL grammars buildable with byacc. libxkbcommon is dropped from the
+# dependencies: nothing in Mesa links it.
 license = "MIT"
-description = "Mesa 3D graphics library — OpenGL / OpenGL ES / EGL / GBM / Vulkan. Pi 5 (v3d + broadcom Vulkan) + WSL2 (d3d12) + llvmpipe CPU fallback"
+description = "Mesa 3D graphics: OpenGL, OpenGL ES 2/3, EGL and GBM for Wayland, with the v3d driver (Raspberry Pi 5) and llvmpipe (CPU, also under WSL2); ships the broadcom Vulkan driver and zink, which need a Vulkan loader jonerix does not provide"
 
 [source]
-url = "https://archive.mesa3d.org/mesa-25.0.7.tar.xz"
-sha256 = "592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6"
+url = "https://archive.mesa3d.org/mesa-26.3.2.tar.xz"
+sha256 = "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d"
 
 [build]
 system = "custom"
 configure = """
 set -e
+
+# jpkg skips a missing patches/ directory without an error: stop unless
+# patches/0001 (byacc-compatible grammar directives) is applied.
+for g in src/compiler/glsl/glsl_parser.yy src/compiler/glsl/glcpp/glcpp-parse.y src/mesa/program/program_parse.y; do
+    if grep -qF '%define parse.error' "$g"; then
+        echo "mesa: patches/0001-byacc-error-verbose.patch is not applied ($g)" >&2
+        exit 1
+    fi
+done
 
 # Same meson `cc.has_type` workaround as fontconfig/harfbuzz — strip
 # the linker-only flags from CFLAGS so compile-only probes under
@@ -107,21 +107,21 @@ rm -rf "$PWD/.pydeps-src"
 export PYTHONPATH="$PYDEPS${PYTHONPATH:+:$PYTHONPATH}"
 python3 -c 'import mako, markupsafe, yaml, packaging.version'
 
-# Drivers selected: v3d (Pi 5) + d3d12 (WSL) + llvmpipe (CPU fallback)
-# + zink (OpenGL → Vulkan; lets the Pi's BCM Vulkan driver back GL).
-# kmsro is auto-pulled by v3d for the DRM render path.
+# Drivers: v3d (Pi 5) + llvmpipe (CPU) + zink (OpenGL on Vulkan); kmsro
+# is pulled in by v3d.  Vulkan: broadcom.  Platform: Wayland only (no
+# X11 in jonerix); EGL also gets surfaceless and drm (GBM).
 #
-# Vulkan: broadcom (Pi 5 VideoCore VII).  swrast (CPU) optional.
+# LLVM (shared libLLVM) is needed by llvmpipe; RTTI is off to match how
+# jonerix builds LLVM.
 #
-# Platforms: wayland only.  We don't have X11 in jonerix.
+# Optional dependencies are pinned so the result does not depend on what
+# happens to be installed in the build root: libdisplay-info (EDID
+# details for VK_KHR_display) and SPIRV-Tools (debug dumps) stay off,
+# expat/zlib/zstd are required.  EGL_WL_bind_wayland_display is not built
+# (26.x default, -Dlegacy-wayland): wlroots carries its own wl_drm.
 #
-# LLVM: required for llvmpipe + d3d12 shader compilation.  Use shared
-# libLLVM from jonerix's llvm package.  Mesa 25.0 supports LLVM 21.
-#
-# Disabled wholesale: glx (no X11), omx/vdpau/va (video accel pulls in
-# more deps), opencl (huge, separate concern), xa (X-only), gallium-
-# extra-hud (debug overlay), tools (no need for shader compilers as
-# standalone binaries).
+# Disabled: glx (no X11), VA-API, rusticl/OpenCL, Microsoft CLC, the
+# extra HUD, lm-sensors, valgrind, libunwind, perfetto, tests and tools.
 CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib STRIP=llvm-strip \
 PYTHON3="$PYTHON3" \
 meson setup build \
@@ -140,27 +140,26 @@ meson setup build \
   -Dgbm=enabled \
   -Dglvnd=disabled \
   -Dglx=disabled \
-  -Dosmesa=false \
-  -Dshared-glapi=enabled \
   -Dllvm=enabled \
   -Dshared-llvm=enabled \
-  -Dgallium-vdpau=disabled \
   -Dgallium-va=disabled \
-  -Dgallium-xa=disabled \
-  -Dgallium-nine=false \
   -Dgallium-rusticl=false \
   -Dgallium-extra-hud=false \
   -Dvideo-codecs= \
   -Dmicrosoft-clc=disabled \
-  -Dintel-clc=auto \
   -Dlmsensors=disabled \
   -Dvalgrind=disabled \
   -Dlibunwind=disabled \
   -Dperfetto=false \
   -Dbuild-tests=false \
   -Dinstall-mesa-clc=false \
-  -Dinstall-intel-clc=false \
-  -Dtools=
+  -Dtools= \
+  -Ddisplay-info=disabled \
+  -Dspirv-tools=disabled \
+  -Dexpat=enabled \
+  -Dxmlconfig=enabled \
+  -Dzlib=enabled \
+  -Dzstd=enabled
 """
 build = """set -e
 # The codegen steps run under samu, not meson; they need the same
@@ -177,28 +176,30 @@ if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm 
 # (they're text), keep .drm/.vk drivers as shipped.
 find "$DESTDIR/lib" -type f -name 'lib*.so*' -exec llvm-strip --strip-unneeded {} ';' 2>/dev/null || true
 find "$DESTDIR/lib/dri" -type f -name '*.so*' -exec llvm-strip --strip-unneeded {} ';' 2>/dev/null || true
-find "$DESTDIR/lib/dri" -type f -name '*_dri.so' -exec llvm-strip --strip-unneeded {} ';' 2>/dev/null || true
+find "$DESTDIR/lib/gbm" -type f -name '*.so*' -exec llvm-strip --strip-unneeded {} ';' 2>/dev/null || true
 find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || true
 """
 
 [depends]
-# Runtime:
-#   libdrm        — DRM ioctls (Pi 5 v3d, llvmpipe via /dev/dri)
-#   wayland       — Wayland platform support (EGL_PLATFORM_WAYLAND_KHR)
-#   libxkbcommon  — keyboard handling for compositors that link Mesa
-#   libllvm       — shader compilation (llvmpipe, d3d12 compute)
-#   libcxx        — Mesa is C/C++; shader IR is C++ heavy
-#   expat         — XML parsing (loader config, ICD discovery)
+# Runtime (what the shipped libraries link):
+#   libdrm        — DRM ioctls (v3d, kmsro, GBM, Vulkan WSI)
+#   wayland       — libEGL and the Vulkan WSI link wayland-client/-server
+#   libllvm       — libgallium links libLLVM.so (llvmpipe JIT)
+#   libcxx        — libc++, libc++abi and libunwind (C++ code, compiler-rt)
+#   libudev-zero  — the Vulkan display WSI in libvulkan_broadcom links
+#                   libudev.so.1
+#   expat         — driconf XML (xmlconfig)
 #   zlib + zstd   — shader cache compression
-#   libudev-zero  — the loader and GBM link libudev.so.1 for device
-#                   lookup; libudev-zero provides it without udev.
-runtime = ["musl", "libcxx", "libdrm", "wayland", "libxkbcommon", "libllvm", "libudev-zero", "expat", "zlib", "zstd"]
+runtime = ["musl", "libcxx", "libdrm", "wayland", "libllvm", "libudev-zero", "expat", "zlib", "zstd"]
 
 # Build deps additionally:
 #   meson + samurai          — build system
 #   pkgconf                  — dep probing
 #   python3                  — codegen scripts (mako/yaml/packaging are
 #                              vendored sdists, see configure)
+#   byacc + flex + m4oxide   — GLSL, glcpp and ARB program parsers
+#                              (flex runs m4)
 #   clang / lld              — toolchain
-#   wayland-protocols        — XML protocol files for the wayland-egl path
-build = ["clang", "meson", "samurai", "pkgconf", "python3", "byacc", "flex", "m4oxide", "wayland", "wayland-protocols", "libxkbcommon", "libdrm", "libudev-zero", "libcxx", "libllvm", "expat", "zlib", "zstd", "jonerix-headers"]
+#   wayland-protocols        — >= 1.49 for 26.3 (protocol XML)
+#   jonerix-headers          — kernel uAPI headers
+build = ["clang", "meson", "samurai", "pkgconf", "python3", "byacc", "flex", "m4oxide", "wayland", "wayland-protocols", "libdrm", "libudev-zero", "libcxx", "libllvm", "expat", "zlib", "zstd", "jonerix-headers"]

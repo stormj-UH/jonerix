@@ -1,0 +1,41 @@
+From 57bbc1dc2a223877b409ff5f6756ca9216d83254 Mon Sep 17 00:00:00 2001
+From: Samuel Willows <samuelwillows@seasnail1.dev>
+Date: Tue, 1 Dec 2026 12:26:12 +0000
+Subject: [PATCH] osc: kitty notifications: fix overflow with reply[512]
+
+Upstream commit: https://codeberg.org/dnkl/foot/commit/57bbc1dc2a223877b409ff5f6756ca9216d83254
+jonerix: on foot master (2026-12-04), not in a release yet (1.28.0 is
+the newest). An OSC 99 query with a long id overflowed the fixed
+512-byte reply buffer, and the checked xsnprintf() then aborted foot.
+
+diff --git a/osc.c b/osc.c
+index e04428aa..16d93c88 100644
+--- a/osc.c
++++ b/osc.c
+@@ -580,6 +580,7 @@ IGNORE_WARNING("-Wpedantic")
+ static bool
+ verify_kitty_id_is_valid(const char *id)
+ {
++    // 420+ bytes
+     const size_t len = strlen(id);
+ 
+     for (size_t i = 0; i < len; i++) {
+@@ -748,13 +749,13 @@ kitty_notification(struct terminal *term, char *string)
+ 
+                 const char *terminator = term->vt.osc.bel ? "\a" : "\033\\";
+ 
+-                char reply[512];
+-                size_t n = xsnprintf(
+-                    reply, sizeof(reply),
++                char *reply = xasprintf(
+                     "\033]99;i=%s:p=?;p=%s:a=%s:o=%s:u=%s:c=1:w=1:s=system,silent,error,warn,warning,info,question%s",
+-                    reply_id, p_caps, a_caps, when_caps, u_caps, terminator);
++                    reply_id, p_caps, a_caps, when_caps, u_caps, terminator
++                );
++                term_to_slave(term, reply, strlen(reply));
+ 
+-                term_to_slave(term, reply, n);
++                free(reply);
+                 goto out;
+             }
+             break;

@@ -9,7 +9,7 @@
 #     /bin/ip       — iproute2-style binary
 #     /bin/brctl    — Linux bridge utility
 #     /bin/netstat  — classic socket/route/interface table dump
-#   WRITTEN FROM SCRATCH (jonerix BSD-3-Clause):
+#   WRITTEN FROM SCRATCH (jonerix, MIT):
 #     /bin/arp      — kernel ARP cache (rtnetlink RTM_GETNEIGH dump,
 #                     NeighSet for static entries, NeighDel for -d)
 #     /bin/arping   — ARP probe / DAD / gratuitous announce via
@@ -56,9 +56,26 @@
 #         aborts), reads real fd names, names programs by argv[0]; -l
 #         lists unconnected UDP; both address families by default; the
 #         listing prints once instead of repeating earlier tables.
+#
+# r3: built with Go 1.27.5 (the Go standard library is linked in).
+#   0005  ifconfig: -a is accepted; the listing always showed interfaces
+#         that are down, but "-a" was taken for an interface name.
+#   0006  route: del matches any scope and protocol; "route del -net
+#         PREFIX" failed with "no such process" for routes added with a
+#         gateway or by other programs.
+#   tests/netns-smoke.sh exercises all 11 tools in a private network
+#   namespace; the build runs its loopback part where it may create one.
+#
+# NOT COVERED (use netlink or another tool): ip rule, ip netns and the
+# other ip objects outside address/link/route/neigh/monitor/tunnel/
+# tuntap/tcpmetrics/vrf/xfrm.  ifconfig gives an address without a
+# prefix or netmask /32 (not the classful mask), replaces every IPv4
+# address on the interface, and prints "prefixlen" where net-tools
+# prints "netmask".  arp -a prints the same table as arp.  arping -D
+# counts ARP replies only.
 
 name = "jonerix-netutils"
-version = "0.2.0-r2"
+version = "0.2.0-r3"
 # License of THIS package's deliverables (the 11 binaries in /bin) is a
 # mix: 8 of the 11 cmds (arp, arping, ifconfig, route, iptunnel, tunctl,
 # ss, ethtool) are MIT, written from scratch and (C) 2026 Jon-Erik G.
@@ -70,7 +87,7 @@ version = "0.2.0-r2"
 # licensed end-to-end; the MIT files are individually labelled inside
 # the source tree (see LICENSE.MIT) and stay MIT-licensed regardless.
 license = "BSD-3-Clause AND MIT"
-description = "Network userspace tools (ip, brctl, netstat, arp, arping, ifconfig, route, iptunnel, tunctl, ss, ethtool) — Go implementations, replaces iproute-go + toybox network applets"
+description = "Network userspace tools (ip, brctl, netstat, arp, arping, ifconfig, route, iptunnel, tunctl, ss, ethtool) — Go implementations of a subset of each (no ip rule or ip netns); replaces iproute-go + toybox network applets"
 
 # `replaces` lets jpkg accept the conflict for /bin/{ip,brctl,netstat,
 # arp,arping,ifconfig,route,iptunnel,tunctl,ss,ethtool} with whoever
@@ -93,9 +110,18 @@ set -e
 # Pure-Go, statically linked. Same flags iproute-go used so the
 # resulting binaries behave identically.
 export CGO_ENABLED=0
+export GOTOOLCHAIN=local
 export GOFLAGS="-mod=vendor"
 export GOPROXY=off
 export GOSUMDB=off
+
+# The Go standard library is linked in: refuse a toolchain older than
+# the one 1.2.5 rebuilds every Go package with.
+gover=$(go env GOVERSION)
+case "$gover" in
+    go1.27.[5-9]*|go1.27.[1-9][0-9]*|go1.2[89]*|go1.[3-9][0-9]*|go[2-9]*) ;;
+    *) echo "jonerix-netutils: needs go >= 1.27.5, found $gover" >&2; exit 1 ;;
+esac
 mkdir -p bin
 
 # All 11 commands live under cmds/core/<name>/. Loop so we get an
@@ -113,6 +139,12 @@ done
 bin/ip -V
 bin/ss -tulpn >/dev/null
 bin/netstat -tulpn >/dev/null 2>&1
+
+# ip, ifconfig, ss and netstat against the loopback of a private network
+# namespace.  The script only ever works inside a namespace it created
+# itself, and says so and exits 0 where it may not create one.  Without
+# NETNS_SMOKE_ONLY it goes on to the other tools, which need veth or TUN.
+NETNS_SMOKE_ONLY=lo sh "$RECIPE_DIR/tests/netns-smoke.sh" "$PWD/bin"
 """
 install = """
 set -e
@@ -120,25 +152,12 @@ for cmd in ip brctl netstat arp arping ifconfig route iptunnel tunctl ss ethtool
     install -Dm755 "bin/$cmd" "$DESTDIR/bin/$cmd"
 done
 
-# Strip Go's embedded /lib64 dynamic-linker reference. Same trick the
-# rclone and buildkit recipes use — null-pad /lib64 -> /lib\\0\\0 so
-# an ELF reader doesn't see a phantom interpreter path. CGO is off so
-# nothing actually consults the field at runtime; this is cosmetic
-# for binwalk / debuggers.
-python3 - "$DESTDIR" <<'PYEOF' || true
-import os, sys
-root = sys.argv[1]
-bindir = os.path.join(root, "bin")
-for name in os.listdir(bindir):
-    p = os.path.join(bindir, name)
-    if not os.path.isfile(p): continue
-    with open(p, "rb") as fh: d = fh.read()
-    n = d.count(b"/lib64")
-    if n:
-        d = d.replace(b"/lib64", b"/lib\\x00\\x00")
-        with open(p, "wb") as fh: fh.write(d)
-        print(f"netutils lib64-fix: replaced {n} refs in {p}")
-PYEOF
+# CGO_ENABLED=0 binaries are static and carry no interpreter path.  jpkg
+# refuses a package with "/lib64" in it; name the file if that changes.
+if grep -l '/lib64' "$DESTDIR"/bin/*; then
+    echo "jonerix-netutils: /lib64 found in the files listed above" >&2
+    exit 1
+fi
 
 for cmd in ip brctl netstat arp arping ifconfig route iptunnel tunctl ss ethtool; do
     llvm-strip --strip-all "$DESTDIR/bin/$cmd" 2>/dev/null || true

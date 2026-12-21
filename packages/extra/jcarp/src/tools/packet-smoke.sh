@@ -59,6 +59,8 @@ WORK_DIR=$(mktemp -d "$TMP_DIR/jcarp-smoke.XXXXXX")
 CONFIG="$WORK_DIR/jcarp-smoke.conf"
 TCPDUMP_LOG="$WORK_DIR/tcpdump.log"
 
+# The file holds a passphrase: for the owner alone.
+umask 077
 cat >"$CONFIG" <<EOF
 interface=lo
 vhid=42
@@ -92,7 +94,10 @@ wait "$TCPDUMP_PID" || {
 }
 TCPDUMP_PID=
 
-if ! awk '/proto/ && /112/ && /ttl 255/ && /224\.0\.0\.18/ { found=1 } END { exit(found ? 0 : 1) }' "$TCPDUMP_LOG"; then
+# tcpdump -vv prints the IP header (TTL, protocol) on one line and the
+# addresses on the next, so the fields are looked for in the whole capture.
+if ! awk '{ all = all " " $0 }
+    END { exit(all ~ /ttl 255,/ && all ~ /proto [A-Za-z]* ?\(112\)/ && all ~ /> 224\.0\.0\.18:/ ? 0 : 1) }' "$TCPDUMP_LOG"; then
     printf '%s\n' "error: tcpdump did not confirm expected CARP packet fields" >&2
     printf '%s\n' "captured output:" >&2
     cat "$TCPDUMP_LOG" >&2

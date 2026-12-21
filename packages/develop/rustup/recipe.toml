@@ -1,12 +1,20 @@
 [package]
 name = "rustup"
-version = "1.29.0-r1"
+version = "1.29.4"
 license = "MIT OR Apache-2.0"
 description = "Rust toolchain manager (standalone rustup/rustup-init, no jpkg-owned proxy replacement)"
 
 # rustup is packaged separately from the jpkg-managed `rust` toolchain. This
 # package installs rustup and rustup-init only; it deliberately does not install
 # rustc/cargo/rustdoc proxy names over the system compiler owned by `rust`.
+#
+# The binary is upstream's static musl build, so its TLS and archive code is
+# whatever that build embeds.  1.29.4 embeds rustls 0.23.49 (fixes
+# CVE-2026-123613, CVE-2026-123611), rustls-webpki 0.103.17 (fixes
+# CVE-2026-111943, the eMudhra intermediates with compromised keys, and
+# CVE-2026-93599 to 93602) and tar 0.4.46 (fixes CVE-2026-33055,
+# CVE-2026-33056).  The sha256 values are the ones upstream publishes next
+# to each binary (rustup-init.sha256).
 
 [build]
 system = "custom"
@@ -36,11 +44,11 @@ find_vendored_file() {
 
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
-    FILE="rustup-init-1.29.0-aarch64-unknown-linux-musl"
-    SHA="88761caacddb92cd79b0b1f939f3990ba1997d701a38b3e8dd6746a562f2a759"
+    FILE="rustup-init-1.29.4-aarch64-unknown-linux-musl"
+    SHA="d1a89ace81f633bc00a712e34a95fb4131609ac7f1f1719657742709b18116c7"
 else
-    FILE="rustup-init-1.29.0-x86_64-unknown-linux-musl"
-    SHA="9cd3fda5fd293890e36ab271af6a786ee22084b5f6c2b83fd8323cec6f0992c1"
+    FILE="rustup-init-1.29.4-x86_64-unknown-linux-musl"
+    SHA="a397e77f0ad7c5238e11a33ac1b3dfe93afe226fe58eea5193b137046c9e1fce"
 fi
 
 RUSTUP_SRC=$(find_vendored_file "$FILE") || {
@@ -123,6 +131,13 @@ The package also ships:
 
 `rustup default stable` installs upstream Rust toolchains, not the jpkg-managed
 `*-jonerix-linux-musl` system toolchain.
+
+Upstream's `*-unknown-linux-musl` toolchains link `libgcc_s.so.1`, the GCC
+unwinder, which jonerix does not ship: its unwinder is LLVM's
+`libunwind.so.1` from the `libcxx` package. Only the `go` package adds the
+name `/lib/libgcc_s.so.1` for it. Without that name, `rustc` and `cargo`
+from a rustup toolchain stop at start-up with "Error loading shared library
+libgcc_s.so.1". Install `libcxx` and `go` before using one.
 DOC
 chmod 0644 "$DESTDIR/share/doc/rustup/JONERIX.md"
 

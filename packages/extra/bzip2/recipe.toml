@@ -1,12 +1,32 @@
 [package]
 name = "bzip2"
-version = "1.0.8-r2"
+version = "1.0.8-r3"
 # bzip2's own licence is a 4-clause-BSD-style "bzip2 and libbzip2
 # licence". Compatible with every other permissive licence we
 # ship and explicitly not GPL. SPDX id: bzip2-1.0.6 (same wording
 # applies through 1.0.8).
 license = "bzip2-1.0.6"
 description = "Block-sorting file compressor (bzip2 + libbz2, clang/musl build, no GNU)"
+# r3: bzip2recover carries every upstream fix made since 1.0.8 (there
+# is no newer release); with patches/0001-0009 bzip2recover.c is the
+# file at upstream commit f5dfc96063. libbz2 and bzip2 are unchanged.
+#   0001  CVE-2026-42250: off-by-one let the block scan write one
+#         entry past the bStart/bEnd/rbStart/rbEnd tables.
+#   0002  block offsets are printed with %llu. musl's printf fails on
+#         %Lu and leaves EINVAL in errno; the end-of-file test that
+#         0004 corrects took that for a read error, so 1.0.8-r2 stopped
+#         with "I/O error reading ..., Invalid argument" before it
+#         wrote a single block file.
+#   0003  no unsigned underflow when a block ends before it starts.
+#   0004  errno is cleared before getc, so a read error is told apart
+#         from end of file.
+#   0005, 0006  input is closed, and the last block file is flushed
+#         when the input ends early.
+#   0007  no crash when started with an empty argument vector.
+#   0008  the output file name is built with snprintf.
+#   0009  recNNNNN block files are created with O_EXCL and mode 0600:
+#         bzip2recover no longer follows a symlink planted at the
+#         predictable name and no longer overwrites existing files.
 
 [source]
 url = "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz"
@@ -25,6 +45,11 @@ system = "custom"
 configure = ""
 build = """
 set -e
+# jpkg applies patches/*.patch before this runs. The result has to be
+# upstream's bzip2recover.c at commit f5dfc96063: toybox patch can put a
+# hunk in the wrong place without failing.
+sum=$(sha256sum < bzip2recover.c)
+[ "${sum%% *}" = aa73e6348bf420f0857b1accf94d955f10e2cfc7872e1440d6b883888ec25de8 ] || { echo "bzip2: patched bzip2recover.c is not the upstream file" >&2; exit 1; }
 export CC=clang
 export AR=llvm-ar
 export RANLIB=llvm-ranlib

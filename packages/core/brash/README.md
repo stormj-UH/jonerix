@@ -1,6 +1,6 @@
 # brash
 
-`brash` is a clean-room Rust reimplementation of GNU Bash 5.3 — full surface (`[[ ]]`, regex, indexed and associative arrays, here-docs, command/arithmetic/process substitution, traps, history, mapfile/declare/printf/test/read/compgen). Byte-equivalent to bash 5.3 across the upstream test suite plus 1100+ realworld / dash-POSIX / mksh / shellcheck / shfmt corpora. License: MIT.
+`brash` is a clean-room Rust reimplementation of GNU Bash 5.3 (`[[ ]]`, regex, indexed and associative arrays, here-docs, command/arithmetic/process substitution, traps, job control, history, a restricted shell, `help`, mapfile/declare/printf/test/read/compgen). Release 1.0.28 is byte-identical with GNU bash 5.3.20 on 562 cases across 15 differential corpora (realworld scripts, dash POSIX, mksh and busybox edge cases, shellcheck snippets, bashisms, fuzz); the known differences are listed in `brash(1)`. License: MIT.
 
 This directory is the in-tree jonerix package — the upstream Rust project lives on a private Forgejo at `castle.great-morpho.ts.net:3000/jonerik/brash`. [`install.sh`](install.sh) is mirrored from there for public reach.
 
@@ -15,14 +15,14 @@ curl -fsSL https://raw.githubusercontent.com/stormj-UH/jonerix/main/packages/cor
 Or with options:
 
 ```sh
-sh install.sh --version 1.0.26 --prefix /usr/local --arch aarch64
+sh install.sh --version 1.0.28 --prefix /usr/local --arch aarch64
 ```
 
 Flags:
 
 | Flag                       | Default       | Meaning                                                                 |
 |----------------------------|---------------|-------------------------------------------------------------------------|
-| `--version VER`            | `1.0.26`      | Published `.jpkg` version to fetch                                       |
+| `--version VER`            | `1.0.28`      | Published `.jpkg` version to fetch                                       |
 | `--prefix DIR`             | `/usr/local`  | Install root                                                             |
 | `--arch ARCH`              | `uname -m`    | `aarch64` or `x86_64`                                                    |
 | `--register-shell`         | off           | Append `$PREFIX/bin/brash` to `/etc/shells`                              |
@@ -41,7 +41,7 @@ The script downloads `brash-<VERSION>-<ARCH>.jpkg` from the `stormj-UH/jonerix` 
 ```
 $PREFIX/bin/brash
 $PREFIX/share/licenses/brash/LICENSE
-$PREFIX/share/man/...                  (if shipped)
+$PREFIX/share/man/man1/brash.1
 ```
 
 `/etc/shells` registration and the `bash` symlink are **opt-in** — pass the flags above, or accept the interactive prompts (when stdin is a tty). The installer never modifies `/etc/shells` without explicit consent. Writing `/etc/shells` needs root; the script suggests `sudo` when run unprivileged.

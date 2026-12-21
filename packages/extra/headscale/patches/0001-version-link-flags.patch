@@ -1,0 +1,52 @@
+Let the link step set the version and commit headscale reports.
+
+jonerix-local change, not an upstream commit. docs/setup/install/source.md
+(v0.29.8) tells source builds to pass
+-X github.com/juanfont/headscale/hscontrol/types.Version=<tag> and
+-X github.com/juanfont/headscale/hscontrol/types.GitCommitHash=<commit>,
+but 0.29.8 has neither variable: the version comes only from the Go build
+information, which a build from a source archive (no .git) lacks. Such a
+build reports "dev" in `headscale version`, in the API and to the
+database version check (hscontrol/db/versioncheck.go), which skips
+dev builds. This adds the two documented variables; when set they
+override what the build information says.
+
+--- a/hscontrol/types/version.go
++++ b/hscontrol/types/version.go
+@@ -38,6 +38,19 @@
+ 	return sb.String()
+ }
+ 
++// Version and GitCommitHash can be set at link time, as
++// docs/setup/install/source.md describes:
++//
++//	-X github.com/juanfont/headscale/hscontrol/types.Version=v0.29.8
++//	-X github.com/juanfont/headscale/hscontrol/types.GitCommitHash=<commit>
++//
++// A build from a source archive has no VCS information, so without them
++// it reports the version "dev" and skips the database version check.
++var (
++	Version       string
++	GitCommitHash string
++)
++
+ var buildInfo = sync.OnceValues(debug.ReadBuildInfo)
+ 
+ var GetVersionInfo = sync.OnceValue(func() *VersionInfo {
+@@ -53,6 +66,16 @@
+ 		Dirty: false,
+ 	}
+ 
++	defer func() {
++		if Version != "" {
++			info.Version = Version
++		}
++
++		if GitCommitHash != "" {
++			info.Commit = GitCommitHash
++		}
++	}()
++
+ 	buildInfo, ok := buildInfo()
+ 	if !ok {
+ 		return info

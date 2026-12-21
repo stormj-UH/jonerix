@@ -1,12 +1,20 @@
 [package]
 name = "xz"
-version = "5.8.2-r2"
+version = "5.8.5"
 license = "0BSD"
 description = "XZ compression utilities and liblzma (with development headers)"
+# 5.8.5 carries the fixes of three security releases: CVE-2026-34743
+# (lzma_index_append overflow, 5.8.3), GHSA-5qpq-xqfv-j9pg (invalid
+# write when a .lzma/.lz decoder is reused after an allocation failure,
+# 5.8.4), GHSA-vhhh-g38j-pr8q, GHSA-jvh7-x64f-69mg and
+# GHSA-6237-3fq8-r2hg (LZMA2 and threaded encoder, x86 BCJ, 5.8.5),
+# plus the xzgrep option injection and the xz --files use-after-free.
+# From 5.8.5 the default thread count and memory limit follow the
+# cgroup v2 cpu.max and memory.max of the calling process.
 
 [source]
-url = "https://github.com/tukaani-project/xz/releases/download/v5.8.2/xz-5.8.2.tar.xz"
-sha256 = "890966ec3f5d5cc151077879e157c0593500a522f413ac50ba26d22a9a145214"
+url = "https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.xz"
+sha256 = "753b33d20371fc0765e202763ef7771000b255fcb0b73951cf8c2baa86be47d2"
 
 [build]
 system = "cmake"
@@ -21,7 +29,7 @@ build = "samu -C build -j$(nproc)"
 # `cmake --install` per-component pulls both. Runtime must come
 # first so the namelink has something to point at.
 install = """set -e
-# xz 5.8.2 defines a handful of install components; iterate all
+# xz 5.8 defines a handful of install components; iterate all
 # the ones we want (excludes Documentation since we strip man
 # pages from jonerix images anyway). The liblzma runtime and
 # development components are mandatory; the command symlink sets

@@ -54,7 +54,7 @@
 #   1 = WARN (replace soon)
 #   2 = ERROR (replace now)
 #
-# Part of jonerix-raspi5-fixups — MIT License.
+# Part of jonerix-raspi5-fixups — 0BSD License.
 
 VERBOSE=0
 case "${1:-}" in

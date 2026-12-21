@@ -1,0 +1,128 @@
+From: jonerix
+Subject: [PATCH] linux executors: run the tools from /bin
+
+jonerix has no /sbin and /usr is a link to /, so the paths the dhcp,
+wifi, vrf and bridge executors hard-code (/sbin/dhcpcd, /usr/sbin/dhclient,
+/sbin/udhcpc, /sbin/wpa_passphrase, /sbin/wpa_supplicant,
+/usr/sbin/iwconfig, /sbin/ip, /sbin/bridge, /sbin/brctl) never exist:
+"inet dhcp" stanzas failed with "could not find a supported DHCP
+implementation". Point them at /bin, where jonerix packages install
+these programs.
+
+Local change, not an upstream commit: upstream 0.13.0 still hard-codes
+/sbin in these executors (only bridge moved to which(1), in e64aa3e6a9).
+
+--- a/executor-scripts/linux/bridge
++++ b/executor-scripts/linux/bridge
+@@ -122,8 +122,8 @@
+ }
+ 
+ set_bridge_opts() {
+-	[ -x /sbin/bridge ] && set_bridge_opts_iproute2 && return 0
+-	[ -x /sbin/brctl ] && set_bridge_opts_brctl && return 0
++	[ -x /bin/bridge ] && set_bridge_opts_iproute2 && return 0
++	[ -x /bin/brctl ] && set_bridge_opts_brctl && return 0
+ }
+ 
+ 
+--- a/executor-scripts/linux/dhcp
++++ b/executor-scripts/linux/dhcp
+@@ -4,9 +4,9 @@
+ 
+ determine_implementation() {
+ 	[ -n "$IF_DHCP_PROGRAM" ] && echo "$IF_DHCP_PROGRAM" && return
+-	[ -x /sbin/dhcpcd ] && echo "dhcpcd" && return
+-	[ -x /usr/sbin/dhclient ] && echo "dhclient" && return
+-	[ -x /sbin/udhcpc ] && echo "udhcpc" && return
++	[ -x /bin/dhcpcd ] && echo "dhcpcd" && return
++	[ -x /bin/dhclient ] && echo "dhclient" && return
++	[ -x /bin/udhcpc ] && echo "udhcpc" && return
+ 	echo "could not find a supported DHCP implementation"
+ 	exit 1
+ }
+@@ -18,7 +18,7 @@
+ 		[ -n "$IF_DHCP_VENDOR" ] && optargs="$optargs -i $IF_DHCP_VENDOR"
+ 		[ -n "$IF_DHCP_CLIENT_ID" ] && optargs="$optargs -i $IF_DHCP_CLIENT_ID"
+ 		[ -n "$IF_DHCP_LEASETIME" ] && optargs="$optargs -l $IF_DHCP_LEASETIME"
+-		${MOCK} /sbin/dhcpcd $optargs $IFACE
++		${MOCK} /bin/dhcpcd $optargs $IFACE
+ 		;;
+ 	dhclient)
+ 		# Specific config file given?
+@@ -26,14 +26,14 @@
+ 			optargs="$optargs -cf $IF_DHCP_CONFIG"
+ 		fi
+ 
+-		${MOCK} /usr/sbin/dhclient -pf /var/run/dhclient.$IFACE.pid $optargs $IFACE
++		${MOCK} /bin/dhclient -pf /var/run/dhclient.$IFACE.pid $optargs $IFACE
+ 		;;
+ 	udhcpc)
+ 		optargs=$(eval echo $IF_UDHCPC_OPTS)
+ 		[ -n "$IF_DHCP_HOSTNAME" ] && optargs="$optargs -x hostname:$IF_DHCP_HOSTNAME"
+ 		[ -n "$IF_DHCP_CLIENT_ID" ] && optargs="$optargs -c $IF_DHCP_CLIENT_ID"
+ 		[ -n "$IF_DHCP_SCRIPT" ] && optargs="$optargs -s $IF_DHCP_SCRIPT"
+-		${MOCK} /sbin/udhcpc -b -R -p /var/run/udhcpc.$IFACE.pid -i $IFACE $optargs
++		${MOCK} /bin/udhcpc -b -R -p /var/run/udhcpc.$IFACE.pid -i $IFACE $optargs
+ 		;;
+ 	*)
+ 		;;
+@@ -43,7 +43,7 @@
+ stop() {
+ 	case "$1" in
+ 	dhcpcd)
+-		${MOCK} /sbin/dhcpcd -k $IFACE
++		${MOCK} /bin/dhcpcd -k $IFACE
+ 		;;
+ 	dhclient)
+ 		${MOCK} kill -9 $(cat /var/run/dhclient.$IFACE.pid) 2>/dev/null
+--- a/executor-scripts/linux/vrf
++++ b/executor-scripts/linux/vrf
+@@ -1,12 +1,12 @@
+ #!/bin/sh
+ handle_init() {
+-	${MOCK} /sbin/ip link $1 $IFACE type vrf table $IF_VRF_TABLE
+-	${MOCK} /sbin/ip rule $1 iif $IFACE table $IF_VRF_TABLE
+-	${MOCK} /sbin/ip rule $1 oif $IFACE table $IF_VRF_TABLE
++	${MOCK} /bin/ip link $1 $IFACE type vrf table $IF_VRF_TABLE
++	${MOCK} /bin/ip rule $1 iif $IFACE table $IF_VRF_TABLE
++	${MOCK} /bin/ip rule $1 oif $IFACE table $IF_VRF_TABLE
+ }
+ 
+ handle_member() {
+-	${MOCK} /sbin/ip link set $IFACE master $IF_VRF_MEMBER
++	${MOCK} /bin/ip link set $IFACE master $IF_VRF_MEMBER
+ }
+ 
+ [ -n "$VERBOSE" ] && set -x
+--- a/executor-scripts/linux/wifi
++++ b/executor-scripts/linux/wifi
+@@ -47,7 +47,7 @@
+ 	[ -z "$IF_WIFI_PSK" ] && die "wifi-psk not set"
+ 
+ 	# We use a pipeline here to avoid leaking PSK into the process name.
+-	(echo "$IF_WIFI_PSK" | /sbin/wpa_passphrase "$IF_WIFI_SSID") >$WIFI_CONFIG_PATH
++	(echo "$IF_WIFI_PSK" | /bin/wpa_passphrase "$IF_WIFI_SSID") >$WIFI_CONFIG_PATH
+ 
+ 	[ ! -e "$WIFI_CONFIG_PATH" ] && die "failed to write temporary config: $WIFI_CONFIG_PATH"
+ }
+@@ -67,9 +67,9 @@
+ 		# If there is no config file located at $WIFI_CONFIG_PATH, generate one.
+ 		[ ! -e "$WIFI_CONFIG_PATH" ] && generate_config
+ 
+-		/sbin/wpa_supplicant $WPA_SUPPLICANT_OPTS
++		/bin/wpa_supplicant $WPA_SUPPLICANT_OPTS
+ 	else
+-		/usr/sbin/iwconfig $IFACE essid -- "$IF_WIFI_SSID" ap any
++		/bin/iwconfig $IFACE essid -- "$IF_WIFI_SSID" ap any
+ 	fi
+ }
+ 
+@@ -103,7 +103,7 @@
+ 	if use_supplicant; then
+ 		stop_wpa_supplicant
+ 	else
+-		/usr/sbin/iwconfig $IFACE essid any
++		/bin/iwconfig $IFACE essid any
+ 	fi
+ }
+ 

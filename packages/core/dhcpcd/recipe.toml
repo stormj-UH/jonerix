@@ -1,6 +1,6 @@
 [package]
 name = "dhcpcd"
-version = "10.1.0-r11"
+version = "10.1.0-r12"
 license = "BSD-2-Clause"
 description = "RFC2131-compliant DHCP client daemon"
 # r10: /etc/init.d/dhcpcd uses #!/bin/openrc-run (jonerix has no
@@ -21,6 +21,16 @@ description = "RFC2131-compliant DHCP client daemon"
 # manifest does not list it). r11 also adds `denyinterfaces tailscale0`
 # when the config lacks it -- dhcpcd watching tailscale0 raced a tailscaled
 # restart on tormenta and exited, leaving every lease unrenewed.
+#
+# r12: patches/ carries upstream commits rebased to 10.1.0 (the set Debian
+# trixie ships in 1:10.1.0-11+deb13u5): 75289ca (CVE-2026-14258, RA with a
+# zero-length option looped), 708b4a5 (CVE-2026-56116, RA route-info
+# leak), 5733d3c (CVE-2026-56113) and 2f00c7b (CVE-2026-56114), both
+# DHCPv6 prefix delegation, 78ea09e (CVE-2026-56117, control socket
+# use-after-free), 117742d (CVE-2025-70102, config parser NULL
+# dereference) and eac7152 (dhcpcd exited when another program deleted
+# its address). 10.5.x is not taken: it has open regressions (upstream
+# issues 779, 785, 722).
 
 [source]
 url = "https://github.com/NetworkConfiguration/dhcpcd/releases/download/v10.1.0/dhcpcd-10.1.0.tar.xz"

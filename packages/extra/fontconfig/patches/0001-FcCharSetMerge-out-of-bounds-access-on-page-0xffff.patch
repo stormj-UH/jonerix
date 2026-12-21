@@ -1,0 +1,57 @@
+From 16aa5c1a372093045ad02736b0ab99e3cfd94f32 Mon Sep 17 00:00:00 2001
+From: Akira TAGOH <akira@tagoh.org>
+Date: Fri, 13 Nov 2026 20:24:11 +0900
+Subject: [PATCH] Fix out-of-bounds access in FcCharSetMerge when merging page
+ 0xffff
+
+FcCharSetMerge walks the pages of both charsets in order.  Once every
+page of the destination charset has been consumed, the loop used the
+sentinel value ~0 to stand in for "there are no more pages".  Page
+numbers are stored as 16 bits, so that sentinel became 0xffff -- which
+is itself a valid page number, covering the characters U+FFFF00 through
+U+FFFFFF.
+
+As a result, when the source charset contained page 0xffff and the
+destination had already run out of pages, the sentinel compared equal to
+that real page.  The merge then treated it as an existing page and read
+the leaf one entry past the end of the destination's leaf array.
+
+Widen the page-number comparison variables to 32 bits so the sentinel
+(0xffffffff) can no longer equal any valid page number.  The 0xffff page
+is then correctly appended instead.
+
+Changelog: security
+(cherry picked from commit c7bf68576c6b6c58292b8af8ae9e4c3bde27c8ab)
+
+Upstream commit: https://gitlab.freedesktop.org/fontconfig/fontconfig/-/commit/16aa5c1a372093045ad02736b0ab99e3cfd94f32
+jonerix: first released in 2.18.4.  Rebased to 2.16.0 (src/fccharset.c
+only; 2.18 reformatted the file, the change is the same).  The upstream
+regression test (test/test-charset-merge.c) is left out because tests
+are not built.
+
+--- a/src/fccharset.c
++++ b/src/fccharset.c
+@@ -517,7 +517,7 @@
+ FcCharSetMerge (FcCharSet *a, const FcCharSet *b, FcBool *changed)
+ {
+     int		ai = 0, bi = 0;
+-    FcChar16	an, bn;
++    FcChar32	an, bn;
+ 
+     if (!a || !b)
+ 	return FcFalse;
+@@ -536,6 +536,14 @@
+ 
+     while (bi < b->num)
+     {
++	/*
++	 * Once a is exhausted, use a sentinel greater than any valid page
++	 * number.  Page numbers are 16-bit (FcCharSetNumbers is FcChar16), so
++	 * 0xffff is itself a legitimate page (chars U+FFFF00..U+FFFFFF).  Keep
++	 * an/bn as FcChar32 so the ~0 sentinel never collides with a real page;
++	 * otherwise a b page of 0xffff would be unioned into a leaf one past the
++	 * end of a's leaves array instead of being appended.
++	 */
+ 	an = ai < a->num ? FcCharSetNumbers(a)[ai] : ~0;
+ 	bn = FcCharSetNumbers(b)[bi];
+ 

@@ -80,6 +80,8 @@ WORK_DIR=$(mktemp -d "$TMP_DIR/jcarp-daemon.XXXXXX")
 CONFIG="$WORK_DIR/jcarp-daemon.conf"
 LOG="$WORK_DIR/jcarp-daemon.log"
 
+# The file holds a passphrase: for the owner alone.
+umask 077
 cat >"$CONFIG" <<EOF
 interface=$INTERFACE
 vhid=42

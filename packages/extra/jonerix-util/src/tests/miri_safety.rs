@@ -1,17 +1,14 @@
-//! Miri-compatible safety tests for jonerix-util.
+//! Layout and invariant tests for the types the binaries build on.
 //!
-//! These tests exercise the safe wrappers and data structures WITHOUT making
-//! actual syscalls (which Miri cannot execute). They verify:
-//!   - Memory layout and alignment of #[repr(C)] structs
-//!   - Correct behaviour of pure-computation helpers
-//!   - No UB in the safe interface layer (as detected by Miri's stacked-borrows
-//!     and tree-borrows models)
+//! They exercise the safe wrappers and data structures without making
+//! the system calls themselves, and check:
+//!   - memory layout and alignment of the #[repr(C)] structs
+//!   - the pure-computation helpers
+//!   - the invariants of the ValidFd and IoPriority newtypes
 //!
-//! Run with:
-//!   cargo +nightly miri test --test miri_safety
-//!
-//! These tests also pass under normal `cargo test` — no special setup needed
-//! for CI, only Miri adds its UB-detection instrumentation on top.
+//! They run as ordinary `cargo test` tests. They are written so that
+//! they can also run under Miri (`cargo +nightly miri test --test
+//! miri_safety`); nothing in the package build does that.
 
 use std::mem;
 
@@ -100,19 +97,29 @@ fn validfd_rejects_negative() {
 
 #[test]
 fn validfd_accepts_zero_and_positive() {
-    // fd 0 is valid (stdin)
-    let fd = jxutil::ValidFd::new(0);
-    assert!(fd.is_some());
-    assert_eq!(fd.unwrap().as_raw(), 0);
+    // Dropping a ValidFd closes the descriptor, and these numbers belong
+    // to the test process (0 is stdin), so every value is forgotten
+    // instead of dropped.
+    for n in [0, 42] {
+        let fd = jxutil::ValidFd::new(n).expect("non-negative descriptors are accepted");
+        assert_eq!(fd.as_raw(), n);
+        mem::forget(fd);
+    }
+}
 
-    let fd = jxutil::ValidFd::new(42);
-    assert!(fd.is_some());
-    assert_eq!(fd.unwrap().as_raw(), 42);
-
-    // Don't actually drop these — they'd try to close(2) real fds.
-    // Use mem::forget to prevent the Drop impl from firing.
-    mem::forget(jxutil::ValidFd::new(0));
-    mem::forget(jxutil::ValidFd::new(42));
+#[test]
+fn validfd_closes_its_descriptor_on_drop() {
+    // A descriptor we own: /dev/null.
+    let fd = jxutil::open_rdonly("/dev/null").expect("open /dev/null");
+    let n = fd.as_raw();
+    let path = format!("/proc/self/fd/{}", n);
+    assert!(std::path::Path::new(&path).exists());
+    // O_CLOEXEC is set, so the descriptor cannot leak into a child.
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", n)).expect("fdinfo");
+    let flags = info.lines().find_map(|l| l.strip_prefix("flags:")).expect("flags line").trim();
+    assert_ne!(u32::from_str_radix(flags, 8).expect("octal flags") & 0o2000000, 0, "O_CLOEXEC not set");
+    drop(fd);
+    assert!(!std::path::Path::new(&path).exists(), "descriptor {} still open after drop", n);
 }
 
 // ── CLONE_NEW* flag exclusivity ────────────────────────────────────────────

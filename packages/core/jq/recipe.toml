@@ -1,12 +1,19 @@
 [package]
 name = "jq"
-version = "1.8.1"
+version = "1.8.2"
 license = "MIT"
 description = "Lightweight and flexible command-line JSON processor"
 
+# 1.8.2: security release, 16 CVEs and four further advisories. Among them
+# CVE-2026-32316 (heap overflow appending to strings), CVE-2026-49839 (heap
+# overflow in --rawfile), CVE-2026-40164 (hash-collision denial of service;
+# the hash seed is now random) and stack overflows on deeply nested input
+# (CVE-2026-33947, CVE-2026-40612, CVE-2026-43896, CVE-2026-47770), which
+# are now errors. The bundled oniguruma stays at 6.9.10.
+
 [source]
-url = "https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-1.8.1.tar.gz"
-sha256 = "2be64e7129cecb11d5906290eba10af694fb9e3e7f9fc208a311dc33ca837eb0"
+url = "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-1.8.2.tar.gz"
+sha256 = "71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af"
 
 [build]
 system = "custom"

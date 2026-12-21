@@ -285,7 +285,7 @@ jobs:
           case "${{ inputs.package }}" in
             rustup)
               rm -f sources/rustup-init-*-unknown-linux-musl
-              gh release download source-rustup-v1.29.0 \
+              gh release download source-rustup-v1.29.4 \
                 --repo "$GITHUB_REPOSITORY" \
                 --pattern "rustup-init-*-unknown-linux-musl" \
                 --dir sources
@@ -482,7 +482,7 @@ jobs:
           case "${{ inputs.package }}" in
             rustup)
               rm -f sources/rustup-init-*-unknown-linux-musl
-              gh release download source-rustup-v1.29.0 \
+              gh release download source-rustup-v1.29.4 \
                 --repo "$GITHUB_REPOSITORY" \
                 --pattern "rustup-init-*-unknown-linux-musl" \
                 --dir sources

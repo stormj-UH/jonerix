@@ -1,15 +1,22 @@
 [package]
 name = "pcre2"
-version = "10.47"
+version = "10.50"
 license = "BSD-3-Clause"
 description = "Perl Compatible Regular Expressions library (v2)"
 
 [source]
-url = "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.47/pcre2-10.47.tar.gz"
-sha256 = "c08ae2388ef333e8403e670ad70c0a11f1eed021fd88308d7e02f596fcd9dc16"
+url = "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.gz"
+sha256 = "6b82c13aec938cc8187e31d067277160ebd2262524c3ecd2dbf392511d623e4d"
 
 [build]
 system = "cmake"
+# 10.50 fixes the JIT and pcre2_compile() out-of-bounds writes of
+# GHSA-46fg-xrp3-pq67, GHSA-xp6h-2mfg-88g9, GHSA-x6q9-rrjj-fq64 and
+# GHSA-x6g7-56qr-5xwv; 10.49 fixed CVE-2026-103111 and 10.48 CVE-2026-89160.
+# pcre2grep is built without libz and libbz2: CMake would otherwise link
+# whichever of the two it finds on the build host, and the package depends
+# on musl only. patches/0001 removes the lib64 directory names that
+# pcre2-config 10.50 lists: jpkg refuses to package a file that names one.
 configure = """cmake -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang \
@@ -19,6 +26,8 @@ configure = """cmake -B build -G Ninja \
   -DBUILD_SHARED_LIBS=ON \
   -DBUILD_STATIC_LIBS=OFF \
   -DPCRE2_BUILD_PCRE2GREP=ON \
+  -DPCRE2_SUPPORT_LIBZ=OFF \
+  -DPCRE2_SUPPORT_LIBBZ2=OFF \
   -DPCRE2_SUPPORT_JIT=ON \
   -DPCRE2_SUPPORT_UNICODE=ON \
   -DPCRE2_BUILD_TESTS=OFF"""
@@ -27,7 +36,7 @@ install = """DESTDIR=$DESTDIR cmake --install build
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
 find $DESTDIR/bin -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true
-find $DESTDIR/lib -name '*.so*' -exec llvm-strip --strip-unneeded {} \; 2>/dev/null || true
+find $DESTDIR/lib -name '*.so*' -type f -exec llvm-strip --strip-unneeded {} \; 2>/dev/null || true
 rm -rf $DESTDIR/share/man $DESTDIR/share/doc $DESTDIR/lib/pkgconfig $DESTDIR/lib/cmake"""
 
 [depends]

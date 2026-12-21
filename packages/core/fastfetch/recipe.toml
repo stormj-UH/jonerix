@@ -1,10 +1,12 @@
 [package]
 name = "fastfetch"
-version = "2.36.1-r2"
-# r2 ships config.jsonc and logo.txt byte for byte as the images used to
-# overlay them (config/defaults/etc/fastfetch, removed), so hosts built from
-# those images adopt r2 silently under jpkg 2.2.11.  Change them only in a
-# later revision.
+version = "2.36.1-r3"
+# r3: rebuilt only; the aarch64 r2 binary came from the clang 21.1.2 that
+# miscompiles at -O3 (llvm-project #166870).
+# config.jsonc and logo.txt are byte for byte what the images used to
+# overlay (config/defaults/etc/fastfetch, removed since r2), so hosts built
+# from those images adopt them silently under jpkg 2.2.11.  Do not change
+# them without a reason.
 license = "MIT"
 description = "Feature-rich system information tool"
 
@@ -27,5 +29,5 @@ find $DESTDIR/bin -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true
 find $DESTDIR/lib -name "*.so*" -type f -exec llvm-strip --strip-unneeded {} \; 2>/dev/null || true"""
 
 [depends]
-runtime = ["musl", "libcxx"]
-build = ["clang", "cmake", "samurai"]
+runtime = ["musl"]
+build = ["clang", "cmake", "samurai", "python3"]

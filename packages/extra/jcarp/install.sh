@@ -2,9 +2,10 @@
 # install.sh — jcarp curl|sh installer (POSIX, dash/mksh/busybox compatible)
 #
 # Downloads a published jcarp .jpkg from the stormj-UH/jonerix release pool,
-# verifies the JPKG header magic, extracts the zstd-compressed tar payload,
-# and installs the daemon binary, license, and man pages to a configurable
-# prefix. The OpenRC service file, default config, and CAP_NET_*  setcap
+# checks the JPKG header magic (not a signature or checksum: the download is
+# trusted as far as HTTPS to GitHub is), extracts the zstd-compressed tar
+# payload, and installs the daemon binary, license, and any man pages to a
+# configurable prefix. The OpenRC service file, default config, and CAP_NET_*  setcap
 # step are opt-in (interactive prompt or CLI flag).
 #
 # Usage:
@@ -12,7 +13,7 @@
 #   sh install.sh [options]
 #
 # Options:
-#   --version VER         jcarp .jpkg version              (default: 0.1.0-r1)
+#   --version VER         jcarp .jpkg version              (default: 0.1.1)
 #   --prefix DIR          install root                     (default: /usr/local)
 #   --arch ARCH           aarch64 | x86_64                 (default: uname -m)
 #   --with-init-script    install OpenRC service file
@@ -35,7 +36,7 @@
 set -eu
 
 # ── defaults ────────────────────────────────────────────────────────────────
-DEFAULT_VERSION="0.1.0-r1"
+DEFAULT_VERSION="0.1.1"
 RELEASE_TAG="packages"
 RELEASE_BASE="https://github.com/stormj-UH/jonerix/releases/download/${RELEASE_TAG}"
 
@@ -377,10 +378,10 @@ if [ "$need_next" -eq 1 ]; then
         printf '  - Provide a config (re-run with --with-config to drop the default):\n'
         printf '      sh install.sh --prefix %s --with-config --no-prompt\n' "$PREFIX"
         printf '    Then copy %s/etc/jcarp/jcarp.conf.default to\n' "$PREFIX"
-        printf '    %s/etc/jcarp/jcarp.conf and edit it.\n' "$PREFIX"
+        printf '    %s/etc/jcarp/jcarp.conf with mode 0600 and set your passphrase.\n' "$PREFIX"
     else
-        printf '  - Copy %s to\n' "$INSTALLED_CONFIG"
-        printf '    %s/etc/jcarp/jcarp.conf and edit it.\n' "$PREFIX"
+        printf '  - Copy it for root alone and set your passphrase (jcarp refuses the placeholder):\n'
+        printf '      install -m 600 %s %s/etc/jcarp/jcarp.conf\n' "$INSTALLED_CONFIG" "$PREFIX"
     fi
 
     if [ -z "$INSTALLED_INITD" ]; then

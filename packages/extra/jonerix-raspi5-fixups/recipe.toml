@@ -1,9 +1,58 @@
 [package]
 name = "jonerix-raspi5-fixups"
-version = "1.6.35"
+version = "1.6.36"
 arch = "aarch64"
 license = "0BSD"
-description = "Hardware fixups for jonerix on Raspberry Pi 5 (EEE, fan, onboard WiFi, OpenRC-backed reboot+poweroff, cold-reboot, wake-on-power, RTC coin-cell monitor, reset-cause boot traces + heartbeat, under-voltage hwmon, serial login, hardware watchdog, netconsole) + adduser safety + legacy bootstrap cleanup + fstab rescue + errors=remount-ro"
+description = "Hardware fixups for jonerix on Raspberry Pi 5 (EEE, fan, onboard WiFi, OpenRC-backed reboot+poweroff, cold-reboot, bootloader settings queued as an EEPROM update for the next boot (pi5-netboot-config, pi5-wake-on-power), RTC coin-cell monitor, reset-cause boot traces + heartbeat, under-voltage hwmon, serial login, hardware watchdog, netconsole) + adduser/addgroup safety + legacy bootstrap cleanup + fstab rescue + errors=remount-ro"
+# 1.6.36: the bootloader tools, the module helper and the install hooks.
+#   - pi5-netboot-config builds on pieeprom-2026-12-02 (default release,
+#     manufacturing version 3), fetched from a commit-pinned URL; every
+#     copy, cached or installed, must match the pinned sha256. It refuses
+#     an image older than the running bootloader (build time from
+#     /proc/device-tree/chosen/bootloader) and refuses when either build
+#     time is unknown. Partitioned (A/B) images are patched in place: the
+#     padding behind bootconf.txt is rebuilt, later sections stay put.
+#     pieeprom.sig carries the `ts:` line. New: cancel, queued, --boot,
+#     --config; a second edit starts from the queued update, and
+#     --config says that it replaces one.
+#   - pi5-wake-on-power only reads through the mailbox (the firmware's
+#     "set" call changes nothing); enable/disable queue POWER_OFF_ON_HALT
+#     through pi5-netboot-config, changing an update that is queued
+#     already (netboot settings, pi5-fw set) instead of replacing it, and
+#     judge "nothing to do" on that update. It reports the documented
+#     Pi 5 rule (POWER_OFF_ON_HALT with WAIT_FOR_POWER_BUTTON), not
+#     WAKE_ON_GPIO.
+#   - modprobe-shim runs as root on names an unprivileged user chooses:
+#     it accepts [A-Za-z0-9_-] only, compares names as fixed strings and
+#     decompresses into a mktemp -d directory under /run. fan-control and
+#     post_install load pwm-fan the same way; nothing uses /tmp.
+#   - adduser-safe checks name and UID (1000..65533, unused), fails on
+#     options it does not know instead of printing usage with status 0,
+#     and never duplicates a UID or group. addgroup-safe refuses the
+#     `addgroup USER GROUP` form (it used to create a group named GROUP).
+#   - pi5-wifi-connect matches an SSID as the exact quoted string, pipes
+#     the passphrase to wpa_passphrase (never an argument), restores the
+#     terminal on Ctrl-C and has no clear-text fallback.
+#   - No script needs awk. snooze (cron.d dispatcher; brings
+#     jonerix-logrotate) and xz (modules ship as .ko.xz) are declared.
+#   - Hooks act on the running system only: started services, module
+#     loads, sysctl and mounts are skipped in a chroot (image build, test
+#     root), where /proc and /sys belong to the build host; file edits in
+#     the root still happen there. A hook run on the installing host for
+#     another root (JPKG_HOST_HOOKS=1) does nothing.
+#   - fstab: errors=remount-ro was never added (jpkg hands hook text
+#     over as written, so the sed got doubled backslashes, failed, and
+#     the "added" message was printed anyway); the heal of lines that
+#     start with a backslash matched only doubled ones. Both now work,
+#     without sed -i. The orphan /etc/init.d/networking check now reads
+#     jpkg's file lists correctly (it never matched before).
+#   - Removal no longer points /bin/adduser, /bin/addgroup, /bin/reboot
+#     and /bin/poweroff (or the /sbin aliases) back at toybox, whose
+#     versions truncate the account files or skip the OpenRC shutdown
+#     (toybox r10/r11 stopped installing them); they stay absent unless
+#     an earlier version recorded another target that still exists.
+#     post_install records no previous target ("toybox" before).
+#   - tests/ runs in the build: stubs and fake trees, no hardware.
 # 1.6.35: login.defs is shadow's file and the operator's.  shadow ships it
 #   with LOGIN_TIMEOUT 0 (4.19.4-r11 stops rewriting it from a hook), so
 #   this package no longer seds it, and no longer restores its old
@@ -342,14 +391,19 @@ build = """
 [ "$(uname -m)" = "aarch64" ] || exit 0
 set -e
 cd "$RECIPE_DIR"
+# The package's tests: stub commands and fake /proc, /sys and /run trees
+# in a temporary directory. Nothing is loaded, flashed or configured.
+sh tests/run.sh
+B=$(mktemp -d)
+trap 'rm -rf "$B"' EXIT
 # eee-tool: single-file Rust program (no Cargo, no external deps).
 # Static-musl link so it runs on jonerix without libc lookup.
 rustc -O \
     -C strip=symbols \
     -C target-feature=+crt-static \
-    -o /tmp/eee-tool \
+    -o "$B/eee-tool" \
     src/eee-tool.rs
-install -Dm755 /tmp/eee-tool $DESTDIR/bin/eee-tool
+install -Dm755 "$B/eee-tool" $DESTDIR/bin/eee-tool
 install -Dm755 bin/disable-eee $DESTDIR/bin/disable-eee
 install -Dm755 init.d/disable-eee $DESTDIR/etc/init.d/disable-eee
 install -Dm755 init.d/fan-control $DESTDIR/etc/init.d/fan-control
@@ -413,7 +467,8 @@ install -Dm755 init.d/pi5-wifi     $DESTDIR/etc/init.d/pi5-wifi
 # `sudo pi5-wifi-connect` lists nearby SSIDs, prompts the user for
 # theirs + a passphrase (without echo), writes the network block to
 # /etc/wpa_supplicant/wpa_supplicant-wlan0.conf via wpa_passphrase,
-# and starts the wpa_supplicant_wlan0 OpenRC service.
+# and starts the wpa_supplicant_wlan0 OpenRC service. It needs the
+# wpa_supplicant package, which is not a dependency of this one.
 #
 # wpa_supplicant_wlan0 (init.d): no-op when the config file isn't
 # there; runs wpa_supplicant -B against the user-written config when
@@ -436,21 +491,21 @@ install -Dm755 bin/pi5-wifi-set-country $DESTDIR/bin/pi5-wifi-set-country
 rustc -O \
     -C strip=symbols \
     -C target-feature=+crt-static \
-    -o /tmp/pi5-fw \
+    -o "$B/pi5-fw" \
     src/pi5-fw.rs
-install -Dm755 /tmp/pi5-fw $DESTDIR/bin/pi5-fw
+install -Dm755 "$B/pi5-fw" $DESTDIR/bin/pi5-fw
 
-# pi5-wake-on-power: reads/writes the EEPROM bootloader config via
-# the VideoCore mailbox so the Pi 5 auto-boots after power is
-# restored (WAKE_ON_GPIO / POWER_OFF_ON_HALT). Python 3 stdlib only
-# (fcntl, os, struct, sys) — no pip deps, PSF-2.0.
+# pi5-wake-on-power: reads the bootloader config via the VideoCore
+# mailbox and reports what the board does on poweroff and when power
+# returns (POWER_OFF_ON_HALT / WAIT_FOR_POWER_BUTTON); enable/disable
+# queue a change through pi5-netboot-config. Python 3 stdlib only.
 install -Dm755 bin/pi5-wake-on-power $DESTDIR/bin/pi5-wake-on-power
 
 # pi5-netboot-config: jonerix's stand-in for rpi-eeprom-config (which is
-# Debian-flavoured + GPL and not in jonerix). Same VideoCore mailbox
-# plumbing as pi5-wake-on-power, but writes BOOT_ORDER / TFTP_IP /
-# TFTP_PREFIX so a Pi 5 can be flipped between SD-boot and TFTP-boot
-# with one command. Python 3 stdlib only.
+# Debian-flavoured + GPL and not in jonerix). Queues BOOT_ORDER /
+# TFTP_IP / TFTP_PREFIX (or any one setting) as pieeprom.upd +
+# pieeprom.sig on the boot partition for the bootloader's self-update.
+# Python 3 stdlib only.
 install -Dm755 bin/pi5-netboot-config $DESTDIR/bin/pi5-netboot-config
 
 # apply-pi5-boot-settings: idempotent shell helper that patches
@@ -532,7 +587,12 @@ install = ""
 # 1.6.33: openrc owns /etc/init.d/hwclock now. This package used to
 # ship it too, so jpkg's upgrade-clean removes it when 1.6.32 -> 1.6.33
 # drops it from the manifest. Keep a copy for post_install.
-pre_install = """if [ -f /etc/init.d/hwclock ] && [ ! -L /etc/init.d/hwclock ]; then
+pre_install = """# jpkg exports JPKG_ROOT for `--root X` and runs this hook chrooted into
+# X, where that host path does not exist and "/" is the target. Where it
+# does exist, the hook runs on the installing host for another root
+# (JPKG_HOST_HOOKS=1); every path below is absolute: skip.
+if [ "${JPKG_ROOT:-/}" != / ] && [ -d "$JPKG_ROOT" ]; then exit 0; fi
+if [ -f /etc/init.d/hwclock ] && [ ! -L /etc/init.d/hwclock ]; then
     mkdir -p /etc/jpkg/raspi5-fixups
     cp -p /etc/init.d/hwclock /etc/jpkg/raspi5-fixups/hwclock.keep 2>/dev/null || true
 fi
@@ -550,7 +610,22 @@ exit 0"""
 # the toybox adduser passwd-file-truncation bug. The Pi-specific parts
 # are guarded by /proc/device-tree/model; the adduser swap runs
 # unconditionally because the toybox bug affects every host.
-post_install = """# --- /etc/init.d/hwclock hand-back to openrc (1.6.33) ---
+post_install = """# jpkg exports JPKG_ROOT for `--root X` and runs this hook chrooted into
+# X, where that host path does not exist and "/" is the target. Where it
+# does exist, the hook runs on the installing host for another root
+# (JPKG_HOST_HOOKS=1); every path below is absolute: skip.
+if [ "${JPKG_ROOT:-/}" != / ] && [ -d "$JPKG_ROOT" ]; then exit 0; fi
+# "Live" is the booted system itself. In a chroot (image build, test
+# root) /proc and /sys are the build host's: there this hook only edits
+# files, and services, modules, sysctls and mounts wait for the boot.
+_live=
+if [ -e /run/openrc/softlevel ]; then
+    _r1=$(stat -L -c %d:%i / 2>/dev/null)
+    _r2=$(stat -L -c %d:%i /proc/1/root 2>/dev/null)
+    [ -n "$_r1" ] && [ "$_r1" = "$_r2" ] && _live=1
+fi
+
+# --- /etc/init.d/hwclock hand-back to openrc (1.6.33) ---
 if [ -f /etc/jpkg/raspi5-fixups/hwclock.keep ]; then
     if [ ! -e /etc/init.d/hwclock ]; then
         mv /etc/jpkg/raspi5-fixups/hwclock.keep /etc/init.d/hwclock
@@ -562,31 +637,12 @@ if [ -f /etc/jpkg/raspi5-fixups/hwclock.keep ]; then
 fi
 
 # --- adduser / addgroup safety (all hosts) ---
-# The actual `/bin/adduser -> adduser-safe` and `/bin/addgroup ->
-# addgroup-safe` symlinks ship in the tarball now (see install step
-# above) — manifest-tracked so toybox's post_install yield-loop can
-# auto-restore them. Here we ONLY back up the previous targets (if
-# any) so post_remove can restore them. The backup runs once; on
-# re-install we leave it alone.
-#
-# When the prev was already toybox (the common case — these wrappers
-# get installed onto a fresh jonerix image where /bin/adduser was a
-# toybox symlink), we still write `toybox` into adduser.prev so
-# post_remove restores that symlink. If for some reason adduser.prev
-# already exists from a previous install, we leave it alone so we
-# don't lose the original target across a `jpkg remove + install`
-# cycle.
+# `/bin/adduser -> adduser-safe` and `/bin/addgroup -> addgroup-safe`
+# ship in the package (manifest-tracked, so toybox's yield loop restores
+# them). No previous target is recorded: the package's links are in
+# place before this hook runs, and the only earlier target was toybox,
+# which post_remove never restores.
 mkdir -p /etc/jpkg/raspi5-fixups
-if [ ! -e /etc/jpkg/raspi5-fixups/adduser.prev ]; then
-    # Default to "toybox" as the prev target — that's what ships on
-    # every jonerix image. The actual readlink would have happened
-    # at extract time, but we're already past it; "toybox" is the
-    # conservative restore target.
-    echo toybox > /etc/jpkg/raspi5-fixups/adduser.prev
-fi
-if [ ! -e /etc/jpkg/raspi5-fixups/addgroup.prev ]; then
-    echo toybox > /etc/jpkg/raspi5-fixups/addgroup.prev
-fi
 
 # --- fstab rescue (Pi images shipped before 2026-04-16) ---
 # The initial jonerix Pi image baked a minimal /etc/fstab with only
@@ -606,10 +662,15 @@ if [ -f /etc/fstab ]; then
     # the file as a literal four-character backslash-n-hash sequence.
     # That malformed line stopped mount -a dead at the /boot partition
     # and left /boot unmounted at runtime. Remove any line starting
-    # with a literal backslash.
-    if grep -q '^\\\\' /etc/fstab 2>/dev/null; then
-        sed -i '/^\\\\/d' /etc/fstab
-        echo "raspi5-fixups: removed malformed header lines from /etc/fstab"
+    # with a literal backslash. jpkg hands this text over as written:
+    # the two backslashes below reach grep as the pattern for one (up to
+    # 1.6.35 there were four, which only matched a doubled backslash).
+    if grep -q '^\\' /etc/fstab 2>/dev/null; then
+        if grep -v '^\\' /etc/fstab > /etc/fstab.raspi5-fixups.new; then
+            cat /etc/fstab.raspi5-fixups.new > /etc/fstab
+            echo "raspi5-fixups: removed malformed header lines from /etc/fstab"
+        fi
+        rm -f /etc/fstab.raspi5-fixups.new
     fi
 
     _fstab_add() {
@@ -650,25 +711,38 @@ if [ -f /etc/fstab ]; then
     # of triggering a fail-safe read-only remount. Reproduced on
     # jonerix-tormenta 2026-04-16: inode 287372 had a bad extent header
     # and rm returned EUCLEAN when trying to truncate.
+    # No backslash in this sed: jpkg hands a hook's text over as written,
+    # so up to 1.6.35 the sed got "\\/" and "\\1\\2", failed with "bad
+    # pattern", and the message below was printed all the same. [/] and &
+    # need no escaping. Written through a copy (no sed -i), and cat keeps
+    # the file's owner and mode.
     if grep -E '^[^#].*[[:space:]]/[[:space:]]+ext4[[:space:]]' /etc/fstab | grep -vq 'errors='; then
-        sed -i -E '/^[^#].*[[:space:]]\\/[[:space:]]+ext4[[:space:]]/{
-            /errors=/!s|(ext4[[:space:]]+)([^[:space:]]+)|\\1\\2,errors=remount-ro|
-        }' /etc/fstab
-        echo "raspi5-fixups: added errors=remount-ro to root fstab entry"
-        # Live-apply immediately (kernel accepts remount with new errors=).
-        mount -o remount,errors=remount-ro / 2>/dev/null || true
+        sed -E '/^[^#].*[[:space:]][/][[:space:]]+ext4[[:space:]]/{
+            /errors=/!s|ext4[[:space:]]+[^[:space:]]+|&,errors=remount-ro|
+        }' /etc/fstab > /etc/fstab.raspi5-fixups.new
+        if grep -Eq '^[^#].*[[:space:]]/[[:space:]]+ext4[[:space:]]+[^[:space:]]*errors=remount-ro' /etc/fstab.raspi5-fixups.new; then
+            cat /etc/fstab.raspi5-fixups.new > /etc/fstab
+            echo "raspi5-fixups: added errors=remount-ro to root fstab entry"
+            # Live-apply immediately (kernel accepts remount with new errors=).
+            [ -n "$_live" ] && mount -o remount,errors=remount-ro / 2>/dev/null || true
+        else
+            echo "raspi5-fixups: could not add errors=remount-ro to the root entry of /etc/fstab" >&2
+        fi
+        rm -f /etc/fstab.raspi5-fixups.new
     fi
 
     # Live-mount anything not currently mounted. Best-effort; failures
     # are OK (e.g. /dev/pts needs mkdir in devtmpfs which only root can
     # do — we are root during post_install so this works).
-    if ! mountpoint -q /dev/pts 2>/dev/null; then
-        [ -d /dev/pts ] || mkdir /dev/pts 2>/dev/null || true
-        mount /dev/pts 2>/dev/null || true
+    if [ -n "$_live" ]; then
+        if ! mountpoint -q /dev/pts 2>/dev/null; then
+            [ -d /dev/pts ] || mkdir /dev/pts 2>/dev/null || true
+            mount /dev/pts 2>/dev/null || true
+        fi
+        mountpoint -q /sys 2>/dev/null || mount /sys 2>/dev/null || true
+        mountpoint -q /run 2>/dev/null || mount /run 2>/dev/null || true
+        mountpoint -q /tmp 2>/dev/null || mount /tmp 2>/dev/null || true
     fi
-    mountpoint -q /sys 2>/dev/null || mount /sys 2>/dev/null || true
-    mountpoint -q /run 2>/dev/null || mount /run 2>/dev/null || true
-    mountpoint -q /tmp 2>/dev/null || mount /tmp 2>/dev/null || true
 fi
 
 # --- pi5-cold-shutdown cleanup (1.6.23–1.6.24 leftovers) ---
@@ -713,7 +787,8 @@ if [ -e /etc/init.d/networking ] && [ ! -L /etc/init.d/networking ]; then
     owned=0
     for m in /var/db/jpkg/installed/*/files; do
         [ -f "$m" ] || continue
-        if grep -q "/etc/init.d/networking\\(\\s\\|$\\)" "$m" 2>/dev/null; then
+        # jpkg's list: "SHA256 MODE etc/init.d/networking[ -> TARGET]"
+        if grep -Eq '[[:space:]]/?etc/init[.]d/networking( ->|$)' "$m" 2>/dev/null; then
             owned=1
             break
         fi
@@ -733,22 +808,14 @@ fi
 # also takes over /sbin and /usr/sbin aliases that may exist in older
 # images outside jpkg's file database.
 if [ -x /bin/reboot-openrc ]; then
-    if [ -L /bin/reboot ] && [ ! -e /etc/jpkg/raspi5-fixups/reboot.prev ]; then
-        mkdir -p /etc/jpkg/raspi5-fixups
-        readlink /bin/reboot > /etc/jpkg/raspi5-fixups/reboot.prev 2>/dev/null || true
-    fi
     ln -sf reboot-openrc /bin/reboot
     [ -d /sbin ] && ln -sf /bin/reboot-openrc /sbin/reboot
     [ -d /usr/sbin ] && ln -sf /bin/reboot-openrc /usr/sbin/reboot
 fi
 
-# Same pattern for /bin/poweroff.  Stash the prior target so
-# post_remove can restore it (typically toybox).
+# Same pattern for /bin/poweroff. (No previous target is recorded: see
+# the adduser part above.)
 if [ -x /bin/poweroff-openrc ]; then
-    if [ -L /bin/poweroff ] && [ ! -e /etc/jpkg/raspi5-fixups/poweroff.prev ]; then
-        mkdir -p /etc/jpkg/raspi5-fixups
-        readlink /bin/poweroff > /etc/jpkg/raspi5-fixups/poweroff.prev 2>/dev/null || true
-    fi
     ln -sf poweroff-openrc /bin/poweroff
     [ -d /sbin ] && ln -sf /bin/poweroff-openrc /sbin/poweroff
     [ -d /usr/sbin ] && ln -sf /bin/poweroff-openrc /usr/sbin/poweroff
@@ -792,10 +859,12 @@ done
 # memory until the next boot and pi5-watchdog is not started now.
 _wd_old_running=
 if [ -f /etc/init.d/hw-watchdog ]; then
-    command -v rc-service >/dev/null 2>&1 && rc-service hw-watchdog stop >/dev/null 2>&1
-    if [ -f /run/hw-watchdog.pid ] && kill -0 "$(cat /run/hw-watchdog.pid)" 2>/dev/null; then
-        kill -TERM "$(cat /run/hw-watchdog.pid)" 2>/dev/null; sleep 2
-        kill -0 "$(cat /run/hw-watchdog.pid)" 2>/dev/null && _wd_old_running=1
+    if [ -n "$_live" ]; then
+        command -v rc-service >/dev/null 2>&1 && rc-service hw-watchdog stop >/dev/null 2>&1
+        if [ -f /run/hw-watchdog.pid ] && kill -0 "$(cat /run/hw-watchdog.pid)" 2>/dev/null; then
+            kill -TERM "$(cat /run/hw-watchdog.pid)" 2>/dev/null; sleep 2
+            kill -0 "$(cat /run/hw-watchdog.pid)" 2>/dev/null && _wd_old_running=1
+        fi
     fi
     rm -f /etc/runlevels/boot/hw-watchdog /etc/runlevels/default/hw-watchdog 2>/dev/null
     mkdir -p /etc/jpkg/raspi5-fixups/retired
@@ -875,12 +944,19 @@ if [ -f /lib/firmware/brcm/cyfmac43455-sdio-standard.bin ]; then
     ln -sf cyfmac43455-sdio-standard.bin /lib/firmware/brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.bin 2>/dev/null || true
 fi
 
-if [ -r /proc/device-tree/model ] && grep -q "Raspberry Pi 5" /proc/device-tree/model 2>/dev/null; then
+if [ -z "$_live" ]; then
+    echo "raspi5-fixups: not the running system (image build or chroot): no service started, no module loaded, no kernel setting changed; all of it applies at boot"
+elif [ -r /proc/device-tree/model ] && grep -q "Raspberry Pi 5" /proc/device-tree/model 2>/dev/null; then
     [ -e /sys/class/net/eth0 ] && /bin/disable-eee eth0 || true
     KVER=$(uname -r)
     MOD="/lib/modules/$KVER/kernel/drivers/hwmon/pwm-fan.ko.xz"
     if [ -f "$MOD" ] && [ ! -d /sys/class/thermal/cooling_device0 ]; then
-        xzcat "$MOD" > /tmp/pwm-fan.ko && insmod /tmp/pwm-fan.ko && rm -f /tmp/pwm-fan.ko || true
+        # Private directory under /run (mode 0700, random name), not /tmp.
+        _d=$(mktemp -d /run/raspi5-fixups.XXXXXXXX 2>/dev/null) || _d=
+        if [ -n "$_d" ]; then
+            xz -dc "$MOD" > "$_d/pwm-fan.ko" && insmod "$_d/pwm-fan.ko" || true
+            rm -rf "$_d"
+        fi
     fi
     # Live-apply the WiFi fixes so the user doesn't have to reboot:
     # point the kernel at a working modprobe and load the brcmfmac
@@ -933,11 +1009,8 @@ if [ -r /proc/device-tree/model ] && grep -q "Raspberry Pi 5" /proc/device-tree/
     done
 
     # Live-(re)start snooze-crond so the cron entries (disable-eee-watchdog,
-    # pi5-rtc-battery) actually fire on this install.  snooze-crond
-    # forks a snooze child per cron file at startup and never re-reads the
-    # directory afterwards, so a `start` when already running would silently
-    # keep the old cron contents.  Use `restart` so any cron.d/* file we
-    # just updated takes effect.
+    # pi5-rtc-battery) fire on this install without waiting for its next
+    # rescan of /etc/cron.d.
     if command -v rc-service >/dev/null 2>&1; then
         if rc-service snooze-crond status >/dev/null 2>&1; then
             rc-service snooze-crond restart 2>/dev/null || true
@@ -964,12 +1037,11 @@ if [ -r /proc/device-tree/model ] && grep -q "Raspberry Pi 5" /proc/device-tree/
         echo cold > /sys/kernel/reboot/mode 2>/dev/null || true
     fi
 
-    # --- wake-on-power: confirm current EEPROM state ---
-    # Print, don't mutate. Factory defaults already auto-boot on
-    # power restore (WAKE_ON_GPIO=1, POWER_OFF_ON_HALT=0), so most
-    # installs need nothing. Users who want the inverse run
-    # `sudo pi5-wake-on-power disable` and that preference sticks
-    # in EEPROM across installs/reboots.
+    # --- power-off / power-return: print the bootloader's settings ---
+    # Print, don't mutate. With the defaults (POWER_OFF_ON_HALT=0) the
+    # board boots by itself when power returns, so most installs need
+    # nothing. `sudo pi5-wake-on-power disable` queues the change to
+    # POWER_OFF_ON_HALT=1 for the next boot.
     if [ -x /bin/pi5-wake-on-power ]; then
         /bin/pi5-wake-on-power 2>&1 | sed 's/^/raspi5-fixups: /' || true
     fi
@@ -986,12 +1058,27 @@ exit 0"""
 
 # Tear down the runlevel symlinks that post_install created.
 # (jpkg removes manifest-owned files automatically; these symlinks are dynamic.)
-# Also restore the original /bin/adduser symlink if we have a record of it.
-post_remove = """rm -f /etc/runlevels/boot/pi5-drm-modules /etc/runlevels/default/pi5-drm-modules
+# A link target an earlier version recorded comes back only when it is not
+# toybox and still exists.
+post_remove = """# jpkg exports JPKG_ROOT for `--root X` and runs this hook chrooted into
+# X, where that host path does not exist and "/" is the target. Where it
+# does exist, the hook runs on the installing host for another root
+# (JPKG_HOST_HOOKS=1); every path below is absolute: skip.
+if [ "${JPKG_ROOT:-/}" != / ] && [ -d "$JPKG_ROOT" ]; then exit 0; fi
+rm -f /etc/runlevels/boot/pi5-drm-modules /etc/runlevels/default/pi5-drm-modules
 # pi5-watchdog (1.6.34): its init script is gone by now, but the feeder may
 # still run from memory. TERM its supervisor: the clean stop disarms the
 # watchdog. Leaving it armed with nothing feeding it would reset the board.
-[ -f /run/pi5-watchdog.pid ] && kill -TERM "$(cat /run/pi5-watchdog.pid)" 2>/dev/null || true
+# (Only in the running system: a chroot's /run says nothing about this host.)
+_live=
+if [ -e /run/openrc/softlevel ]; then
+    _r1=$(stat -L -c %d:%i / 2>/dev/null)
+    _r2=$(stat -L -c %d:%i /proc/1/root 2>/dev/null)
+    [ -n "$_r1" ] && [ "$_r1" = "$_r2" ] && _live=1
+fi
+if [ -n "$_live" ]; then
+    [ -f /run/pi5-watchdog.pid ] && kill -TERM "$(cat /run/pi5-watchdog.pid)" 2>/dev/null || true
+fi
 rm -f /etc/runlevels/default/pi5-watchdog /etc/runlevels/default/netconsole
 rm -f /etc/jpkg/raspi5-fixups/pi5-watchdog.enabled
 rm -f /etc/runlevels/boot/boot-trace /etc/runlevels/boot/disable-eee /etc/runlevels/boot/fan-control /etc/runlevels/boot/netfilter-nft-modules /etc/runlevels/boot/pi5-hwmon /etc/runlevels/boot/pi5-wifi /etc/runlevels/boot/pi5-cold-reboot /etc/runlevels/default/tty1-console /etc/runlevels/default/wpa_supplicant_wlan0 /etc/runlevels/default/snooze-crond /etc/runlevels/default/disable-eee-late /etc/runlevels/default/pi5-heartbeat /etc/runlevels/default/serial-login /etc/runlevels/shutdown/reboot-trace-shutdown
@@ -1004,97 +1091,79 @@ rm -f /etc/jpkg/raspi5-fixups/shadow-login.pre-raspi5-fixups /etc/init.d/shadow-
 if [ -f /etc/login.defs.pre-raspi5-fixups ] && cmp -s /etc/login.defs.pre-raspi5-fixups /etc/login.defs 2>/dev/null; then
     rm -f /etc/login.defs.pre-raspi5-fixups
 fi
-if [ -f /etc/jpkg/raspi5-fixups/adduser.prev ]; then
-    prev=$(cat /etc/jpkg/raspi5-fixups/adduser.prev)
-    [ -n "$prev" ] && ln -sf "$prev" /bin/adduser
-    rm -f /etc/jpkg/raspi5-fixups/adduser.prev
-fi
-if [ -f /etc/jpkg/raspi5-fixups/addgroup.prev ]; then
-    prev=$(cat /etc/jpkg/raspi5-fixups/addgroup.prev)
-    [ -n "$prev" ] && ln -sf "$prev" /bin/addgroup
-    rm -f /etc/jpkg/raspi5-fixups/addgroup.prev
-fi
-rmdir /etc/jpkg/raspi5-fixups 2>/dev/null || true
-rmdir /etc/jpkg 2>/dev/null || true
-_restore_reboot_link() {
-    _path=$1
-    _target=$2
-    # On a jonerix image `/sbin` and `/usr/sbin` don't exist at
-    # all (merged-usr-flat, no sbin). Skip cleanly instead of
-    # noisy `ln: No such file or directory` when the parent dir
-    # isn't there — the live `/bin/reboot` symlink that IS the
-    # canonical path has already been handled by its own call.
-    _parent=$(dirname "$_path")
-    [ -d "$_parent" ] || return 0
-    if [ -L "$_path" ]; then
-        _cur=$(readlink "$_path" 2>/dev/null || true)
-        case "$_cur" in
-            # /bin/reboot-openrc is the 1.6.27+ target (relative symlink
-            # to "reboot-openrc" resolves to /bin/reboot-openrc).  The
-            # /usr/local/bin/ and /local/bin/ patterns are kept so a
-            # post_remove that runs on an old image still recognises
-            # the pre-1.6.27 layout when cleaning up.
-            reboot-openrc|/bin/reboot-openrc|/usr/local/bin/reboot-openrc|/local/bin/reboot-openrc)
-                rm -f "$_path"
-                ;;
+# --- the links this package took over ---
+# jpkg has removed /bin/adduser, /bin/addgroup, /bin/reboot and
+# /bin/poweroff with the package. They are not pointed back at toybox:
+# toybox stopped installing these applets (0.8.11-r10, r11) because its
+# adduser and addgroup truncate /etc/passwd, /etc/shadow and /etc/group
+# on error paths and its reboot and poweroff call reboot(2) without
+# stopping OpenRC (a Pi 5 stays half-powered). A target an earlier
+# version recorded comes back only when it is something else that still
+# exists and nothing has taken the path; otherwise the path stays absent.
+# _restore_prev PATH RECORD OWN HINT: RECORD names the .prev file (or is
+# empty), OWN is this package's program the link pointed at.
+_restore_prev() {
+    _p=$1
+    _own=$3
+    [ -d "${_p%/*}" ] || return 0
+    if [ -L "$_p" ]; then
+        case $(readlink "$_p" 2>/dev/null) in
+            "$_own"|*/"$_own") rm -f "$_p" ;;
         esac
     fi
-    [ ! -e "$_path" ] && [ -x /bin/toybox ] && ln -sf "$_target" "$_path"
-}
-_reboot_bin_target=toybox
-if [ -f /etc/jpkg/raspi5-fixups/reboot.prev ]; then
-    _saved=$(cat /etc/jpkg/raspi5-fixups/reboot.prev)
-    case "$_saved" in
-        ""|reboot-openrc|/bin/reboot-openrc|/usr/local/bin/reboot-openrc|/local/bin/reboot-openrc)
-            ;;
-        *)
-            _reboot_bin_target=$_saved
-            ;;
-    esac
-    rm -f /etc/jpkg/raspi5-fixups/reboot.prev
-fi
-_restore_reboot_link /bin/reboot "$_reboot_bin_target"
-_restore_reboot_link /sbin/reboot ../bin/toybox
-_restore_reboot_link /usr/sbin/reboot ../bin/toybox
-
-# Sibling cleanup for /bin/poweroff added in 1.6.22.
-_restore_poweroff_link() {
-    _path=$1
-    _target=$2
-    _parent=$(dirname "$_path")
-    [ -d "$_parent" ] || return 0
-    if [ -L "$_path" ]; then
-        _cur=$(readlink "$_path" 2>/dev/null || true)
-        case "$_cur" in
-            poweroff-openrc|/bin/poweroff-openrc|/usr/local/bin/poweroff-openrc|/local/bin/poweroff-openrc)
-                rm -f "$_path"
-                ;;
-        esac
+    _t=
+    if [ -n "$2" ] && [ -f "/etc/jpkg/raspi5-fixups/$2.prev" ]; then
+        _t=$(cat "/etc/jpkg/raspi5-fixups/$2.prev" 2>/dev/null)
+        rm -f "/etc/jpkg/raspi5-fixups/$2.prev"
     fi
-    [ ! -e "$_path" ] && [ -x /bin/toybox ] && ln -sf "$_target" "$_path"
-}
-_poweroff_bin_target=toybox
-if [ -f /etc/jpkg/raspi5-fixups/poweroff.prev ]; then
-    _saved=$(cat /etc/jpkg/raspi5-fixups/poweroff.prev)
-    case "$_saved" in
-        ""|poweroff-openrc|/bin/poweroff-openrc|/usr/local/bin/poweroff-openrc|/local/bin/poweroff-openrc)
-            ;;
-        *)
-            _poweroff_bin_target=$_saved
-            ;;
+    case $_t in
+        ""|toybox|*/toybox|"$_own"|*/"$_own") _t= ;;
     esac
-    rm -f /etc/jpkg/raspi5-fixups/poweroff.prev
-fi
-_restore_poweroff_link /bin/poweroff "$_poweroff_bin_target"
-_restore_poweroff_link /sbin/poweroff ../bin/toybox
-_restore_poweroff_link /usr/sbin/poweroff ../bin/toybox
+    if [ -n "$_t" ] && [ ! -e "$_p" ] && [ ! -L "$_p" ]; then
+        case $_t in
+            /*) _abs=$_t ;;
+            *) _abs=${_p%/*}/$_t ;;
+        esac
+        case $(readlink "$_abs" 2>/dev/null) in
+            toybox|*/toybox) _t= ;;
+        esac
+        if [ -n "$_t" ] && [ -e "$_abs" ] && ln -s "$_t" "$_p" 2>/dev/null; then
+            echo "raspi5-fixups: restored $_p -> $_t"
+            return 0
+        fi
+    fi
+    if [ -n "$4" ] && [ ! -e "$_p" ] && [ ! -L "$_p" ]; then
+        echo "raspi5-fixups: $_p removed; $4"
+    fi
+    return 0
+}
+_restore_prev /bin/adduser adduser adduser-safe "use useradd (shadow)"
+_restore_prev /bin/addgroup addgroup addgroup-safe "use groupadd (shadow)"
+_restore_prev /bin/reboot reboot reboot-openrc "use openrc-shutdown -r now"
+_restore_prev /bin/poweroff poweroff poweroff-openrc "use openrc-shutdown -p now"
+for _p in /sbin/reboot /usr/sbin/reboot; do
+    _restore_prev "$_p" "" reboot-openrc ""
+done
+for _p in /sbin/poweroff /usr/sbin/poweroff; do
+    _restore_prev "$_p" "" poweroff-openrc ""
+done
 
 rmdir /etc/jpkg/raspi5-fixups 2>/dev/null || true
 rmdir /etc/jpkg 2>/dev/null || true
 exit 0"""
 
 [depends]
-# pi5-wake-on-power is a Python 3 stdlib script — no pip deps.
-# python3 itself is PSF-2.0, on jonerix's permissive allowlist.
-runtime = ["musl", "mksh", "openrc", "python3", "shadow", "toybox"]
-build = ["rust"]
+# python3: pi5-netboot-config, pi5-wake-on-power, pi5-wifi-set-country
+#   (stdlib only; PSF-2.0, on jonerix's permissive allowlist).
+# snooze: /bin/snooze-crond, which the snooze-crond service shipped here
+#   runs to dispatch the two cron.d files; it brings jonerix-logrotate,
+#   named too because the cron and service logs rely on its rotation.
+# xz: the kernel modules ship as .ko.xz (modprobe-shim, fan-control,
+#   netconsole); toybox has no xz applet.
+# shadow: usermod/useradd for what adduser-safe and addgroup-safe refuse.
+# Not dependencies: wpa_supplicant (pi5-wifi-connect asks for it) and
+#   ca-certificates (only the one-time image download of
+#   pi5-netboot-config needs a CA bundle).
+runtime = ["musl", "mksh", "openrc", "python3", "shadow", "toybox", "snooze", "jonerix-logrotate", "xz"]
+# The build runs tests/run.sh: mksh, python3, xz and toybox tools.
+build = ["rust", "mksh", "python3", "xz", "toybox"]

@@ -1,26 +1,57 @@
 [package]
 name = "containerd"
-version = "2.2.2-r2"
+version = "2.3.8"
 license = "Apache-2.0"
-description = "Industry-standard container runtime"
+description = "Industry-standard container runtime: the containerd daemon, its runc shim (containerd-shim-runc-v2) and the ctr client"
 
 [source]
-url = "https://github.com/containerd/containerd/archive/refs/tags/v2.2.2.tar.gz"
-sha256 = "d6e8e6424c544cdab9b51cae320c3a9aa5590e8e1ffbd1f862eb395fd8c5bc28"
+# Upstream tag archive (v2.3.8, commit 016b29729935); it carries vendor/.
+# 2.3 is the LTS line (2.2 ended 2026-11-06).  2.3.8 fixes CVE-2026-53488
+# (image labels reaching a host-side logger plugin as root), CVE-2026-47262,
+# CVE-2026-95838, CVE-2026-53493, CVE-2026-95839, CVE-2026-154489 and the
+# CRI checkpoint CVEs, and vendors grpc 1.83.2, go-jose 4.1.7,
+# klauspost/compress 1.20.2 and moby/sys/user 0.5.1.
+url = "https://github.com/containerd/containerd/archive/refs/tags/v2.3.8.tar.gz"
+sha256 = "e57da2563c8cc40134cf0123c1acfa50eac33f564159baef1e0e3603f9280191"
 
 [build]
 system = "custom"
 build = """set -e
-# Build all containerd binaries without GNU make
-for cmd in containerd containerd-shim-runc-v2 ctr; do
-  echo "Building: $cmd"
-  go build -mod=vendor -trimpath -ldflags "-s -w" -o "bin/$cmd" "./cmd/$cmd"
+export GOTOOLCHAIN=local
+export GOPROXY=off
+export GOFLAGS=
+
+# The Go standard library is linked in: refuse a toolchain older than the
+# one 1.2.5 rebuilds every Go package with.
+gover=$(go env GOVERSION)
+case "$gover" in
+    go1.27.[5-9]*|go1.27.[1-9][0-9]*|go1.2[89]*|go1.[3-9][0-9]*|go[2-9]*) ;;
+    *) echo "containerd: needs go >= 1.27.5, found $gover" >&2; exit 1 ;;
+esac
+
+# Version strings as upstream's Makefile sets them from git.
+PKG=github.com/containerd/containerd/v2
+VFLAGS="-X $PKG/version.Version=v2.3.8 -X $PKG/version.Revision=016b29729935b9c36a2c20a88ec3a648f8550e2f -X $PKG/version.Package=$PKG"
+
+# containerd and ctr: cgo (the btrfs snapshotter needs it), PIE, linked
+# against musl, as upstream's dynamic release.  The shim: static, without
+# cgo and gRPC, as upstream always builds it.
+mkdir -p bin
+for cmd in containerd ctr; do
+    CGO_ENABLED=1 go build -mod=vendor -trimpath -buildmode=pie -tags "urfave_cli_no_docs" -ldflags "-s -w $VFLAGS" -o "bin/$cmd" "./cmd/$cmd"
 done
+CGO_ENABLED=0 go build -mod=vendor -trimpath -tags "urfave_cli_no_docs osusergo netgo static_build no_grpc" -ldflags "-s -w $VFLAGS -extldflags -static" -o bin/containerd-shim-runc-v2 ./cmd/containerd-shim-runc-v2
+
+./bin/containerd --version
+./bin/containerd --version | grep -q ' v2.3.8 016b29729935b9c36a2c20a88ec3a648f8550e2f$'
+./bin/ctr --version | grep -q ' v2.3.8$'
+./bin/containerd-shim-runc-v2 -v | grep -q 'Version:  *v2.3.8$'
 """
 install = """set -e
-mkdir -p $DESTDIR/bin
+mkdir -p "$DESTDIR/bin"
 for bin in containerd containerd-shim-runc-v2 ctr; do
-  install -m755 "bin/$bin" "$DESTDIR/bin/$bin"
+    install -m755 "bin/$bin" "$DESTDIR/bin/$bin"
+    llvm-strip --strip-all "$DESTDIR/bin/$bin" 2>/dev/null || true
 done
 
 # OpenRC init script. Registration into the boot runlevel happens in
@@ -28,33 +59,27 @@ done
 mkdir -p "$DESTDIR/etc/init.d"
 install -m755 "$RECIPE_DIR/init.d/containerd" "$DESTDIR/etc/init.d/containerd"
 
-# Strip /lib64 references from ELF files only (Go embeds the dynamic
-# linker path in its string table even for static binaries). Null-pad
-# /lib64 -> /lib\0\0 (same length, terminates string early). Safe:
-# jonerix has no /lib64, so the padded path dereferences to /lib.
-ELF_LIST=$(mktemp)
-find "$DESTDIR" -type f -exec sh -c '
-    head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d " " | grep -q "^7f454c46" && printf "%s\n" "$1"
-' _ {} \; > "$ELF_LIST" 2>/dev/null || true
-if [ -s "$ELF_LIST" ]; then
-    python3 - "$ELF_LIST" <<'PYEOF' || true
+# jpkg refuses a package with "/lib64" in it.  The containerd daemon links
+# go-selinux, whose list of system paths it never relabels holds "/lib64";
+# that list is unused on jonerix (no SELinux, no /lib64).  Overwrite the
+# string with "/lib" and two NUL bytes, check that nothing else holds it,
+# and that the binaries still run.
+python3 - "$DESTDIR/bin/containerd" <<'PYEOF'
 import sys
-with open(sys.argv[1]) as f:
-    files = [ln.rstrip("\n") for ln in f if ln.strip()]
-for p in files:
-    with open(p, "rb") as fh: d = fh.read()
+for p in sys.argv[1:]:
+    d = open(p, "rb").read()
     n = d.count(b"/lib64")
-    if not n: continue
-    d = d.replace(b"/lib64", b"/lib\x00\x00")
-    with open(p, "wb") as fh: fh.write(d)
-    print(f"containerd lib64-fix: {p} replaced {n} refs")
+    open(p, "wb").write(d.replace(b"/lib64", b"/lib" + bytes(2)))
+    print("containerd: " + p + ": " + str(n) + " /lib64 string(s) overwritten")
 PYEOF
+if grep -l '/lib64' "$DESTDIR/bin/containerd" "$DESTDIR/bin/containerd-shim-runc-v2" "$DESTDIR/bin/ctr"; then
+    echo "containerd: /lib64 left in the file(s) listed above" >&2
+    exit 1
 fi
-rm -f "$ELF_LIST"
-
-for bin in containerd containerd-shim-runc-v2 ctr; do
-  llvm-strip --strip-all "$DESTDIR/bin/$bin" 2>/dev/null || true
-done"""
+"$DESTDIR/bin/containerd" --version
+"$DESTDIR/bin/ctr" --version
+"$DESTDIR/bin/containerd-shim-runc-v2" -v
+"""
 
 [hooks]
 # Register the OpenRC service iff openrc is present on the host. We
@@ -118,5 +143,8 @@ rm -f /etc/runlevels/default/containerd 2>/dev/null || true
 """
 
 [depends]
-runtime = ["musl"]
-build = ["go"]
+# runc: the shim starts every container with it.  clang, musl and
+# jonerix-headers: cgo for the btrfs snapshotter.  python3 (in the builder
+# image) rewrites the /lib64 string at install.
+runtime = ["musl", "runc"]
+build = ["go", "clang", "musl", "jonerix-headers"]

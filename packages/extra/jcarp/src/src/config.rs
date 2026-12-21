@@ -5,6 +5,11 @@ use std::path::Path;
 
 use crate::proto::{CARP_DFLTINTV, CARP_KEY_LEN};
 
+/// The passphrase in the configuration file the package ships. Everyone who
+/// has the package knows it, so a configuration that still carries it is
+/// refused.
+pub const PLACEHOLDER_PASSPHRASE: &str = "change-me";
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MacMode {
     Virtual,
@@ -80,8 +85,25 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &Path) -> io::Result<Self> {
+        Self::load_with_warnings(path).map(|(cfg, _)| cfg)
+    }
+
+    /// Loads the configuration and also returns what the administrator
+    /// should be told about it: a file other users can read, a passphrase
+    /// that is not used in full.
+    pub fn load_with_warnings(path: &Path) -> io::Result<(Self, Vec<String>)> {
         let raw = fs::read_to_string(path)?;
-        parse_config(&raw)
+        let (cfg, mut warnings) = parse_config_with_warnings(&raw)?;
+        if let Some(mode) = mode_open_to_others(path) {
+            warnings.insert(
+                0,
+                format!(
+                    "the file holds the passphrase and other users can read or change it \
+                     (mode {mode:04o}); chmod 600 it"
+                ),
+            );
+        }
+        Ok((cfg, warnings))
     }
 
     pub fn effective_interface(&self) -> &str {
@@ -105,7 +127,25 @@ impl Config {
     }
 }
 
+#[cfg(unix)]
+fn mode_open_to_others(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = fs::metadata(path).ok()?.permissions().mode() & 0o7777;
+    (mode & 0o077 != 0).then_some(mode)
+}
+
+#[cfg(not(unix))]
+fn mode_open_to_others(_path: &Path) -> Option<u32> {
+    None
+}
+
 pub fn parse_config(raw: &str) -> io::Result<Config> {
+    parse_config_with_warnings(raw).map(|(cfg, _)| cfg)
+}
+
+pub fn parse_config_with_warnings(raw: &str) -> io::Result<(Config, Vec<String>)> {
+    let mut warnings = Vec::new();
     let mut interface = None;
     let mut link_mode = LinkMode::Parent;
     let mut link_name = None;
@@ -124,12 +164,16 @@ pub fn parse_config(raw: &str) -> io::Result<Config> {
     let mut passphrase = None;
     let mut manage_vip = true;
     let mut announce = true;
-    let mut mac_mode = MacMode::Virtual;
+    let mut mac_mode = None;
     let mut balancing = BalancingMode::None;
     let mut load_filter = LoadFilterMode::Auto;
     let mut nodes = Vec::new();
 
     for (idx, line) in raw.lines().enumerate() {
+        // A '#' written straight after the value, without a blank between.
+        let cut_at_hash = line
+            .split_once('#')
+            .is_some_and(|(before, _)| !before.ends_with(char::is_whitespace));
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -171,10 +215,12 @@ pub fn parse_config(raw: &str) -> io::Result<Config> {
                 vip6s.push(vip.addr);
                 vip6_addrs.push(vip);
             }
-            "passphrase" => passphrase = Some(value.to_string()),
+            "passphrase" => {
+                passphrase = Some(check_passphrase(idx, value, cut_at_hash, &mut warnings)?)
+            }
             "manage_vip" => manage_vip = parse_bool(idx, value)?,
             "announce" => announce = parse_bool(idx, value)?,
-            "mac" | "mac_mode" => mac_mode = parse_mac_mode(idx, value)?,
+            "mac" | "mac_mode" => mac_mode = Some((idx, parse_mac_mode(idx, value)?)),
             "balancing" => balancing = parse_balancing_mode(idx, value)?,
             "load_filter" | "dataplane" => load_filter = parse_load_filter_mode(idx, value)?,
             "carpnode" | "node" => nodes.push(parse_carpnode(idx, value)?),
@@ -190,12 +236,37 @@ pub fn parse_config(raw: &str) -> io::Result<Config> {
         nodes.push(CarpNodeConfig { vhid, advskew });
     }
     validate_carpnodes(&nodes)?;
+    if nodes.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} carpnode lines: several virtual hosts on one interface serve load balancing, \
+                 which is not supported in this version; configure one vhid",
+                nodes.len()
+            ),
+        ));
+    }
     let primary = nodes[0];
     let vhid = primary.vhid;
     let advskew = primary.advskew;
     if link_mode != LinkMode::Parent && link_name.is_none() {
         link_name = Some(format!("jcarp{vhid}"));
     }
+    // An ipvlan link has the MAC of its parent, and the kernel refuses to
+    // change it (EOPNOTSUPP), so the virtual MAC cannot go there.
+    let mac_mode = match (link_mode, mac_mode) {
+        (LinkMode::IpvlanL2, Some((idx, MacMode::Virtual))) => {
+            return invalid(
+                idx,
+                "mac=virtual cannot be used with link_mode=ipvlan-l2: an ipvlan link keeps \
+                 the MAC of its parent and cannot take the CARP virtual MAC; use \
+                 mac=interface, or link_mode=macvlan-bridge for the virtual MAC",
+            );
+        }
+        (LinkMode::IpvlanL2, None) => MacMode::Interface,
+        (_, Some((_, mode))) => mode,
+        (_, None) => MacMode::Virtual,
+    };
     if vips.is_empty() && vip6s.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -205,7 +276,7 @@ pub fn parse_config(raw: &str) -> io::Result<Config> {
     let passphrase = passphrase
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing passphrase"))?;
 
-    Ok(Config {
+    let config = Config {
         interface,
         link_mode,
         link_name,
@@ -228,7 +299,67 @@ pub fn parse_config(raw: &str) -> io::Result<Config> {
         balancing,
         load_filter,
         nodes,
-    })
+    };
+    Ok((config, warnings))
+}
+
+/// OpenBSD's ifconfig copies the passphrase into a 20-byte buffer that keeps
+/// a final NUL, so 19 bytes of it take part in the key.
+const PASSPHRASE_BYTES_USED: usize = CARP_KEY_LEN - 1;
+
+fn check_passphrase(
+    line: usize,
+    value: &str,
+    cut_at_hash: bool,
+    warnings: &mut Vec<String>,
+) -> io::Result<String> {
+    // Quotes are kept as part of the value, but quoting does not make the
+    // placeholder or an empty passphrase any better.
+    let quoted = unquoted(value);
+    let bare = quoted.unwrap_or(value).trim();
+    if bare.is_empty() {
+        return invalid(line, "passphrase is empty");
+    }
+    if bare.eq_ignore_ascii_case(PLACEHOLDER_PASSPHRASE) {
+        return invalid(
+            line,
+            "passphrase is still the placeholder 'change-me' of the default configuration; \
+             set a passphrase of your own, the same on every node",
+        );
+    }
+    if quoted.is_some() {
+        warnings.push(format!(
+            "line {}: the quotes around the passphrase are part of it, since jcarp does not \
+             remove quotes; leave them out unless every node has them too",
+            line + 1
+        ));
+    }
+    if cut_at_hash {
+        // "passphrase=se#cret" and "passphrase=secret # note" both end the
+        // value at the '#'; the first may not be what was meant.
+        warnings.push(format!(
+            "line {}: the passphrase ends at the '#', which starts a comment anywhere on a \
+             line; if the '#' was meant as part of it, choose a passphrase without one",
+            line + 1
+        ));
+    }
+    if value.len() > PASSPHRASE_BYTES_USED {
+        warnings.push(format!(
+            "line {}: the passphrase is {} bytes long and only the first {} bytes are used, \
+             as with OpenBSD's ifconfig",
+            line + 1,
+            value.len(),
+            PASSPHRASE_BYTES_USED
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// The value inside one pair of matching quotes, if it has them.
+fn unquoted(value: &str) -> Option<&str> {
+    ['"', '\'']
+        .into_iter()
+        .find_map(|q| value.strip_prefix(q).and_then(|rest| rest.strip_suffix(q)))
 }
 
 fn parse_u8(line: usize, value: &str) -> io::Result<u8> {
@@ -356,15 +487,21 @@ fn parse_link_mode(line: usize, value: &str) -> io::Result<LinkMode> {
 fn parse_balancing_mode(line: usize, value: &str) -> io::Result<BalancingMode> {
     match value {
         "none" | "off" => Ok(BalancingMode::None),
-        "ip" => Ok(BalancingMode::Ip),
-        "ip-stealth" => Ok(BalancingMode::IpStealth),
-        "ip-unicast" => Ok(BalancingMode::IpUnicast),
-        _ => Err(io::Error::new(
+        // OpenBSD's modes. The daemon has the control plane for them, but
+        // the packet filter rule that would drop the flows of the other
+        // nodes is not one the firewall accepts, so they are refused here
+        // and never reach the daemon.
+        "ip" | "ip-stealth" | "ip-unicast" => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "line {}: expected balancing=none|ip|ip-stealth|ip-unicast",
+                "line {}: balancing={value}: load balancing is not supported in this version, \
+                 only failover; remove the line or set balancing=none",
                 line + 1
             ),
+        )),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("line {}: expected balancing=none", line + 1),
         )),
     }
 }
@@ -470,7 +607,7 @@ mod tests {
     #[test]
     fn parses_runtime_options() {
         let cfg = parse_config(
-            "interface=eth1\nlink_mode=macvlan-private\nlink_name=carp42\nlink_parent=bond0\ncarpnode=42:100\ncarpnode=43:0\nbalancing=ip\nload_filter=nft\nvip=192.168.1.1/24\nvip=2001:db8::1/64\npeer6=ff02::12\npassphrase=test\nmanage_vip=false\nannounce=no\nmac=interface\n",
+            "interface=eth1\nlink_mode=macvlan-private\nlink_name=carp42\nlink_parent=bond0\ncarpnode=42:100\nbalancing=none\nload_filter=nft\nvip=192.168.1.1/24\nvip=2001:db8::1/64\npeer6=ff02::12\npassphrase=test\nmanage_vip=false\nannounce=no\nmac=interface\n",
         )
         .unwrap();
         assert_eq!(cfg.link_mode, LinkMode::MacvlanPrivate);
@@ -500,21 +637,209 @@ mod tests {
         assert!(!cfg.manage_vip);
         assert!(!cfg.announce);
         assert_eq!(cfg.mac_mode, MacMode::Interface);
-        assert_eq!(cfg.balancing, BalancingMode::Ip);
+        assert_eq!(cfg.balancing, BalancingMode::None);
         assert_eq!(cfg.load_filter, LoadFilterMode::Nft);
         assert_eq!(
             cfg.nodes,
-            vec![
-                CarpNodeConfig {
-                    vhid: 42,
-                    advskew: 100,
-                },
-                CarpNodeConfig {
-                    vhid: 43,
-                    advskew: 0
-                },
-            ]
+            vec![CarpNodeConfig {
+                vhid: 42,
+                advskew: 100,
+            }]
         );
+    }
+
+    #[test]
+    fn load_balancing_is_refused() {
+        for mode in ["ip", "ip-stealth", "ip-unicast"] {
+            let err = error_of(&format!("{BASE}passphrase=test\nbalancing={mode}\n"));
+            assert!(err.contains("line 5"), "{mode}: {err}");
+            assert!(
+                err.contains("load balancing is not supported"),
+                "{mode}: {err}"
+            );
+        }
+        for mode in ["none", "off"] {
+            let cfg = parse_config(&format!("{BASE}passphrase=test\nbalancing={mode}\n")).unwrap();
+            assert_eq!(cfg.balancing, BalancingMode::None);
+        }
+        let err = error_of(&format!("{BASE}passphrase=test\nbalancing=arp\n"));
+        assert!(err.contains("expected balancing=none"), "{err}");
+    }
+
+    #[test]
+    fn more_than_one_virtual_host_is_refused() {
+        let err = error_of(
+            "interface=eth1\ncarpnode=42:0\ncarpnode=43:100\nvip=192.168.1.1\npassphrase=test\n",
+        );
+        assert!(err.contains("2 carpnode lines"), "{err}");
+        assert!(err.contains("load balancing"), "{err}");
+
+        let cfg =
+            parse_config("interface=eth1\ncarpnode=42:50\nvip=192.168.1.1\npassphrase=test\n")
+                .unwrap();
+        assert_eq!(
+            cfg.nodes,
+            vec![CarpNodeConfig {
+                vhid: 42,
+                advskew: 50
+            }]
+        );
+        assert_eq!((cfg.vhid, cfg.advskew), (42, 50));
+    }
+
+    const BASE: &str = "interface=eth1\nvhid=7\nvip=192.168.1.1\n";
+
+    fn error_of(raw: &str) -> String {
+        parse_config(raw).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn placeholder_passphrase_is_refused() {
+        let err = error_of(&format!("{BASE}passphrase=change-me\n"));
+        assert!(err.contains("line 4"), "{err}");
+        assert!(err.contains("placeholder"), "{err}");
+        // What the package ships must be refused as it stands.
+        assert_eq!(PLACEHOLDER_PASSPHRASE, "change-me");
+        // A comment after it changes nothing.
+        let err = error_of(&format!("{BASE}passphrase=change-me # edit this\n"));
+        assert!(err.contains("placeholder"), "{err}");
+        // Nor do quotes or another letter case.
+        for value in [
+            "\"change-me\"",
+            "'change-me'",
+            "\" change-me \"",
+            "CHANGE-ME",
+            "Change-Me",
+            "\"CHANGE-me\"",
+        ] {
+            let err = error_of(&format!("{BASE}passphrase={value}\n"));
+            assert!(err.contains("placeholder"), "{value}: {err}");
+        }
+        // A passphrase that only contains the placeholder is not refused.
+        assert!(parse_config(&format!("{BASE}passphrase=change-me-now\n")).is_ok());
+    }
+
+    #[test]
+    fn empty_passphrase_is_refused() {
+        for line in [
+            "passphrase=",
+            "passphrase=   ",
+            "passphrase=#secret",
+            "passphrase=\"\"",
+            "passphrase=''",
+            "passphrase=\"  \"",
+        ] {
+            let err = error_of(&format!("{BASE}{line}\n"));
+            assert!(err.contains("passphrase is empty"), "{line}: {err}");
+        }
+    }
+
+    #[test]
+    fn quotes_stay_part_of_the_passphrase_and_are_reported() {
+        let (cfg, warnings) =
+            parse_config_with_warnings(&format!("{BASE}passphrase=\"interop-pass\"\n")).unwrap();
+        assert_eq!(cfg.key, crate::proto::passphrase_to_key("\"interop-pass\""));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("line 4"), "{warnings:?}");
+        assert!(warnings[0].contains("quotes"), "{warnings:?}");
+        // One quote, or quotes that do not match, are just characters.
+        for value in ["\"interop", "'interop\"", "inter\"op\""] {
+            let (_, warnings) =
+                parse_config_with_warnings(&format!("{BASE}passphrase={value}\n")).unwrap();
+            assert!(warnings.is_empty(), "{value}: {warnings:?}");
+        }
+    }
+
+    /// The kernel refuses to change the MAC of an ipvlan link (EOPNOTSUPP),
+    /// which stopped the daemon the moment it became MASTER: with ipvlan-l2
+    /// the MAC of the interface is used unless the file asks for the virtual
+    /// one, and then it is refused when the file is read.
+    #[test]
+    fn ipvlan_child_link_keeps_the_mac_of_its_parent() {
+        let base =
+            "interface=eth1\nlink_mode=ipvlan-l2\nvhid=7\nvip=192.168.1.1\npassphrase=test\n";
+        assert_eq!(parse_config(base).unwrap().mac_mode, MacMode::Interface);
+        let cfg = parse_config(&format!("{base}mac=interface\n")).unwrap();
+        assert_eq!(cfg.mac_mode, MacMode::Interface);
+
+        let err = error_of(&format!("{base}mac=virtual\n"));
+        assert!(err.contains("line 6"), "{err}");
+        assert!(err.contains("ipvlan"), "{err}");
+        assert!(err.contains("mac=interface"), "{err}");
+        // Whichever line comes first.
+        let err = error_of(&format!("mac=virtual\n{base}"));
+        assert!(err.contains("line 1"), "{err}");
+
+        // The other modes keep the virtual MAC as the default.
+        for mode in ["parent", "macvlan-bridge", "macvlan-private"] {
+            let cfg = parse_config(&format!(
+                "interface=eth1\nlink_mode={mode}\nvhid=7\nvip=192.168.1.1\npassphrase=test\n"
+            ))
+            .unwrap();
+            assert_eq!(cfg.mac_mode, MacMode::Virtual, "{mode}");
+            let cfg = parse_config(&format!(
+                "interface=eth1\nlink_mode={mode}\nmac=virtual\nvhid=7\nvip=192.168.1.1\npassphrase=test\n"
+            ))
+            .unwrap();
+            assert_eq!(cfg.mac_mode, MacMode::Virtual, "{mode}");
+        }
+    }
+
+    #[test]
+    fn sound_passphrase_gives_no_warning() {
+        let (cfg, warnings) =
+            parse_config_with_warnings(&format!("{BASE}passphrase=interop-pass # note\n")).unwrap();
+        assert_eq!(cfg.key, crate::proto::passphrase_to_key("interop-pass"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn long_passphrase_is_cut_as_openbsd_does_and_reported() {
+        let (cfg, warnings) =
+            parse_config_with_warnings(&format!("{BASE}passphrase=1234567890123456789012345\n"))
+                .unwrap();
+        assert_eq!(&cfg.key, b"1234567890123456789\0");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("line 4"), "{warnings:?}");
+        assert!(warnings[0].contains("first 19 bytes"), "{warnings:?}");
+
+        // Nineteen bytes fit.
+        let (_, warnings) =
+            parse_config_with_warnings(&format!("{BASE}passphrase=1234567890123456789\n")).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn passphrase_cut_at_a_hash_sign_is_reported() {
+        let (cfg, warnings) =
+            parse_config_with_warnings(&format!("{BASE}passphrase=se#cret\n")).unwrap();
+        assert_eq!(cfg.key, crate::proto::passphrase_to_key("se"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("line 4"), "{warnings:?}");
+        assert!(warnings[0].contains("'#'"), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_file_readable_by_others_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("jcarp-config-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jcarp.conf");
+        fs::write(&path, format!("{BASE}passphrase=interop-pass\n")).unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let (_, warnings) = Config::load_with_warnings(&path).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("mode 0644"), "{warnings:?}");
+        assert!(warnings[0].contains("chmod 600"), "{warnings:?}");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, warnings) = Config::load_with_warnings(&path).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

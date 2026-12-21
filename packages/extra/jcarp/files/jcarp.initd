@@ -1,8 +1,8 @@
 #!/bin/openrc-run
-# jcarp - Rust OpenBSD-CARP-compatible failover daemon.
+# jcarp - CARP failover daemon.
 
 name="jcarp"
-description="Rust CARP failover daemon"
+description="CARP failover daemon"
 
 : "${JCARP_CONF:=/etc/jcarp/jcarp.conf}"
 : "${JCARP_PIDFILE:=/run/jcarp.pid}"

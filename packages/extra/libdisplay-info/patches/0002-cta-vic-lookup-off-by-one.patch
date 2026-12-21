@@ -1,0 +1,19 @@
+Backport of upstream libdisplay-info commit
+cb5e3edcec6a3f653aab297976b0ebbf8ad5a0d5 (released in 0.4.0), "vic: avoid
+out-of-bounds array access", adapted to 0.3.0, where the function is
+di_cta_video_format_from_vic() in cta.c (upstream moved it to cta-vic.c).
+
+The VIC table has 220 entries (index 0 unused), so VIC 220 passed the
+"> len" check and read one entry past the table.  No CVE.
+
+--- a/cta.c
++++ b/cta.c
+@@ -38,7 +38,7 @@
+ const struct di_cta_video_format *
+ di_cta_video_format_from_vic(uint8_t vic)
+ {
+-	if (vic > _di_cta_video_formats_len ||
++	if (vic >= _di_cta_video_formats_len ||
+ 	    _di_cta_video_formats[vic].vic == 0)
+ 		return NULL;
+ 	return &_di_cta_video_formats[vic];

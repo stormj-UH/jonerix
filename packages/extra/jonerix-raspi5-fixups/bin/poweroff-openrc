@@ -15,8 +15,8 @@
 #     state, ~0.5 W standby, power button wakes it.
 #   POWER_OFF_ON_HALT=1                  — SoC cuts power fully,
 #     only physical power button / unplug brings it back.
-# Flip with `pi5-wake-on-power disable` (sets POWER_OFF_ON_HALT=1)
-# or `pi5-wake-on-power enable` (back to defaults).
+# `pi5-wake-on-power disable` queues POWER_OFF_ON_HALT=1 for the next
+# boot, `pi5-wake-on-power enable` queues POWER_OFF_ON_HALT=0.
 
 delay=
 force=0

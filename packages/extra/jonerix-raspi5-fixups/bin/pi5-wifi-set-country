@@ -17,7 +17,7 @@ Usage:
     sudo pi5-wifi-set-country JP
     pi5-wifi-set-country show
 
-Stdlib only (socket, struct). Part of jonerix-raspi5-fixups — MIT.
+Stdlib only (socket, struct). Part of jonerix-raspi5-fixups — 0BSD License.
 """
 
 from __future__ import annotations

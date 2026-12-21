@@ -3,7 +3,13 @@
 
 [package]
 name = "libdisplay-info"
-version = "0.3.0"
+version = "0.3.0-r1"
+# 0.3.0-r1: patches/0001 fixes CVE-2026-112271 (DisplayID v1 data block
+# longer than its section: heap over-read on a crafted EDID).  It is
+# upstream merge request !222, open and unmerged as of 2026-12-18 (no
+# release has a fix; 0.4.0 is affected and changes the soname): replace
+# it with upstream's fix once that lands.  patches/0002 is upstream
+# cb5e3edc (0.4.0), an off-by-one read in di_cta_video_format_from_vic().
 license = "MIT"
 description = "Parse EDID / DisplayID monitor metadata (libdisplay-info, di-edid-decode)"
 
@@ -15,6 +21,14 @@ sha256 = "2b467e3336aec63819d6aca28d7310d3dc7415b2b3a3c3a5aec9d3727053c078"
 system = "custom"
 configure = """
 set -e
+if ! grep -qF 'remaining -= (size_t) data_block_size;' displayid.c; then
+    echo "libdisplay-info: patches/0001-displayid-keep-v1-data-blocks-within-section.patch is not applied" >&2
+    exit 1
+fi
+if ! grep -qF 'vic >= _di_cta_video_formats_len' cta.c; then
+    echo "libdisplay-info: patches/0002-cta-vic-lookup-off-by-one.patch is not applied" >&2
+    exit 1
+fi
 export CFLAGS="-Os -pipe -fstack-protector-strong -fPIE -D_FORTIFY_SOURCE=2"
 export LDFLAGS="-Wl,-z,relro,-z,now -pie --rtlib=compiler-rt --unwindlib=libunwind -fuse-ld=lld"
 CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib STRIP=llvm-strip \

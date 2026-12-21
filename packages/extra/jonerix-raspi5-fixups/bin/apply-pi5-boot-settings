@@ -29,7 +29,7 @@
 #     there is reported, not rewritten.
 #
 # Called from post_install on every Pi 5. Usable standalone too.
-# Part of jonerix-raspi5-fixups — MIT License.
+# Part of jonerix-raspi5-fixups — 0BSD License.
 
 set -e
 

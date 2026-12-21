@@ -1,0 +1,30 @@
+Upstream bzip2 commit 6ab7670e74d3bada5bf9a7dc5af28a68064db151, unmodified
+(https://sourceware.org/git/?p=bzip2.git;a=commit;h=6ab7670e74d3bada5bf9a7dc5af28a68064db151).
+
+From 6ab7670e74d3bada5bf9a7dc5af28a68064db151 Mon Sep 17 00:00:00 2001
+From: Mark Wielaard <mark@klomp.org>
+Date: Thu, 28 May 2026 18:49:42 +0200
+Subject: [PATCH] bzip2recover: Add one more wraparound sanity check
+
+Make sure the end of the current block is actually larger than the
+start of the current block. Then check the difference is big
+enough. This prevents a possible unsigned underflow.
+---
+ bzip2recover.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/bzip2recover.c b/bzip2recover.c
+index 95adeeb..4de1b6f 100644
+--- a/bzip2recover.c
++++ b/bzip2recover.c
+@@ -394,6 +394,7 @@ Int32 main ( Int32 argc, Char** argv )
+             bEnd[currBlock] = 0;
+          }
+          if (currBlock > 0 &&
++	     bEnd[currBlock] >= bStart[currBlock] &&
+ 	     (bEnd[currBlock] - bStart[currBlock]) >= 130) {
+             fprintf ( stderr, "   block %d runs from " MaybeUInt64_FMT 
+                               " to " MaybeUInt64_FMT "\n",
+-- 
+2.43.7
+

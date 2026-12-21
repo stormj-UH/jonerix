@@ -1,10 +1,13 @@
 # libudev-zero — drop-in libudev ABI replacement that satisfies the
 # linker without bringing in systemd/eudev (both LGPL/GPL).  Provides
-# all the libudev symbols that libinput, Mesa, and friends look for;
-# enumeration calls succeed-and-return-nothing, monitor calls block
-# forever.  Compositors driven by libinput's "path backend" (where
-# devices are added explicitly rather than enumerated via udev) work
-# fine against this stub.
+# the libudev symbols that libinput, wlroots and Mesa use: device
+# enumeration walks /sys (/sys/dev/char, /sys/dev/block), device
+# properties come from each device's uevent file and sysfs attributes,
+# and monitors read uevents from a NETLINK_KOBJECT_UEVENT socket.
+# Hotplug events reach a monitor only if a device manager rebroadcasts
+# kernel uevents to netlink group 0x4 (see upstream's contrib/helper.c).
+# Not implemented: udev rules, tags, hwdb.  USB vendor/product names
+# come from /share/hwdata/usb.ids (hwdata-stub ships an empty one).
 #
 # ISC-licensed (same as the existing jonerix `dropbear`/`openntpd`
 # recipes — already on jpkg's whitelist).
@@ -13,23 +16,31 @@
 
 [package]
 name = "libudev-zero"
-version = "1.0.3"
+version = "1.0.5"
+# 1.0.5 (C sources identical to 1.0.4): sysattr reads open the file
+# and fstat the descriptor instead of lstat-then-open (TOCTOU, PR #57),
+# enumeration no longer starts one thread per device (out of memory on
+# small systems), and devices reporting both EV_ABS and EV_REL (some
+# touchpads) are classified by their absolute axes too instead of only
+# as mice.  No CVE.  Soname unchanged.
 license = "ISC"
-description = "Drop-in libudev ABI stub (no systemd / no eudev). libinput + Mesa link cleanly; device enumeration returns empty. Compositors use libinput's path backend instead of udev-enumerated devices"
+description = "Drop-in libudev replacement without systemd or eudev: enumerates devices from /sys and receives uevents over netlink (hotplug needs a device manager that rebroadcasts them); no udev rules, tags or hwdb"
 
 [source]
-url = "https://github.com/illiliti/libudev-zero/archive/refs/tags/1.0.3.tar.gz"
-sha256 = "0bd89b657d62d019598e6c7ed726ff8fed80e8ba092a83b484d66afb80b77da5"
+# GitHub tag archive (upstream publishes no release tarball).
+url = "https://github.com/illiliti/libudev-zero/archive/refs/tags/1.0.5.tar.gz"
+sha256 = "bf4372f79ddbe6b0e266a3d2994ffac7018a7edf4f87632aecb5176565d96138"
 
 [build]
-# Plain Makefile.  Upstream's Makefile honours PREFIX, LIBDIR, INCDIR,
-# DESTDIR — exactly the layout jonerix wants.
+# Plain Makefile.  Upstream's Makefile honours PREFIX, LIBDIR, SHAREDIR,
+# INCLUDEDIR, PKGCONFIGDIR and DESTDIR.  SHAREDIR is passed explicitly:
+# with PREFIX=/ its default would compile in //share/hwdata/usb.ids.
 system = "custom"
 build = """set -e
-make CC=clang AR=llvm-ar PREFIX=/ LIBDIR=/lib INCLUDEDIR=/include PKGCONFIGDIR=/lib/pkgconfig -j$(nproc)
+make CC=clang AR=llvm-ar PREFIX=/ LIBDIR=/lib SHAREDIR=/share INCLUDEDIR=/include PKGCONFIGDIR=/lib/pkgconfig -j$(nproc)
 """
 install = """set -e
-make PREFIX=/ LIBDIR=/lib INCLUDEDIR=/include PKGCONFIGDIR=/lib/pkgconfig DESTDIR=$DESTDIR install
+make PREFIX=/ LIBDIR=/lib SHAREDIR=/share INCLUDEDIR=/include PKGCONFIGDIR=/lib/pkgconfig DESTDIR=$DESTDIR install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
 find "$DESTDIR/lib" -name 'libudev*.so*' -type f -exec llvm-strip --strip-unneeded {} ';' 2>/dev/null || true

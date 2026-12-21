@@ -1,0 +1,36 @@
+From: jonerix
+Subject: [PATCH] blk_find: roll the fast hash over signed bytes
+
+hash_fast() sums the bytes as signed char, like rsync's checksum1, but
+the rolling update in blk_find() used plain char, which is unsigned on
+arm64 Linux. After a window that did not match, the rolled hash went
+wrong as soon as a byte >= 0x80 entered or left the window, so the
+sender stopped finding the receiver's blocks and sent most of the file
+as literal data: on jonerix/aarch64, updating a 1 MiB file whose first
+byte had changed transferred the whole file. With this change only the
+changed block is sent, as on x86_64.
+
+Local change, not an upstream commit: upstream master still rolls over
+plain char.
+
+--- a/blocks.c
++++ b/blocks.c
+@@ -141,7 +141,7 @@
+ 	uint32_t	 fhash;
+ 	off_t		 remain, osz;
+ 	int		 have_md = 0;
+-	char		*map;
++	const signed char *map;
+ 	const struct blkhashq *q;
+ 	const struct blkhash *ent;
+ 
+@@ -222,7 +222,8 @@
+ 	 * block in the sequence.
+ 	 */
+ 
+-	map = st->map + st->offs;
++	/* Signed bytes, as in hash_fast(): plain char is unsigned on arm64. */
++	map = (const signed char *)st->map + st->offs;
+ 	st->s1 -= map[0];
+ 	st->s2 -= osz * map[0];
+ 

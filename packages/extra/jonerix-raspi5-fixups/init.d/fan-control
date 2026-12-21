@@ -1,7 +1,7 @@
 #!/bin/openrc-run
 # Load the pwm-fan kernel module so the thermal framework can manage
 # the Pi 5 cooling fan speed based on CPU temperature.
-# Part of jonerix — MIT License
+# Part of jonerix — 0BSD License
 
 description="Load PWM fan driver for thermal-managed fan control (Pi 5)"
 
@@ -11,15 +11,27 @@ depend() {
 
 start() {
     ebegin "Loading pwm-fan module"
+    if grep -q '^pwm_fan ' /proc/modules 2>/dev/null; then
+        eend 0
+        return 0
+    fi
     KVER=$(uname -r)
     MOD="/lib/modules/$KVER/kernel/drivers/hwmon/pwm-fan.ko.xz"
-    if [ -f "$MOD" ]; then
-        xzcat "$MOD" > /tmp/pwm-fan.ko
-        insmod /tmp/pwm-fan.ko
-        rm -f /tmp/pwm-fan.ko
-    else
+    if [ ! -f "$MOD" ]; then
         eend 1 "pwm-fan.ko.xz not found for kernel $KVER"
         return 1
     fi
-    eend $?
+    # Decompress into a directory only root can enter (mktemp -d: mode
+    # 0700, random name) and remove it again; never a fixed path in /tmp.
+    dir=$(mktemp -d /run/fan-control.XXXXXXXX) || {
+        eend 1 "cannot create a private directory under /run"
+        return 1
+    }
+    rc=1
+    if xz -dc "$MOD" > "$dir/pwm-fan.ko"; then
+        insmod "$dir/pwm-fan.ko"
+        rc=$?
+    fi
+    rm -rf "$dir"
+    eend $rc
 }

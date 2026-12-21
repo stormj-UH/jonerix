@@ -1,0 +1,83 @@
+ifconfig: accept -a.
+
+The listing has always included interfaces that are down, but "-a" was
+taken for an interface name, so "ifconfig -a" failed with
+'interface "-a": Link not found'.
+
+diff --git a/cmds/core/ifconfig/ifconfig_linux.go b/cmds/core/ifconfig/ifconfig_linux.go
+--- a/cmds/core/ifconfig/ifconfig_linux.go
++++ b/cmds/core/ifconfig/ifconfig_linux.go
+@@ -1,22 +1,22 @@
+ // Copyright (C) 2026 Jon-Erik G. Storm, Inc., a California Corporation,
+ // doing business as LAVA GOAT SOFTWARE.
+ //
+ // SPDX-License-Identifier: MIT
+ //go:build !tinygo || tinygo.enable
+ 
+ // ifconfig configures network interfaces.
+ //
+ // Synopsis:
+ //
+-//	ifconfig                                       # show all interfaces
+-//	ifconfig IFACE                                 # show one interface
++//	ifconfig [-a]                                  # show all interfaces
++//	ifconfig [-a] IFACE                            # show one interface
+ //	ifconfig IFACE up | down
+ //	ifconfig IFACE ADDR[/PREFIX] [netmask MASK]    # assign primary IP
+ //	ifconfig IFACE mtu N
+ //	ifconfig IFACE hw ether AA:BB:CC:DD:EE:FF
+ //
+ // We pick the safer subset of the historical interface — no aliasing
+ // (use `ip addr add` for that), no obscure flags like `txqueuelen`
+ // outside what ip handles. All operations go via the vendored netlink
+ // package; no ioctls.
+ //
+@@ -27,21 +27,21 @@
+ 	"fmt"
+ 	"net"
+ 	"os"
+ 	"strconv"
+ 	"strings"
+ 
+ 	"github.com/vishvananda/netlink"
+ 	"golang.org/x/sys/unix"
+ )
+ 
+-const help = `Usage: ifconfig [IFACE]                                   show
++const help = `Usage: ifconfig [-a] [IFACE]                              show
+        ifconfig IFACE up|down
+        ifconfig IFACE ADDR[/PREFIX] [netmask MASK]        assign IP
+        ifconfig IFACE mtu N
+        ifconfig IFACE hw ether MAC
+ `
+ 
+ func flagBits(flags net.Flags, attrs *netlink.LinkAttrs) string {
+ 	var b []string
+ 	if flags&net.FlagUp != 0 {
+ 		b = append(b, "UP")
+@@ -238,20 +238,25 @@
+ 			if err := setAddr(link, addr); err != nil {
+ 				return fmt.Errorf("set address %s: %w", addr, err)
+ 			}
+ 		}
+ 	}
+ 	return nil
+ }
+ 
+ func main() {
+ 	args := os.Args[1:]
++	// -a asks for every interface, including those that are down. The
++	// listing shows them without it, so the flag only has to be accepted.
++	if len(args) > 0 && args[0] == "-a" {
++		args = args[1:]
++	}
+ 	switch {
+ 	case len(args) == 0:
+ 		if err := showAll(); err != nil {
+ 			fmt.Fprintf(os.Stderr, "ifconfig: %v\n", err)
+ 			os.Exit(1)
+ 		}
+ 		return
+ 	case args[0] == "-h" || args[0] == "--help":
+ 		fmt.Fprint(os.Stderr, help)
+ 		return

@@ -5,7 +5,7 @@
 # reset's time is bracketed even when syslog is down. Set interval= in
 # /etc/conf.d/pi5-heartbeat to change the cadence (minimum 10 s).
 #
-# Part of jonerix-raspi5-fixups — MIT License
+# Part of jonerix-raspi5-fixups — 0BSD License
 
 description="Write a last-alive heartbeat for reboot diagnostics"
 

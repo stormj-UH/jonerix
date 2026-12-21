@@ -10,7 +10,7 @@
 # Set baud= (or port=) in /etc/conf.d/<service name> to override.
 # Not enabled by default: add it to a runlevel if you want a serial login.
 #
-# Part of jonerix-raspi5-fixups — MIT License
+# Part of jonerix-raspi5-fixups — 0BSD License
 
 _instance=${RC_SVCNAME#serial-login}
 _instance=${_instance#.}

@@ -1,0 +1,23 @@
+#!/bin/openrc-run
+# jonerix-os-info — bring /etc/lsb-release, /etc/jonerix-release,
+# /etc/system-release-cpe, /etc/issue and /etc/issue.net in line with
+# /etc/os-release once the release has changed.
+#
+# Why: a release upgrade writes the new /etc/os-release last. Before
+# 1.2.5, jpkg-conform did not run regen.sh after that, so a host
+# upgraded from 1.2.4e kept the old version in these files. This
+# service catches up at the next boot. regen.sh --if-changed does
+# nothing when it already ran for this VERSION_ID, so a file the admin
+# deleted is not recreated at every boot.
+
+description="Regenerate the legacy release files after a release change of /etc/os-release"
+
+depend() {
+    need localmount
+}
+
+start() {
+    ebegin "Checking the legacy release files against /etc/os-release"
+    /bin/sh /share/jonerix-os-info/regen.sh --if-changed
+    eend $? "regen.sh failed; run /share/jonerix-os-info/regen.sh by hand"
+}

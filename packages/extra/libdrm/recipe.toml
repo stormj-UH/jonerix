@@ -12,13 +12,17 @@
 
 [package]
 name = "libdrm"
-version = "2.4.133"
+version = "2.4.134"
+# 2.4.134 plus patches/0001 (upstream 005c0f54, unreleased): double free
+# of the connector arrays when a hotplug races drmModeGetConnector().
+# freedreno and etnaviv are now disabled explicitly; on aarch64 they are
+# auto features and earlier builds shipped both libraries.
 license = "MIT"
-description = "Userspace library for the Linux Direct Rendering Manager (DRM/KMS) — vc4/v3d enabled for Pi 5; vendor-specific helpers for AMD/Intel/Nouveau/VMware disabled"
+description = "Userspace library for the Linux Direct Rendering Manager (DRM/KMS): libdrm.so.2 plus the vc4 headers; vendor helper libraries (AMD, Intel, Nouveau, VMware, freedreno, etnaviv) not built"
 
 [source]
-url = "https://dri.freedesktop.org/libdrm/libdrm-2.4.133.tar.xz"
-sha256 = "fc68f9d0ba2ea63c9432a299e14fea09fad7a8a66e8039fcd7802ca59f77b4f5"
+url = "https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz"
+sha256 = "ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95"
 
 [build]
 # Meson + samurai.
@@ -33,10 +37,11 @@ sha256 = "fc68f9d0ba2ea63c9432a299e14fea09fad7a8a66e8039fcd7802ca59f77b4f5"
 #   vmwgfx   disabled — no VMware guest workloads in scope.
 #   amdgpu   disabled — see intel comment.
 #   radeon   disabled — see intel comment.
-#   freedreno disabled by default (no toggle needed since the option
-#            defaults to disabled).
-#   etnaviv  same as freedreno (defaults disabled).
-#   exynos / omap / tegra — all disabled by default; not toggled.
+#   freedreno disabled — an auto feature that is on for arm/aarch64;
+#            Mesa uses its own freedreno winsys, not libdrm_freedreno.
+#   etnaviv  disabled — same (auto on arm/aarch64).
+#   exynos / omap / tegra — built only when explicitly enabled; not
+#            toggled.
 #
 # Build matrix:
 #   udev         false   — no udev in jonerix; libdrm falls back to
@@ -51,6 +56,10 @@ sha256 = "fc68f9d0ba2ea63c9432a299e14fea09fad7a8a66e8039fcd7802ca59f77b4f5"
 system = "custom"
 configure = """
 set -e
+if ! grep -qF 'conn.encoders_ptr = 0;' xf86drmMode.c; then
+    echo "libdrm: patches/0001-xf86drmMode-connector-retry-double-free.patch is not applied" >&2
+    exit 1
+fi
 # Strip jpkg's --rtlib/--unwindlib from CFLAGS for the meson probe
 # phase — see fontconfig recipe for the rationale.
 export CFLAGS="-Os -pipe -fstack-protector-strong -fPIE -D_FORTIFY_SOURCE=2"
@@ -67,6 +76,8 @@ meson setup build \
   -Dvmwgfx=disabled \
   -Damdgpu=disabled \
   -Dradeon=disabled \
+  -Dfreedreno=disabled \
+  -Detnaviv=disabled \
   -Dudev=false \
   -Dtests=false \
   -Dman-pages=disabled \

@@ -1,66 +1,67 @@
 [package]
 name = "lsusb-rs"
-version = "0.1.1-r0"
+version = "0.1.2"
 license = "MIT"
-description = "Permissive-license lsusb drop-in (pure Rust, sysfs backend)"
+description = "lsusb-compatible USB device listing (pure Rust, sysfs backend)"
+# Lists devices in the layouts of usbutils' lsusb (default listing, -s,
+# -d, -t). -v prints the kernel's strings and a hex dump of the
+# descriptors, not usbutils' decoded descriptor listing.
+# 0.1.2: device-supplied strings are stripped of control characters
+# before printing (a USB device could send escape sequences to the
+# terminal), -s/-d exit 1 when nothing matches, the partial filter forms
+# are accepted, -t groups devices under their parent hub, and an empty
+# usb.ids no longer hides a real one further down the search list.
 
 [source]
-# Canonical source of truth is the Forgejo repo — jonerik/lsusb-rs
-# on castle.great-morpho.ts.net:3000. But that host sits behind
-# Tailscale and GitHub's cloud-hosted runners can't reach it, so
-# the tarball is mirrored byte-for-byte to a jonerix GH release
-# (source-lsusb-rs-v0.1.0) for CI to fetch. sha256 matches the
-# `git archive` output at tag v0.1.0 on either host.
-#
-# Forgejo URL (primary, reachable from inside the jonerix network):
-#   https://castle.great-morpho.ts.net:3000/jonerik/lsusb-rs/archive/v0.1.0.tar.gz
-url = "https://github.com/stormj-UH/jonerix/releases/download/source-lsusb-rs-v0.1.1/lsusb-rs-0.1.1.tar.gz"
-sha256 = "8439528da3213519bd848a1cbc0ce466dc633d263776a43f3b427d0cf51626d7"
+# The source of truth is the jonerik/lsusb-rs repository on the Forgejo
+# server, which CI runners cannot reach, so the tarball is mirrored to a
+# jonerix release. It is the output of
+#   git archive --format=tar.gz --prefix=lsusb-rs-0.1.2/ v0.1.2
+url = "https://github.com/stormj-UH/jonerix/releases/download/source-lsusb-rs-v0.1.2/lsusb-rs-0.1.2.tar.gz"
+sha256 = "448eacecd98415dee7e937ce8a84d9b085fd89632ee46317641a1d2e806166f6"
 
 [build]
 system = "custom"
-# Zero external-crate dependencies — the whole binary is a single
-# src/main.rs that reads /sys/bus/usb/devices/ directly. `cargo
-# --offline --frozen` works because there's nothing to resolve
-# (matches the jfsck pattern).
+# No external crates: one src/main.rs that reads /sys/bus/usb/devices,
+# so there is no Cargo.lock in the tarball and nothing to fetch;
+# CARGO_NET_OFFLINE and --offline keep cargo away from crates.io.
 #
-# RUSTFLAGS: strip symbols for a small binary, dynamic-link against
-# musl like gitoxide / most of the core stack (-crt-static turns off
-# the default static-musl behaviour so the binary uses
-# /lib/ld-musl-*.so.1 at runtime).
+# RUSTFLAGS: strip symbols, and link musl dynamically (-crt-static) like
+# most of the core stack, so the binary uses /lib/ld-musl-*.so.1.
+#
+# The test suite runs against fake sysfs trees it builds under the
+# temporary directory; it does not read the build host's USB devices.
 build = """
 set -e
 export CARGO_HOME=/tmp/lsusb-rs-cargo
 export CARGO_TARGET_DIR=/tmp/lsusb-rs-target
 export RUSTFLAGS="-C strip=symbols -C target-feature=-crt-static"
-# Zero external crates — this is a single src/main.rs reading
-# /sys/bus/usb/devices/. No Cargo.lock in the tarball and
-# nothing to fetch. CARGO_NET_OFFLINE=true and --offline remain
-# as belt-and-suspenders guards against crates.io traffic.
 export CARGO_NET_OFFLINE=true
 cargo build --release --offline --bin lsusb
+cargo test --release --offline
 """
 install = """
 set -e
 BIN=/tmp/lsusb-rs-target/release/lsusb
 install -Dm755 "$BIN" "$DESTDIR/bin/lsusb"
 install -Dm644 LICENSE "$DESTDIR/share/licenses/lsusb-rs/LICENSE"
+install -Dm644 README.md "$DESTDIR/share/doc/lsusb-rs/README.md"
 # Merged-usr flatten so the archive never carries a usr/ prefix
-# (same dance gitoxide + other recipes do — jpkg's cmd_build expects
-# a flat / layout).
+# (jpkg expects a flat / layout).
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
 find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true
 """
 
+# The binary links musl and, through Rust's standard library, the LLVM
+# unwinder dynamically: NEEDED libc.so and libunwind.so.1, which libcxx
+# provides (0.1.1 left libunwind undeclared and did not start without it).
 [depends]
-runtime = ["musl"]
+runtime = ["musl", "libcxx"]
 build = ["rust"]
 
-# Vendor / product name resolution is runtime-optional — the tool
-# falls back to the kernel-supplied sysfs manufacturer / product
-# strings when /usr/share/hwdata/usb.ids isn't installed. Mark the
-# database package as a suggestion rather than a hard dep so minimal
-# images stay minimal.
-# [depends.suggests]
-# runtime = ["hwdata-usb"]
+# Vendor and product names come from the first usb.ids that has entries,
+# looked for in /usr/share/hwdata, /usr/share/misc and /usr/share in that
+# order (hwdata-stub's empty placeholder is passed over); otherwise the
+# tool prints the manufacturer and product strings the kernel read from
+# the device. No database package is required.

@@ -10,7 +10,7 @@
 # parking jonerix-specific OpenRC glue in this package. If the snooze
 # package grows its own service later this one can be removed.
 #
-# Part of jonerix - MIT License
+# Part of jonerix - 0BSD License
 
 description="Cron dispatcher (snooze-crond) reading /etc/cron.d/*"
 

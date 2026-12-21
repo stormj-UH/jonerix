@@ -1,8 +1,8 @@
 [package]
 name = "jonerix-logrotate"
-version = "1.0.0"
+version = "1.0.0-r1"
 license = "MIT"
-description = "Hourly size-capped copytruncate rotation of /var/log/*.log (POSIX sh + snooze cron.d job)"
+description = "Hourly size-capped copytruncate rotation of /var/log/*.log and /var/log/*/*.log in root-owned directories (mksh script + snooze cron.d job)"
 
 # WHY
 # ---
@@ -16,13 +16,25 @@ description = "Hourly size-capped copytruncate rotation of /var/log/*.log (POSIX
 # file is left to it.
 #
 # /bin/jonerix-logrotate copytruncates any /var/log/*.log or
-# /var/log/*/*.log over 10 MiB (3 gzip generations); snooze-crond runs
+# /var/log/*/*.log of 10 MiB or more (3 gzip generations) in a directory
+# that is owned by root and not group/other-writable; snooze-crond runs
 # it hourly from /etc/cron.d/jonerix-logrotate.  Limits are tunable in
 # /etc/jonerix-logrotate.conf, which this package deliberately does not
 # ship (jpkg overwrites package-owned files on upgrade).
 #
 # snooze 0.5-r2 depends on this package and rescans /etc/cron.d, so the
 # job is picked up within a minute of install with no service restart.
+
+# r1: when the filesystem has no room for the copy, the log is truncated
+# anyway and the run says so and exits 1 (1.0.0 left it to grow, and on
+# a log over 2 x the cap toybox tail made an empty copy without an error,
+# so the log was truncated and reported as rotated with nothing kept).
+# Copies keep the owner, group and mode of the log (1.0.0 made them
+# root:root 0640). /etc/jonerix-logrotate.conf, which runs as root's
+# shell code, is read only if it is a regular file owned by root that
+# nobody else can write, in a directory nobody else can write; otherwise
+# the run stops with exit 2 (1.0.0 sourced any readable file).
+# tests/run.sh runs in the build.
 
 # No [source] -- local-only build from $RECIPE_DIR.
 
@@ -38,6 +50,7 @@ mksh -n jonerix-logrotate
   [ "$COMMAND" = /bin/jonerix-logrotate ]
   case "$SNOOZE_ARGS" in *'*/'*) exit 1 ;; esac
   [ -n "$SNOOZE_ARGS" ] )
+mksh tests/run.sh ./jonerix-logrotate
 install -Dm755 jonerix-logrotate "$DESTDIR/bin/jonerix-logrotate"
 install -Dm644 cron.d/jonerix-logrotate "$DESTDIR/etc/cron.d/jonerix-logrotate"
 """
@@ -58,7 +71,8 @@ fi
 exit 0'''
 
 [depends]
-# The script runs under mksh; stat, tail, cat, mv, rm and mkdir come from
-# toybox; gzip from pigz (without gzip, rotated copies stay uncompressed).
+# The script runs under mksh; stat, tail, chown, chmod, mv, rm and mkdir
+# come from toybox; gzip from pigz (without gzip, rotated copies stay
+# uncompressed). The tests use the same tools.
 runtime = ["mksh", "toybox", "pigz"]
-build = ["mksh"]
+build = ["mksh", "toybox", "pigz"]

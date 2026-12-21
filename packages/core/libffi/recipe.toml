@@ -1,17 +1,21 @@
 [package]
 name = "libffi"
-version = "3.4.6"
+version = "3.8.3"
 license = "MIT"
 description = "Foreign Function Interface library — dispatches to C ABI from dynamic callers"
 
 [source]
-url = "https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz"
-sha256 = "b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e"
+url = "https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz"
+sha256 = "ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2"
 
 [build]
 system = "custom"
-# libffi's configure uses `expr` extensively (autoconf 2.69 vintage),
-# so exproxide must be present for /bin/expr during the build.
+# 3.8.3 carries the fixes of the 103 advisories upstream published for
+# 3.8.1 to 3.8.3 (closure allocator and static trampolines on Linux,
+# aarch64 and x86-64 argument passing, ffi_prep_cif limits); none has a CVE
+# id and none was backported to 3.4.
+# libffi's configure calls `expr`, so exproxide must provide /bin/expr
+# during the build.
 build = """set -e
 GREP=/bin/grep EGREP="/bin/grep -E" FGREP="/bin/grep -F" CFLAGS="-O2 -fomit-frame-pointer -fPIC" CC=clang ./configure --prefix=/ --libdir=/lib --includedir=/include --disable-static --disable-docs --disable-multi-os-directory
 make -j$(nproc)"""
@@ -24,7 +28,7 @@ for d in "$DESTDIR"/include/libffi-* "$DESTDIR"/lib/libffi-*/include; do
     cp -a "$d"/. "$DESTDIR"/include/ 2>/dev/null || true
     rm -rf "$d"
 done
-find $DESTDIR/lib -name "*.so*" -type f -exec llvm-strip --strip-unneeded {} \\; 2>/dev/null || true"""
+find $DESTDIR/lib -name "*.so*" -type f -exec llvm-strip --strip-unneeded {} \; 2>/dev/null || true"""
 
 [depends]
 runtime = ["musl"]

@@ -16,108 +16,144 @@
 #
 # This script is strictly append-only on /etc/group. It backs up before
 # writing, refuses to act on a missing-or-empty file, and never calls
-# into toybox addgroup. Compatible argument shape with both
-# `addgroup GROUP` and the BusyBox-style `-S` (system group) flag, and
-# with optional GID via `-g GID` or as the last positional. Returns 0
-# silently if the group already exists (matches the existing recipes'
-# `2>/dev/null || true` expectations).
+# into toybox addgroup. It creates groups only: `addgroup USER GROUP`
+# (put a user into a group) would have to rewrite a line, so it is
+# refused; use shadow's `usermod -aG GROUP USER` for that.
 #
 # Usage:
-#   addgroup-safe GROUP                     — append a regular group
-#   addgroup-safe -S GROUP                  — append a system group (GID < 1000)
+#   addgroup-safe GROUP                     — append a regular group (GID 1000..65533)
+#   addgroup-safe -S GROUP                  — append a system group (GID 100..999)
 #   addgroup-safe -g GID GROUP              — append with explicit GID
-#   addgroup-safe -S -g GID GROUP           — same, system group
+#   addgroup-safe -R ROOT ...               — work on ROOT/etc/group
 #
 # Exit codes:
-#   0   success (added) or no-op (already present)
-#   1   invalid usage / refused to act on bad input
+#   0   success (added) or no-op (a group of that name is already present)
+#   1   refused to act on bad input or a bad /etc/group; nothing written
+#   2   invalid usage
+#
+# Part of jonerix-raspi5-fixups — 0BSD License
 
-set -e
+usage() {
+    print "usage: addgroup-safe [-R ROOT] [-S] [-g GID] GROUP"
+    print ""
+    print "Safe replacement for toybox addgroup that never truncates"
+    print "/etc/group. Append-only; idempotent (no-op if group exists)."
+    print "To put a user into a group: usermod -aG GROUP USER"
+}
+die() { print -ru2 -- "addgroup-safe: $*"; exit 1; }
+badusage() { print -ru2 -- "addgroup-safe: $*"; usage >&2; exit 2; }
 
 SYSTEM=
 EXPLICIT_GID=
 GROUP=
+ROOT=
+NPOS=0
 
 while [ $# -gt 0 ]; do
-  case "$1" in
-    -S|--system)
-      SYSTEM=yes
-      shift
-      ;;
-    -g|--gid)
-      EXPLICIT_GID=$2
-      shift 2
-      ;;
-    -h|--help|"")
-      echo "usage: addgroup-safe [-S] [-g GID] GROUP"
-      echo ""
-      echo "Safe replacement for toybox addgroup that never truncates"
-      echo "/etc/group. Append-only; idempotent (no-op if group exists)."
-      [ "$1" = "" ] && exit 1 || exit 0
-      ;;
-    -*)
-      echo "addgroup-safe: unknown option '$1'" >&2
-      exit 1
-      ;;
-    *)
-      GROUP=$1
-      shift
-      ;;
-  esac
+    case $1 in
+        -S|--system) SYSTEM=yes; shift ;;
+        -g|--gid)
+            [ $# -ge 2 ] || badusage "$1 needs a number"
+            EXPLICIT_GID=$2; shift 2 ;;
+        -R|--root)
+            [ $# -ge 2 ] || badusage "$1 needs a directory"
+            ROOT=$2; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; [ $# -eq 0 ] || { GROUP=$1; NPOS=$((NPOS + $#)); }; break ;;
+        -*) badusage "unknown option '$1'" ;;
+        *)  GROUP=$1; NPOS=$((NPOS + 1)); shift ;;
+    esac
 done
+[ "$NPOS" -ge 1 ] || badusage "no group name given"
+[ "$NPOS" -eq 1 ] ||
+    badusage "one group name only: adding a user to a group is not supported here (usermod -aG GROUP USER)"
 
-# Validate group name (POSIX portable: lower/upper, digits, underscore, dash).
-case "$GROUP" in
-  ""|*[!a-zA-Z0-9_-]*|*' '*)
-    echo "addgroup-safe: invalid group name '$GROUP'" >&2
-    exit 1
-    ;;
+if [ -n "$ROOT" ]; then
+    [ -d "$ROOT" ] || die "$ROOT is not a directory"
+    ROOT=${ROOT%/}
+fi
+FILE=$ROOT/etc/group
+
+# Validate group name (letters, digits, underscore, dash; not a number).
+case $GROUP in
+    ''|[!A-Za-z_]*|*[!A-Za-z0-9_-]*) die "invalid group name '$GROUP'" ;;
 esac
+[ ${#GROUP} -le 32 ] || die "group name longer than 32 characters"
+
+if [ -n "$EXPLICIT_GID" ]; then
+    case $EXPLICIT_GID in
+        *[!0-9]*) die "bad GID '$EXPLICIT_GID'" ;;
+    esac
+    [ ${#EXPLICIT_GID} -le 5 ] || die "GID $EXPLICIT_GID is out of range (0..65533)"
+    EXPLICIT_GID=$((10#$EXPLICIT_GID))
+    [ "$EXPLICIT_GID" -le 65533 ] || die "GID $EXPLICIT_GID is out of range (0..65533)"
+fi
 
 # Sanity-check /etc/group: must exist, be non-empty, and contain root.
 # Anything else means the file is already corrupt — refuse to touch it
 # until a human restores from /etc/group.bak.
-if [ ! -s /etc/group ] || ! grep -q '^root:' /etc/group 2>/dev/null; then
-  echo "addgroup-safe: /etc/group missing/empty/no-root — refusing to edit" >&2
-  echo "addgroup-safe: restore from /etc/group.bak first" >&2
-  exit 1
+if [ ! -s "$FILE" ] || ! grep -q '^root:' "$FILE" 2>/dev/null; then
+    print -ru2 -- "addgroup-safe: $FILE missing/empty/no-root — refusing to edit"
+    print -ru2 -- "addgroup-safe: restore from $FILE.bak first"
+    exit 1
 fi
 
-# Already exists? No-op silently.
-if grep -q "^${GROUP}:" /etc/group 2>/dev/null; then
-  exit 0
+# One adduser-safe / addgroup-safe at a time.
+if command -v flock >/dev/null 2>&1 && [ -w "$ROOT/etc" ]; then
+    # mksh does not pass descriptors above 2 that exec opened on to the
+    # commands it runs: 8>&9 gives flock a copy of the open lock file, and
+    # the lock stays held through fd 9 until this script exits.
+    exec 9>>"$ROOT/etc/.pwd.lock" && flock -x 8 8>&9 || die "cannot lock $ROOT/etc/.pwd.lock"
 fi
+
+# One pass over the file: is the name there, which ids are taken.
+NAME_TAKEN=
+GID_TAKEN=
+MAX_REGULAR=999
+SYS_USED=' '
+# ("|| [ -n ... ]": a last line without a newline still counts)
+while IFS=: read -r g_name g_pw g_id g_rest || [ -n "$g_name" ]; do
+    [ "$g_name" = "$GROUP" ] && NAME_TAKEN=1
+    case $g_id in ''|*[!0-9]*) continue ;; esac
+    [ ${#g_id} -le 9 ] || continue
+    g_id=$((10#$g_id))
+    [ -n "$EXPLICIT_GID" ] && [ "$g_id" -eq "$EXPLICIT_GID" ] && GID_TAKEN=1
+    if [ "$g_id" -ge 1000 ] && [ "$g_id" -lt 65534 ] && [ "$g_id" -gt "$MAX_REGULAR" ]; then
+        MAX_REGULAR=$g_id
+    fi
+    [ "$g_id" -ge 100 ] && [ "$g_id" -le 999 ] && SYS_USED="$SYS_USED$g_id "
+done < "$FILE"
+
+# Already exists? No-op silently.
+[ -z "$NAME_TAKEN" ] || exit 0
 
 # Pick a GID. Prefer the explicitly-requested one. Otherwise scan the
 # appropriate range and grab the next free.
 if [ -n "$EXPLICIT_GID" ]; then
-  case "$EXPLICIT_GID" in
-    *[!0-9]*|"") echo "addgroup-safe: bad GID '$EXPLICIT_GID'" >&2; exit 1 ;;
-  esac
-  if grep -q "^[^:]*:[^:]*:${EXPLICIT_GID}:" /etc/group 2>/dev/null; then
-    echo "addgroup-safe: GID ${EXPLICIT_GID} already in use" >&2
-    exit 1
-  fi
-  GID=$EXPLICIT_GID
+    [ -z "$GID_TAKEN" ] || die "GID ${EXPLICIT_GID} already in use"
+    GID=$EXPLICIT_GID
 elif [ -n "$SYSTEM" ]; then
-  # System group: GID 100..999, scan downward from 999 for first free.
-  GID=999
-  while [ "$GID" -ge 100 ] && grep -q "^[^:]*:[^:]*:${GID}:" /etc/group 2>/dev/null; do
-    GID=$((GID - 1))
-  done
-  if [ "$GID" -lt 100 ]; then
-    echo "addgroup-safe: no free system GIDs in 100..999" >&2
-    exit 1
-  fi
+    # System group: GID 100..999, scan downward from 999 for first free.
+    GID=999
+    while [ "$GID" -ge 100 ]; do
+        case $SYS_USED in *" $GID "*) GID=$((GID - 1)) ;; *) break ;; esac
+    done
+    [ "$GID" -ge 100 ] || die "no free system GIDs in 100..999"
 else
-  # Regular group: GID 1000..65533, scan upward from highest+1.
-  GID=$(awk -F: 'BEGIN{m=999} $3+0>=1000 && $3+0<65534 && $3+0>m{m=$3} END{print m+1}' /etc/group)
+    # Regular group: GID 1000..65533, one above the highest in use.
+    GID=$((MAX_REGULAR + 1))
+    [ "$GID" -le 65533 ] || die "no free GIDs above $MAX_REGULAR"
 fi
 
-# Back up — never overwrite an existing snapshot in the same boot.
-[ -e /etc/group.bak ] || cp /etc/group /etc/group.bak
+[ -w "$FILE" ] || die "cannot write $FILE (not root?)"
+# Back up the file as it is now.
+cp -p "$FILE" "$FILE.bak" || die "cannot back up $FILE"
 
-# Append only — never truncate.
-printf '%s:x:%s:\n' "$GROUP" "$GID" >> /etc/group
+# Append only — never truncate. A file that does not end in a newline
+# gets one first, so the new entry is a line of its own.
+NL=
+[ -n "$(tail -c 1 "$FILE")" ] && NL='\n'
+print -n -- "$NL" >> "$FILE" && print -r -- "${GROUP}:x:${GID}:" >> "$FILE" ||
+    die "writing $FILE failed; compare it with $FILE.bak"
 
 exit 0

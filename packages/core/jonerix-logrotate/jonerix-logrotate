@@ -1,7 +1,7 @@
 #!/bin/mksh
 # jonerix-logrotate -- size-capped copytruncate rotation for /var/log.
 #
-# POSIX sh, pinned to mksh like snooze-crond and OpenRC's scripts: /bin/sh
+# Written for mksh and pinned to it like snooze-crond and OpenRC's scripts: /bin/sh
 # can be the toybox applet on hosts where a toybox reinstall re-claimed
 # the link, and toybox sh 0.8.11 has no getopts and mis-matches bracket
 # expressions in case patterns.
@@ -26,6 +26,12 @@
 # and FILE is truncated.  LOGROTATE_KEEP generations are kept.  The copy
 # holds at most the last 2 x LOGROTATE_MAX_KB of the file, so a runaway
 # log (a 1.3 GB tailscaled.log) rotates without 1.3 GB of free space.
+# The copies get the owner, group and permission bits of FILE.
+#
+# If the filesystem has no room for the copy (ENOSPC or a quota), FILE
+# is truncated anyway, without a copy, and the run says so and exits 1:
+# a full disk must not let the log grow on.  Any other copy failure
+# leaves FILE alone.
 #
 # Files are skipped (with a message) when they are symlinks, have more
 # than one hard link, or live in a directory that is not owned by root or
@@ -36,7 +42,11 @@
 # rotates it itself (SYSLOGD_OPTS -s/-b in /etc/conf.d/syslogd).
 #
 # Configuration: /etc/jonerix-logrotate.conf, optional, shell syntax.  The
-# package does not ship it, so local edits survive upgrades.
+# package does not ship it, so local edits survive upgrades.  It runs as
+# shell code with root's rights, so it is read only when nobody else can
+# have written it: a regular file, not a symlink, owned by root (or by the
+# user running the script), not writable by group or other, in a
+# directory that passes the same test.  Otherwise the run stops (exit 2).
 #   LOGROTATE_MAX_KB=10240         rotate at this size (KiB)
 #   LOGROTATE_KEEP=3               compressed generations to keep
 #   LOGROTATE_FILES="/var/log/*.log /var/log/*/*.log"   globs to check
@@ -48,9 +58,54 @@
 PATH=/bin:/usr/bin
 export PATH
 
+say() {
+    printf 'jonerix-logrotate: %s\n' "$*"
+}
+
+# Why PATH could have been written by somebody else; nothing if it could not.
+untrusted() {
+    set -- $(stat -c '%u %a' "$1" 2>/dev/null)
+    case "${1:-x}" in
+        0|"$uid") ;;
+        *) echo "owned by uid ${1:-unknown}"; return ;;
+    esac
+    _m=${2:-7}
+    _o=${_m#"${_m%?}"}
+    _g=${_m%?}
+    _g=${_g#"${_g%?}"}
+    case "$_g$_o" in
+        *[2367]*) echo "writable by group or other" ;;
+    esac
+}
+
+uid=$(id -u)
 conf=${LOGROTATE_CONF:-/etc/jonerix-logrotate.conf}
-if [ -r "$conf" ]; then
-    . "$conf"
+if [ -L "$conf" ] || [ -e "$conf" ]; then
+    case "$conf" in
+        */*) cdir=${conf%/*}; [ -n "$cdir" ] || cdir=/ ;;
+        *) cdir=. ;;
+    esac
+    why=
+    if [ -L "$conf" ]; then
+        why="it is a symlink"
+    elif [ ! -f "$conf" ]; then
+        why="it is not a regular file"
+    else
+        why=$(untrusted "$conf")
+        if [ -n "$why" ]; then
+            why="it is $why"
+        else
+            why=$(untrusted "$cdir")
+            [ -z "$why" ] || why="its directory $cdir is $why"
+        fi
+    fi
+    if [ -n "$why" ]; then
+        say "not reading $conf: $why" >&2
+        exit 2
+    fi
+    if [ -r "$conf" ]; then
+        . "$conf"
+    fi
 fi
 max_kb=${LOGROTATE_MAX_KB:-10240}
 keep=${LOGROTATE_KEEP:-3}
@@ -67,10 +122,6 @@ while getopts nv opt; do
         *) printf 'usage: jonerix-logrotate [-n] [-v]\n' >&2; exit 2 ;;
     esac
 done
-
-say() {
-    printf 'jonerix-logrotate: %s\n' "$*"
-}
 
 case "$max_kb" in
     ''|*[!0-9]*) say "LOGROTATE_MAX_KB must be a number: $max_kb" >&2; exit 2 ;;
@@ -103,7 +154,9 @@ if [ "$dry" = 0 ]; then
     trap 'exit 1' INT TERM HUP
 fi
 
-umask 027
+# New files are root's alone until rotate() gives them the owner and mode
+# of the log they were copied from.
+umask 077
 have_gzip=0
 command -v gzip >/dev/null 2>&1 && have_gzip=1
 
@@ -137,20 +190,63 @@ rotate() {
         _i=$_p
     done
     rm -f "$_f.1" "$_f.1.gz"
+    set -- $(stat -c '%u %g %a' "$_f" 2>/dev/null)
+    _owner=${1:-0}:${2:-0}
+    _mode=${3:-600}
+    # Permission bits only: a log has no business being set-ID.
+    case "$_mode" in ????*) _mode=${_mode#"${_mode%???}"} ;; esac
+    # mksh's built-in cat does the writing: it reports a failed write,
+    # which toybox tail does not (it exits 0 with an empty copy on a
+    # full disk).  A copy shorter than expected counts as failed too.
     if [ "$_size" -gt "$cap" ]; then
-        tail -c "$cap" "$_f" > "$_f.1" || return 1
+        _want=$cap
+        _err=$( { tail -c "$cap" "$_f" | cat > "$_f.1"; } 2>&1 )
     else
-        cat "$_f" > "$_f.1" || return 1
+        _want=$_size
+        _err=$(cat "$_f" 2>&1 > "$_f.1")
+    fi
+    _crc=$?
+    if [ "$_crc" = 0 ]; then
+        set -- $(stat -c %s "$_f.1" 2>/dev/null)
+        if [ "${1:-0}" -lt "$_want" ]; then
+            _crc=1
+            _err="the copy has ${1:-0} of $_want bytes"
+        fi
+    fi
+    if [ "$_crc" != 0 ]; then
+        rm -f "$_f.1"
+        case "$_err" in
+            *"No space left on device"*|*"uota exceeded"*)
+                : > "$_f"
+                say "no room for a copy of $_f ($_err): truncated it without one, $_size bytes discarded"
+                rc=1
+                return 0
+                ;;
+        esac
+        say "cannot copy $_f: ${_err:-exit status $_crc}"
+        return 1
     fi
     : > "$_f"
+    _keep_attrs "$_f.1"
     if [ "$have_gzip" = 1 ]; then
-        gzip -f "$_f.1" || say "gzip failed for $_f.1; kept it uncompressed"
+        if gzip -f "$_f.1"; then
+            _keep_attrs "$_f.1.gz"
+        else
+            say "gzip failed for $_f.1; kept it uncompressed"
+        fi
     fi
     if [ "$_size" -gt "$cap" ]; then
         say "rotated $_f ($_size bytes; kept the last $cap)"
     else
         say "rotated $_f ($_size bytes)"
     fi
+}
+
+# Owner first, then mode: the copy is never readable by anybody who
+# cannot read the log itself.
+_keep_attrs() {
+    chown "$_owner" "$1" 2>/dev/null || say "cannot give $1 the owner $_owner"
+    chmod "$_mode" "$1" 2>/dev/null || say "cannot give $1 the mode $_mode"
 }
 
 rc=0

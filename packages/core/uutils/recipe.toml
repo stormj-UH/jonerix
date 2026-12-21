@@ -1,52 +1,46 @@
 [package]
 name = "uutils"
-version = "0.7.0-r3"
+version = "0.13.0"
 license = "MIT"
 description = "Rust rewrite of GNU coreutils (tr, sort, wc, cut, and 70+ more)"
-# Claim toybox's multicall /bin/* symlinks for every command uutils
-# provides. Without this, `jpkg install uutils` errors out on every
-# /bin/<cmd> file already owned by toybox. Requires jpkg >= 1.0.4.
+# 0.13.0 fixes the advisories published against 0.7.0 (46, 25 of them
+# with CVE ids), among them chmod -R --reference following symlinks
+# (GHSA-pqxf-vf75-qfxj), the cp -a, rm -r and chmod/chown -R symlink
+# races (GHSA-8r5f-98ww-c4c5, GHSA-9gw8-m5cj-3cr6, GHSA-jvc6-vj8m-5q6h),
+# install and mkfifo races (CVE-2026-93658, CVE-2026-35352), the stdbuf
+# LD_PRELOAD temporary directory (GHSA-939x-8rj3-7p25), sort temporary
+# files readable by other users (GHSA-c24x-h627-mprh), and md5sum/sha*sum
+# --check passing a tampered file after a free-text line (upstream PR
+# 15880).
 #
-# 0.7.0-r2: drop /bin/expr from the takeover set so we don't overwrite
-# exproxide's POSIX-strict expr.  Audit run 2026-05-08 found that was
-# the only command in the CMDS list with a non-toybox owner; everything
-# else is either toybox-or-uutils or uutils-only.  toybox 0.8.11-r5
-# now restores uutils' winning symlinks in its post_install so that
-# `jpkg upgrade toybox` doesn't silently stomp the takeover via tarball
-# extraction.
+# Claim toybox's multicall /bin/* symlinks for every command uutils
+# provides (needs jpkg >= 1.0.4). /bin/expr is not claimed: it stays
+# exproxide's POSIX-strict expr. toybox's post_install restores the links
+# listed in this package's manifest, so `jpkg upgrade toybox` keeps them.
 replaces = ["toybox"]
 #
-# 0.7.0-r3: ship a man page for every command we link (`man ls`),
-# rendered by upstream's uudoc from each command's own option table,
-# and keep mandoc's apropos index in step on install and removal.
-# post_remove relinks through /bin/toybox's own ln (r2 called /bin/ln,
-# which the removal had just deleted, so every command stayed missing)
-# and only for commands toybox actually has.
-# hashsum is no longer a uutils utility (0.7.0 multicall has no such
-# name), so its /bin link, which only printed an error, is dropped.
+# Every linked command has a man page (`man ls`), rendered by upstream's
+# uudoc from the command's own option table, and mandoc's apropos index
+# is refreshed on install and removal. post_remove relinks through
+# /bin/toybox's own ln (/bin/ln was one of ours and is already gone), and
+# only for commands toybox has.
 # The vendored source (upstream tag + vendor/ + .cargo/config.toml, the
-# sha256 below) is sources/uutils-0.7.0.tar.gz, which jpkg's source
-# cache matches for every -rN of 0.7.0.
+# sha256 below) is sources/uutils-0.13.0.tar.gz, which jpkg's source
+# cache matches for every -rN of 0.13.0.
 
 [source]
-url = "https://github.com/uutils/coreutils/archive/refs/tags/0.7.0.tar.gz"
-sha256 = "adf555817bd13f9600dd6f86e4087c46c4bd47876f732646110e36c8e00c1db1"
+url = "https://github.com/uutils/coreutils/archive/refs/tags/0.13.0.tar.gz"
+sha256 = "fd757b6e7dc618cdc442c0eed0b5ed4c5611ccf3ece2d2b1c4c9d786caa345c8"
 
 [build]
 system = "custom"
-# Build the multicall binary directly. Hand-rolled install below avoids
-# the upstream GNUmakefile entirely — its install-manpages depends on
-# building uudoc (which drags in clap_mangen + zip), and its tab-indented
-# PROFILE_CMD ifeq trips a jmake parser bug in 0.4.0's GNUmakefile
-# (see uutils drill-down 2026-04-15).
+# Build the multicall binary with cargo directly; the hand-rolled install
+# below does not use the upstream GNUmakefile.
 build = """export CARGO_HTTP_CAINFO=/etc/ssl/certs/ca-certificates.crt
 export RUSTFLAGS="-C strip=symbols -C target-feature=-crt-static"
-# feat_os_unix bundles all 80+ applets for a unix-platform multicall.
-# Using MULTICALL=y via feature, not the upstream GNUmakefile, since we
-# drive cargo directly (see header comment). The previous `grep PROGS :=`
-# hack silently produced a 720 KB stub because upstream defines PROGS as
-# a multi-line sed extraction, not a single-line assignment — our grep
-# matched nothing and `--features "" --no-default-features` built empty.
+# feat_os_unix selects every applet of the unix multicall binary.
+# stdbuf's build script builds libstdbuf with a nested cargo, which reads
+# the vendored-source replacement from .cargo/config.toml.
 cargo build --release --frozen --offline --features feat_os_unix --no-default-features
 # uudoc renders man pages from each command's clap definition. Build it
 # in the dev profile: it only runs during install below, and the release
@@ -157,5 +151,7 @@ fi
 exit 0"""
 
 [depends]
-runtime = ["musl"]
+# /bin/uutils needs libc.so and libunwind.so.1 (Rust's standard library);
+# libcxx provides libunwind.so.1.
+runtime = ["musl", "libcxx"]
 build = ["rust", "jmake"]

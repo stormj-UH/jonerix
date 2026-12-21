@@ -4,7 +4,7 @@
 # This is a PHY setting, not a network dependency. Run it after dhcpcd
 # has brought the interface/link up enough for eee-tool to latch, but
 # do not make SSH or console login depend on this succeeding.
-# Part of jonerix - MIT License
+# Part of jonerix - 0BSD License
 
 description="Disable Energy-Efficient Ethernet on eth0 PHY (Pi 5 BCM54213PE fix)"
 

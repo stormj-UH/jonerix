@@ -1,6 +1,42 @@
 # stormwall iptables compatibility surface
 
-Last audited: 1.1.15 (2026-09-25) — every `--ctstate`, `--icmp-type`,
+Last audited: 1.1.17 (2026-12-18), against iptables 1.8.13 and 1.8.11
+and nft 1.1.7 and 1.1.3 on a live kernel, through
+`tests/iptables-roundtrip.sh` (114 checks), `tests/iptables-soak.sh`
+(182 cases) and the Docker 29 replays in `tests/`. The rows marked
+1.1.16 or 1.1.17 were re-run for that release; older rows were not, and
+where one disagrees with the iptables section of README.md, the README
+is current. Changes in 1.1.17:
+
+- `-A`/`-I`/`-R` on a chain that does not exist, and `-j NAME` naming no
+  target and no chain, are refused with iptables' `Chain 'NAME' does not
+  exist`; up to 1.1.16 both created an empty chain. A rule change no
+  longer resets the chain policy.
+- `-m time` compares UTC, as iptables does without `--kerneltz`; a
+  window may cross midnight (up to 1.1.16 it matched nothing);
+  `--kerneltz`, `--monthdays`, `--datestart`, `--datestop` are refused.
+- `-m connbytes` requires `--connbytes-dir` and keeps it; `-j TCPMSS`
+  requires `-p tcp`.
+- A port range that runs backwards is refused with iptables' `invalid
+  portrange (min > max)`.
+- `-s 0/0` and `-d 0/0` match any address (`! -d 0/0` is refused);
+  `-m conntrack --ctorigsrc/--ctorigdst/--ctreplsrc/--ctrepldst` work.
+- `MASQUERADE --to-ports`, IPv6 `SNAT`/`DNAT` and NAT port ranges work.
+  A `--to-ports` without `-p` naming a protocol with ports is refused, as
+  iptables refuses it; iptables installs one after `-p icmp` or `! -p
+  tcp`, which stormwall refuses.
+- `CT --helper NAME` declares the `ct helper` object it uses and needs
+  `-p tcp` or `-p udp`; up to 1.1.16 it failed in the kernel.
+- `-j DSCP` and `-j TOS` rewrite the header word with the checksum fixed,
+  as nft does; up to 1.1.16 every packet they marked arrived with a bad
+  IPv4 header checksum and was dropped. `-j TOS --set-tos` honours its
+  mask, ip6tables `-j DSCP`, `-m dscp` and `-j HL --hl-set` use the IPv6
+  traffic class and hop limit.
+- `-j NFQUEUE --queue-balance` works again, and `nft list ruleset` of
+  iptables rules loads back as the same rules (`tests/list-reload.sh` in
+  the stormwall sources).
+
+Previously audited: 1.1.15 (2026-09-25) — every `--ctstate`, `--icmp-type`,
 `--reject-with` and `--dscp-class` name re-run against a live kernel,
 side by side
 with real iptables-nft 1.8.13 and read back with real nft 1.1.6. See
@@ -56,10 +92,10 @@ during implementation).
 | `-A` | `--append` | covered | |
 | `-I` | `--insert` | covered | optional position |
 | `-D` (by index) | `--delete N` | covered | walks chain to resolve handle |
-| `-D` (by spec) | `--delete <spec>` | stubbed | resolve_handle_by_match unimplemented (no nft → iptables inverse renderer yet); reports "rule does not exist" |
+| `-D` (by spec) | `--delete <spec>` | **covered (1.1.16)** | matches the spec stored in the rule's userdata; a rule added in nft or pf syntax has none and does not match |
 | `-R` | `--replace` | covered | |
-| `-L` | `--list` | partial | chain headers + COMMIT emit; rule bodies don't (no inverse renderer) |
-| `-S` | `--list-rules` | partial | same |
+| `-L` | `--list` | **covered (1.1.16)** | from the stored spec; counters read zero; the options column is in save syntax |
+| `-S` | `--list-rules` | **covered (1.1.16)** | from the stored spec |
 | `-F` | `--flush` | covered | |
 | `-Z` | `--zero` | covered | |
 | `-N` | `--new-chain` | covered | |
@@ -67,7 +103,7 @@ during implementation).
 | `-X` (no arg) | `--delete-chain` | **covered (1.1.5)** | enumerates user chains via NFT_MSG_GETCHAIN, emits delete chain for each non-builtin |
 | `-P` | `--policy` | covered | ACCEPT / DROP only (QUEUE/RETURN policies rejected like real iptables) |
 | `-E` | `--rename-chain` | **covered (1.1.5)** | nft `rename chain` |
-| `-C` | `--check` | stubbed | same root cause as `-D <spec>` |
+| `-C` | `--check` | **covered (1.1.16)** | same matching as `-D <spec>` |
 | `-h` | `--help` | covered | |
 | `-V` | `--version` | covered | |
 
@@ -80,14 +116,14 @@ during implementation).
 | `-6` / `--ipv6` | accepted/ignored | same |
 | `-p` / `--protocol` | **covered (1.1.13)** | with negation. **Broken before 1.1.13 without a port match:** `-p tcp` lowers to `meta l4proto tcp`, and the nft parser took that `tcp` for the start of a `tcp FIELD` match that also swallowed the verdict, so `-p tcp -j DROP` (or `-p udp -j NOTRACK`) installed a rule with no protocol test and no verdict. Names other than tcp/udp/icmp/icmpv6/sctp/esp (`gre`, `ah`, `udplite`, `igmp`, ...) were stored as the name's first byte (`gre` became protocol 103, pim). |
 | `--icmp-type` / `--icmpv6-type` | **covered (1.1.15)** | resolved through iptables' own name table — which is **not** nft's — and lowered as numbers: `echo-request` → `icmp type 8`, `port-unreachable` → `icmp type 3 icmp code 3`, `3/4` → `icmp type 3 icmp code 4`, `any` → the `-p icmp` test alone. An unambiguous prefix works (`echo-req`), as in iptables. Up to 1.1.14 the name went through verbatim, so anything outside the handful of names nft shares installed the ASCII of the name (`--icmp-type bogus` → `icmp type 626f67757300`, `3/4` → `icmp type 858731520`, `any` → `icmp type 1634629888`) or failed with a register-width error (`port-unreachable`, `neighbour-solicitation`). An unknown name is now refused with iptables' wording (``Unknown ICMP type `bogus'``, exit 2). `!` on a plain type gives `icmp type != N`; `!` on a name that pins a code is refused, because `not (type 3 and code 3)` is not an AND of two nft clauses. |
-| `-s` / `--source` | covered | modern + legacy negation |
+| `-s` / `--source` | covered | modern + legacy negation. **1.1.17:** `0/0` (any prefix of length 0) matches every address, as in iptables; `! -s 0/0` is refused. |
 | `-d` / `--destination` | covered | same |
 | `-m` / `--match` | covered | dispatches to the module table below |
 | `-j` / `--jump` | covered | dispatches to the target table below |
 | `-g` / `--goto` | covered | nft `goto` |
 | `-i` / `--in-interface` | covered | with negation |
 | `-o` / `--out-interface` | covered | with negation |
-| `-f` / `--fragment` | **refused (1.1.13)** | lowers to nft `ip frag-off & 0x1fff != 0`, which the nft parser does not take; 1.1.12 installed the verdict alone (`-f -j DROP` dropped every packet). |
+| `-f` / `--fragment` | **covered (1.1.16)** | nft `ip frag-off & 0x1fff != 0`. Refused in 1.1.13 to 1.1.15; 1.1.12 installed the verdict alone (`-f -j DROP` dropped every packet). |
 | `-c` / `--set-counters` | **covered (1.1.5)** | parsed and ignored (no nft equivalent on the forward path) |
 | `-w` / `-W` | accepted/ignored | xtables-lock compat |
 | `-n` / `-v` / `-x` / `--line-numbers` | parsed | display flags consumed but unused (renderer not wired up) |
@@ -99,29 +135,30 @@ during implementation).
 | `ACCEPT` / `DROP` / `RETURN` | covered | |
 | `REJECT` | covered | bare + every documented `--reject-with` kind. nft `reject` / `reject with icmp type X` / `reject with tcp reset`. **Broken before 1.1.13 for `-p tcp -j REJECT --reject-with tcp-reset`** (no port match): see `-p`; the rule rejected nothing. **Requires** `nft_reject` + `nft_reject_ipv4` (or `_ipv6`) kernel modules. |
 | `LOG` | **covered (1.1.13)** | `--log-prefix`; `--log-level` 0-7 or a name (`emerg` ... `debug`, `error`, `warning`, `panic`, or an unambiguous prefix, any case; 4/`warning` is the default and lists as plain `log`); `--log-tcp-sequence`, `--log-tcp-options`, `--log-ip-options`, `--log-uid`, `--log-macdecode` → `log flags tcp sequence,options` / `flags ip options` / `flags skuid` / `flags ether`, or `flags all`. Kernel expression and `nft list`/`nft -j list` output checked against nft 1.0.9. **Broken before 1.1.13:** the level was dropped (named levels read as 0), the flags were dropped, `--log-uid` became a rule comment; the first 1.1.13 cut refused every `--log-level`. Requires `nft_log`, `nf_log_syslog`. |
-| `MASQUERADE` | covered; `--to-ports` **refused (1.1.13)** | `--random`, plus 1.1.5: `--random-fully`. `masquerade to :PORTS` does not parse; 1.1.12 installed the match with no masquerade (libvirt's default network masquerades TCP/UDP with `--to-ports 1024-65535`). |
-| `SNAT` | covered; port ranges and IPv6 **refused (1.1.13)** | `--to-source ADDR[-ADDR][:PORT]` (IPv4, one port), `--random`, `--persistent`, plus 1.1.5: `--random-fully`. A port range installed only its first port on 1.1.12; `ip6tables` with an IPv6 address installed `snat to :0`. Since 1.1.14 a `:PORT` without `-p tcp\|udp\|sctp\|dccp` is refused with iptables' own "Need TCP, UDP, SCTP or DCCP with port specification". |
-| `DNAT` | covered; port ranges and IPv6 **refused (1.1.13)** | same, including the 1.1.14 transport-protocol requirement for a `:PORT`. `ip6tables ... -j DNAT --to-destination [fd00::2]:8080` (dockerd's IPv6 port publishing) and `fd00::2` installed `dnat to :0` on 1.1.12. |
-| `REDIRECT` | **refused (1.1.13)** | any form (`--to-ports`, `--random`, bare). `redirect [to :PORT]` does not parse; 1.1.12 installed the match with no redirect. Requires `nft_redir`. |
+| `MASQUERADE` | **covered (1.1.17)** | `--to-ports P[-P]` (needs `-p` naming a protocol with ports), `--random`, `--random-fully`. Refused from 1.1.13 to 1.1.16; 1.1.12 installed the match with no masquerade (libvirt's default network masquerades TCP/UDP with `--to-ports 1024-65535`). |
+| `SNAT` | **covered (1.1.17)** | `--to-source ADDR[-ADDR][:PORT[-PORT]]`, IPv4 and IPv6 (`[ADDR]:PORT`); port ranges and IPv6 were refused from 1.1.13 to 1.1.16. Before that: `--to-source ADDR[-ADDR][:PORT]` (IPv4, one port), `--random`, `--persistent`, plus 1.1.5: `--random-fully`. A port range installed only its first port on 1.1.12; `ip6tables` with an IPv6 address installed `snat to :0`. Since 1.1.14 a `:PORT` without `-p tcp\|udp\|sctp\|dccp` is refused with iptables' own "Need TCP, UDP, SCTP or DCCP with port specification". |
+| `DNAT` | **covered (1.1.17)** | as `SNAT`, including the 1.1.14 transport-protocol requirement for a `:PORT`. `ip6tables ... -j DNAT --to-destination [fd00::2]:8080` (dockerd's IPv6 port publishing) and `fd00::2` installed `dnat to :0` on 1.1.12. |
+| `REDIRECT` | **covered (1.1.16)** | bare, `--to-ports P[-P]` (needs `-p` naming a protocol with ports since 1.1.17, as in iptables), `--random`. Refused in 1.1.13 to 1.1.15; 1.1.12 installed the match with no redirect. Requires `nft_redir`. |
 | `MARK` | **covered (1.1.13)** | `--set-mark V` → `meta mark set V`; `--set-mark V/M` → `meta mark set meta mark and ~(M\|V) xor V`; `--set-xmark V/M` → `... and ~M xor V`; `--and-mark` / `--or-mark` / `--xor-mark` → `meta mark set meta mark and\|or\|xor V`. Lists back as nft does, e.g. `meta mark set meta mark & 0xff04ffff \| 0x00040000`. **Broken before 1.1.13:** the mask was dropped and the nft parser emitted `meta mark set` with no value source, so the kernel copied whatever register 1 held into the mark (for tailscale's `-i tailscale0 -j MARK --set-mark 0x40000/0xff0000` that was the interface name, mark `0x6c696174`); `--or-mark` / `--xor-mark` were no-ops. |
 | `CONNMARK` | covered | SetMark/SaveMark/RestoreMark/And/Or/Xor. **1.1.13:** `--set-mark V[/M]` and `--set-xmark V/M` encode like `MARK` on `ct mark` (before 1.1.13 `ct mark set V` had no value source, like `MARK`), `--or-mark` / `--xor-mark` take effect, and the masked save/restore forms list back as `ct mark set meta mark & 0x00ff0000` / `meta mark set ct mark & 0x00ff0000`. Save/restore with masks still clear the destination bits outside the mask (iptables keeps them); see Known limitations. **1.1.7:** `--nfmask`/`--ctmask` parsed and lowered to `meta mark set ct mark and <mask>` / `ct mark set meta mark and <mask>` (single-mask emit; ctmask wins on save, nfmask on restore — strictly-correct multi-statement form left for follow-up). Required a paired fix in the nft text parser (`meta KEY set ct KEY [and MASK]` / symmetric form). **1.1.8:** completed the round-trip — Expr::CtReg / MetaReg / CtSet anchor the source-side load to NFT_REG_1 (matching MetaSet's hard-coded SREG), and the listing renderer's meta/ct arms decode the SREG path back into the combined `set` statement so `nft list` matches what was installed. Tailscale's healthcheck rule depends on these and is now fully bidirectional. |
 | `TPROXY` | partial | `--on-port`/`--on-ip` covered; `--tproxy-mark` parsed-and-dropped |
 | `NFLOG` | **covered (1.1.13)** | `--nflog-group` (0-65535, default 0 as in iptables), `--nflog-prefix`, `--nflog-size` → `snaplen`, `--nflog-threshold` → `queue-threshold` (1, the default, is left out); `--nflog-range` is accepted with a warning and ignored, as the kernel does. Checked by receiving the packet on the nfnetlink_log group. **Broken before 1.1.13:** the group was dropped, so every NFLOG rule logged to the kernel log instead of nfnetlink_log; the first 1.1.13 cut refused `--nflog-group`. Requires `nfnetlink_log`. |
 | `TRACE` | covered | nft `meta nftrace set 1` (the value is encoded since 1.1.13; before, the setter had no value source) |
 | `NOTRACK` | **covered (1.1.5)** | nft `notrack`. Refused outside the `raw` table since 1.1.14, as in iptables; up to 1.1.13 `-t filter -p udp -j NOTRACK` installed `meta l4proto udp notrack` where it does nothing. |
-| `NFQUEUE` | **covered (1.1.5)**; `--queue-balance` **refused (1.1.13)** | `--queue-num`, `--queue-bypass`, `--queue-cpu-fanout`. `--queue-balance 0:3`, with or without flags, lowers to `queue num 0-3`, which does not parse (1.1.12 installed `queue to 0`). Requires `nft_queue`. |
-| `TCPMSS` | **refused (1.1.13)** | `--set-mss N` and `--clamp-mss-to-pmtu` lower to nft `tcp option maxseg size set N` / `... set rt mtu`, which the nft parser does not take; 1.1.12 installed the rule without the MSS change. |
-| `TTL` | covered; `--ttl-inc`/`--ttl-dec` **refused (1.1.13)** | `--ttl-set N` → `ip ttl set N`. `--ttl-inc`/`--ttl-dec` lower to arithmetic the nft parser does not take; 1.1.12 installed `ip ttl set 6909952`. |
-| `HL` | **refused (1.1.13)** | `--hl-set`, `--hl-inc`, `--hl-dec`; 1.1.12 installed a hop-limit match (`ip6 hoplimit 115`) instead of a set. |
-| `CT` | **covered (1.1.5)** | `--notrack`, `--helper X`, `--zone N`. nft `notrack` / `ct helper set` / `ct zone set`. `ct zone set N` carries its value since 1.1.13. |
+| `NFQUEUE` | **covered (1.1.5)**; `--queue-balance` covered again (1.1.17) | `--queue-num`, `--queue-bypass`, `--queue-cpu-fanout`. `--queue-balance 0:3`, with or without flags, installs `queue to 0-3` (soak 15.11, 16.07). 1.1.13 to 1.1.16 refused it because `queue num 0-3` did not parse; 1.1.12 installed `queue to 0`. Requires `nft_queue`. |
+| `TCPMSS` | **covered (1.1.16)** | `--set-mss N` → `tcp option maxseg size set N`, `--clamp-mss-to-pmtu` → `... set rt mtu`. Needs `-p tcp` since 1.1.17, as in iptables. Refused in 1.1.13 to 1.1.15; 1.1.12 installed the rule without the MSS change. |
+| `TTL` | covered; `--ttl-inc`/`--ttl-dec` **refused (1.1.13)** | `--ttl-set N` → `ip ttl set N` (since 1.1.17 a rewrite of the TTL/protocol word with the checksum fixed, as nft writes it; checked with real packets). `--ttl-inc`/`--ttl-dec` lower to arithmetic the nft parser does not take; 1.1.12 installed `ip ttl set 6909952`. |
+| `HL` | `--hl-set` covered (1.1.17); `--hl-inc`/`--hl-dec` refused | `--hl-set N` → `ip6 hoplimit set N`, the byte written as nft writes it; checked with real packets (`tests/mangle-traffic.sh`). 1.1.13 to 1.1.16 refused `--hl-set`; 1.1.12 installed a hop-limit match (`ip6 hoplimit 115`) instead of a set. |
+| `CT` | **covered (1.1.5)** | `--notrack`, `--helper X`, `--zone N`. nft `notrack` / `ct helper set` / `ct zone set`. `ct zone set N` carries its value since 1.1.13. **1.1.17:** `--helper X` also declares `ct helper "X"` in the table, which the kernel needs, and requires `-p tcp` or `-p udp`; up to 1.1.16 it failed with `No such file or directory` unless the object existed. |
 | `CLASSIFY` | covered (1.1.9) | `--set-class M:N` → `meta priority set M:N`; the value is encoded since 1.1.13. |
-| `<user-chain>` | covered | nft `jump <name>`; user chain auto-created if missing (1.1.2/1.1.3) |
+| `<user-chain>` | covered | nft `jump <name>`. **1.1.17:** the chain must exist (`-N` first), as in iptables; from 1.1.2 to 1.1.16 a missing chain was created. |
 | `--goto <name>` | covered | nft `goto <name>` |
-| `DSCP` | installs a TOS-byte set | `--set-dscp N` / `--set-dscp-class` → `meta nfproto ipv4 @nh,8,8 set <N&lt;&lt;2>`, the same encoding as `-j TOS`. The DSCP bits land, but the write covers the whole TOS byte, so any ECN marking on the packet is cleared; iptables' `DSCP` target leaves ECN alone. |
-| `CHECKSUM` | missing | `--checksum-fill` exits 0 and installs `comment "checksum-fill"` and nothing else — no checksum action reaches the kernel. Wrong but installable. |
+| `DSCP` | covered (1.1.17) | `--set-dscp N` / `--set-dscp-class` → `ip dscp set N` (`ip6 dscp set N` in ip6tables): load the 16-bit header word, replace the six DSCP bits, keep the ECN bits, store it back with the IPv4 checksum fixed, as nft does. Up to 1.1.16 it stored the TOS byte alone; the kernel left a bad IPv4 header checksum, so every marked packet was dropped by its receiver, and the ECN bits were cleared. ip6tables lowered it to the IPv4 field. `-S` prints `--set-dscp 0x0a`, as iptables does. |
+| `TOS` | `--set-tos V[/M]` covered (1.1.17); `--and-tos`/`--or-tos`/`--xor-tos` refused | `(tos & ~M) ^ V`, written as `ip dscp set` and `ip ecn set` (ip6 in ip6tables), each part replaced whole or left alone; the default mask 0xff replaces the whole byte, ECN bits included, as iptables does. A mask that splits the DSCP or ECN bits is refused. Up to 1.1.16 the mask was ignored, a value with ECN bits was refused, and the write dropped every packet (see `DSCP`). `-S` prints `--set-tos 0x10/0xff`, as iptables does. |
+| `CHECKSUM` | **refused** (checked 1.1.17) | `--checksum-fill` exits 2 with `-j CHECKSUM is not supported (nf_tables has no checksum-fill)` and installs nothing. An earlier revision of this row said it installed a bare comment; 1.1.17 does not. |
 | `AUDIT`, `ECN`, `SECMARK`, `SYNPROXY` | refused | Their mandatory options are not recognised (`unknown flag: --type`, `--ecn-tcp-remove`, `--selctx`, `--sack-perm`), so any real use exits 2. |
 | `NETMAP`, `SET` | refused | `-j NETMAP --to 10.0.0.0/24` is refused by the synthesiser (`snat to 10.0.0.0/24 ... IPv4 only`); `-j SET --add-set` needs an nft set that does not exist and fails with a bare `No such file or directory (os error 2)` — safe, but an unhelpful message. |
-| `CLUSTERIP`, `MIRROR`, `ULOG`, and any unrecognised name | missing | parsed as `Target::Jump(<NAME>)` and ensure_jump_target_chain creates an empty user chain — exit 0 and the rule does nothing, where iptables fails with "Couldn't load target". `CONNSECMARK`, `DNPT`, `HMARK`, `IDLETIMER`, `LED`, `RATEEST` and `SAME` are in the same code path but untested with their own options. See limitation 5. |
+| `CLUSTERIP`, `MIRROR`, `ULOG`, and any unrecognised name | **refused (1.1.17)** | parsed as a jump to a chain of that name, which must exist: `Chain 'NAME' does not exist`, exit 2. Up to 1.1.16 an empty user chain was created — exit 0 and the rule did nothing, where iptables fails with "Couldn't load target". `CONNSECMARK`, `DNPT`, `HMARK`, `IDLETIMER`, `LED`, `RATEEST` and `SAME` are in the same code path but untested with their own options. See limitation 5. |
 
 ## Match modules (`-m`)
 
@@ -129,14 +166,14 @@ during implementation).
 |---|---|---|
 | `addrtype` | **covered (1.1.13)** | `--src-type`, `--dst-type`, with negation (`fib saddr type != local`). Up to 1.1.12 `! --src-type`/`! --dst-type` dropped the `!` or moved it onto the next option. |
 | `comment` | covered | `--comment` (also stored on cmd.spec.comment) |
-| `conntrack` / `state` | **partial (1.1.15)** | `--ctstate` / `--state` NEW, ESTABLISHED, RELATED, INVALID, UNTRACKED → `ct state`, with negation. **`--ctstatus`, `--ctdir`, `--ctexpire`, `--ctproto` and the `--ctorig*`/`--ctrepl*` address and port options are not recognised at all** — the command fails with "unknown flag", exit 2 (an earlier revision of this table claimed `--ctstatus`/`--ctdir`/`--ctexpire` were covered; they never were). **`DNAT` and `SNAT` are refused:** iptables lowers them to `ct status dnat`/`snat`, a different conntrack field stormwall has no matcher for, and OR-ing one against a `ct state` list is not a single nft expression. Up to 1.1.14 `--ctstate DNAT,SNAT` installed `ct state 0x0` (matched 0 of 2 packets in a counter test) and `RELATED,ESTABLISHED,DNAT` silently dropped the `DNAT`. **An unknown name is refused** with iptables' wording (`Bad ctstate "BOGUS"` / `Bad state "BOGUS"`, exit 2); up to 1.1.14 it installed the ASCII bytes of the name as the state bitmask, so `--ctstate BOGUS -j ACCEPT` became `ct state established,untracked accept`. A lowercase spelling is normalised to uppercase for `iptables-save`. |
+| `conntrack` / `state` | **partial (1.1.15)** | `--ctstate` / `--state` NEW, ESTABLISHED, RELATED, INVALID, UNTRACKED → `ct state`, with negation. **1.1.17:** `--ctorigsrc`, `--ctorigdst`, `--ctreplsrc`, `--ctrepldst` (address or prefix, with `!`) → `ct original|reply ip saddr|daddr`. **`--ctstatus`, `--ctdir`, `--ctexpire`, `--ctproto` and the `--ctorig*`/`--ctrepl*` port options are not recognised at all** — the command fails with "unknown flag", exit 2 (an earlier revision of this table claimed `--ctstatus`/`--ctdir`/`--ctexpire` were covered; they never were). **`DNAT` and `SNAT` are refused:** iptables lowers them to `ct status dnat`/`snat`, a different conntrack field stormwall has no matcher for, and OR-ing one against a `ct state` list is not a single nft expression. Up to 1.1.14 `--ctstate DNAT,SNAT` installed `ct state 0x0` (matched 0 of 2 packets in a counter test) and `RELATED,ESTABLISHED,DNAT` silently dropped the `DNAT`. **An unknown name is refused** with iptables' wording (`Bad ctstate "BOGUS"` / `Bad state "BOGUS"`, exit 2); up to 1.1.14 it installed the ASCII bytes of the name as the state bitmask, so `--ctstate BOGUS -j ACCEPT` became `ct state established,untracked accept`. A lowercase spelling is normalised to uppercase for `iptables-save`. |
 | `multiport` | covered | `--sports`, `--dports`, comma-bearing `--sport`/`--dport` |
 | `mark` | **covered (1.1.13)** | `--mark V[/M]`, with negation: `meta mark & M == V` (`!=` when negated). **Distinct from `connmark`** since 1.1.5. **Broken before 1.1.13 for the masked form:** the nft parser read the `&` as the compare value and installed `meta mark == 0x26`, so tailscale's exit-node/subnet-router masquerade and forward accept, and CNI portmap's hairpin masquerade, never matched. The unmasked form was fine. |
 | `connmark` | **covered (1.1.13)** | `--mark V[/M]`, ct mark match (vs meta mark): `ct mark & M == V`. Disambiguated from `-m mark` via `in_module` parser state. The masked form had the same `== 0x26` fault as `mark` before 1.1.13. |
 | `physdev` | **refused (1.1.14)** | every form. nft's `meta ibrname`/`obrname` name the bridge, not the member port iptables matches, and stormwall's nft parser has no key for either, so the clause was dropped on the way to the kernel: `--physdev-in eth0 -j DROP` installed a bare `drop` and `--physdev-is-bridged -j DROP` a `meta length != 0 drop` (always true) up to 1.1.13. `!` is refused (1.1.13). |
 | `owner` | partial | `--uid-owner`, `--gid-owner`, numeric ids only. A name or a range is refused (1.1.13); up to 1.1.12 it parsed as 0, so `--uid-owner tor -j ACCEPT` matched root's packets. `!` is refused. `--socket-exists`, `--suppl-groups` missing. |
 | `set` | partial | `--match-set NAME dirs` — only first dir consumed |
-| `mac` | **covered (1.1.13)** | `--mac-source` → `ether saddr X`. Before 1.1.13 an address whose first octet is all digits (`00:11:22:...`) did not tokenize (1.1.12 installed a rule listed `0 accept`). No `meta iiftype ether` dependency is added, so real nft lists the rule as a raw `@ll,48,48` match; packets without a link-layer header do not match, as with xt_mac. |
+| `mac` | **covered (1.1.13)** | `--mac-source` → `ether saddr X`. Before 1.1.13 an address whose first octet is all digits (`00:11:22:...`) did not tokenize (1.1.12 installed a rule listed `0 accept`). Since 1.1.17 a `meta iiftype ether` test comes first, as nft writes it, and real nft lists the rule as `ether saddr X`; packets without an Ethernet header do not match, as with xt_mac. |
 | `string` | **refused (1.1.14)** | lowered to `comment "string-match-stub"` and nothing else, so `-m string --string abc -j DROP` dropped every packet up to 1.1.13. `!` is refused (1.1.13). |
 | `limit` | covered | `--limit RATE[/UNIT]`, `--limit-burst`. Requires `nft_limit`. |
 | `tcp` / `udp` | covered (implicit) | enables `--sport`/`--dport`/`--syn`/`--tcp-flags`. **Broken before 1.1.13:** `--syn` and `--tcp-flags` lowered to `tcp flags & (fin\|syn\|rst\|ack) == syn`, and the nft parser read `fin\|syn\|rst\|ack` as one unknown word, so the mask was 0 and the rule never matched. 1.1.13 also expands `ALL` and encodes `! --tcp-flags` and `! --syn` as `!=` (the `--syn` arm used to drop its `!`, which the zero mask hid; with the mask fixed, `-m conntrack --ctstate NEW ! --syn -j DROP` would have dropped every new connection). Listed as `tcp flags & (fin \| syn \| rst \| ack) == syn` (nft 1.0+ prints `tcp flags syn / fin,syn,rst,ack` for the same rule). |
@@ -151,8 +188,8 @@ during implementation).
 | `frag` / `hbh` / `mh` / `dst` / `rt` (ip6tables) | **refused** | The option-bearing forms (`--fragid`, `--fragmore`, `--hbh-len`, `--mh-type`, `--dst-len`, `--rt-type`, `--rt-segsleft`) lower to nft exthdr text the parser does not take, refused since 1.1.13 for frag/hbh/mh/dst and since 1.1.14 for `rt` (which used to fold onto `rt classid`, the routing-metadata key). The optionless forms and the comment-only options (`--hbh-opts`, `--dst-opts`, `--fraglast`, `--fragres`, `--rt-0-res`) are refused since 1.1.14; up to 1.1.13 every one of them installed the bare verdict, i.e. `ip6tables -m hbh -j DROP` dropped all IPv6. |
 | `socket`, `u32`, `quota`, `bpf`, `nfacct`, `cluster`, `devgroup`, `cpu`, `osf`, `realm`, `ipvs`, `ecn`, `connlabel`, `rateest`, `srh`, `eui64` | **refused (1.1.14)** | no parser arm, so the `-m` token was accepted as a bare marker and the rule installed its verdict alone (`-m socket -j ACCEPT` accepted every packet up to 1.1.13). Module-specific options still fail with `unknown flag`. |
 | `policy` | **refused (1.1.14)** | `--pol ipsec`/`none` lowered to `meta secpath exists`/`missing`, which the nft parser has no key for, so `-m policy --dir in --pol ipsec -j ACCEPT` accepted every packet up to 1.1.13. iptables-save still round-trips the flags. |
-| `time` | partial | `--timestart` **with** `--timestop` → `meta hour`, and `--weekdays` → `meta day`. `--timestart` alone (or a bare `-m time`) lowered to nothing and installed the verdict alone up to 1.1.13; **refused (1.1.14)**. |
-| `connbytes` | **refused (1.1.14)** | `ct packets`/`bytes`/`avgpkt` need the ordered comparators (`>=`, `<`) the nft parser does not take yet; `packets`/`avgpkt` were not even ct keys, so the load folded onto `ct state`. |
+| `time` | **covered (1.1.17)** | `--timestart`/`--timestop` → `meta hour` in UTC (a missing start is 00:00, a missing stop 23:59:59, as in iptables), a window across midnight included (up to 1.1.16 such a window matched nothing); `--weekdays` → `meta day`. `--kerneltz`, `--monthdays`, `--datestart`, `--datestop`, and `--contiguous` with `--weekdays` on a window across midnight, are refused. Earlier: `--timestart` **with** `--timestop` → `meta hour`, and `--weekdays` → `meta day`. `--timestart` alone (or a bare `-m time`) lowered to nothing and installed the verdict alone up to 1.1.13; **refused (1.1.14)**. |
+| `connbytes` | **covered (1.1.16)** | `--connbytes N[:M]` with `--connbytes-mode packets\|bytes\|avgpkt` and `--connbytes-dir original\|reply\|both` (required, as in iptables, since 1.1.17; 1.1.16 dropped the direction) → `ct [original\|reply] packets\|bytes\|avgpkt`. Refused in 1.1.14 and 1.1.15. |
 | `hashlimit` | partial | `--hashlimit-upto`/`--hashlimit-above` (required, as in iptables) → `limit rate [over] N/unit burst B packets`; the htable/mode/rate-match flags ride along as a comment marker. A bare `-m hashlimit` installed `limit rate 1/second` up to 1.1.13; **refused (1.1.14)**. |
 | `ipv6header` | **covered (1.1.14)** | `--header NAME[,NAME]` → `ip6 nexthdr N` / `{ N, N }`. The header names now resolve to their IANA numbers; up to 1.1.13 the nft keyword was compared as ASCII against the one-byte field, so the match never fired. `--soft` alone is refused. |
 | Any other `-m <name>` | **refused (1.1.14)** | the `-m` token is still accepted and `iptables-save` re-emits it, but a rule whose every match module lowered to nothing is refused rather than installed as its verdict alone. |

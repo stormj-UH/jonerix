@@ -11,13 +11,21 @@
  *
  * musl has no NSS: passwd, group and shadow come from the files in /etc,
  * hosts from /etc/hosts and DNS, services from /etc/services, and
- * protocols from musl's built-in table.  Output formats and exit statuses
- * follow glibc's getent so scripts written against it keep working:
+ * protocols from musl's built-in table.  The options and exit statuses
+ * are those of the getent(1) manual page, and the databases those of its
+ * list that musl can serve, so scripts written against it keep working:
  *
  *   0  every key was found, or the database was enumerated
  *   1  missing arguments, or an unknown database or option
  *   2  at least one key was not found
  *   3  enumeration is not supported for this database
+ *
+ * The databases of the manual that musl has no lookup for (aliases,
+ * ethers, gshadow, netgroup, networks, rpc) are refused by name with
+ * status 1.
+ *
+ * Host names that come back from the resolver are printed only when
+ * they look like host names; see valid_hostname().
  */
 
 #include <sys/types.h>
@@ -35,7 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GETENT_VERSION	"1.0.0"
+#define GETENT_VERSION	"1.0.1"
 
 #define RV_OK		0
 #define RV_USAGE	1
@@ -95,6 +103,32 @@ static const char *
 str(const char *s)
 {
 	return s != NULL ? s : "";
+}
+
+/*
+ * A name the resolver returned (the target of a PTR or CNAME record) was
+ * chosen by whoever answered the query, and a DNS label may hold any
+ * byte.  musl's getnameinfo() hands PTR names on as they came, and its
+ * getaddrinfo() lets bytes above 0x7f through in canonical names.  The
+ * output of getent is read by scripts and shown on terminals, so such a
+ * name is used only if it is made of ASCII letters, digits, '-', '_'
+ * and '.', and does not begin with '-' or '.': no shell metacharacter,
+ * no blank or newline to forge a second field or line, no escape
+ * sequence, nothing a command would take for an option.
+ */
+static int
+valid_hostname(const char *s)
+{
+	size_t n;
+	int c;
+
+	if (s == NULL || s[0] == '\0' || s[0] == '-' || s[0] == '.')
+		return 0;
+	for (n = 0; (c = (unsigned char)s[n]) != '\0'; n++)
+		if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+		    !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.')
+			return 0;
+	return n <= 255;
 }
 
 static void
@@ -315,31 +349,59 @@ hosts_enum(void)
 	return RV_OK;
 }
 
+/*
+ * The canonical name to print for a forward lookup of KEY: the one the
+ * resolver reported if it is fit to print, else what the user asked for.
+ */
+static const char *
+canon_name(const struct addrinfo *res, const char *key)
+{
+	return valid_hostname(res->ai_canonname) ? res->ai_canonname : key;
+}
+
 static int
 hosts_key(const char *key)
 {
 	static const int families[] = { AF_INET6, AF_INET };
+	struct sockaddr_storage ss;
+	struct sockaddr_in *sin = (struct sockaddr_in *)(void *)&ss;
+	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)(void *)&ss;
 	struct addrinfo hints, *res, *ai;
 	char host[NI_MAXHOST], abuf[INET6_ADDRSTRLEN];
 	const char *canon;
+	socklen_t sslen = 0;
 	size_t i;
-	int err;
 
-	/* An address: look up its name. */
-	memset(&hints, 0, sizeof(hints));
-	hints.ai_flags = AI_NUMERICHOST;
-	hints.ai_socktype = SOCK_STREAM;
-	if (getaddrinfo(key, NULL, &hints, &res) == 0) {
-		err = getnameinfo(res->ai_addr, res->ai_addrlen,
-		    host, sizeof(host), NULL, 0, NI_NAMEREQD);
-		if (err == 0)
-			printf("%-15s %s\n", addr_string(res->ai_addr,
-			    abuf, sizeof(abuf)), host);
-		freeaddrinfo(res);
-		return err == 0 ? RV_OK : RV_NOTFOUND;
+	/*
+	 * An address, by the test the manual gives (inet_pton): look up
+	 * its name.
+	 */
+	memset(&ss, 0, sizeof(ss));
+	if (inet_pton(AF_INET6, key, &sin6->sin6_addr) == 1) {
+		sin6->sin6_family = AF_INET6;
+		sslen = sizeof(*sin6);
+	} else if (inet_pton(AF_INET, key, &sin->sin_addr) == 1) {
+		sin->sin_family = AF_INET;
+		sslen = sizeof(*sin);
+	}
+	if (sslen != 0) {
+		if (getnameinfo((struct sockaddr *)&ss, sslen, host,
+		    sizeof(host), NULL, 0, NI_NAMEREQD) != 0)
+			return RV_NOTFOUND;
+		if (!valid_hostname(host)) {
+			fprintf(stderr, "getent: %s: the name recorded for "
+			    "this address is not a valid host name\n", key);
+			return RV_NOTFOUND;
+		}
+		printf("%-15s %s\n", addr_string((struct sockaddr *)&ss,
+		    abuf, sizeof(abuf)), host);
+		return RV_OK;
 	}
 
-	/* A name: IPv6 addresses first, then IPv4, as glibc does. */
+	/*
+	 * A name: its IPv6 addresses if it has any, else its IPv4
+	 * addresses.
+	 */
 	for (i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
 		memset(&hints, 0, sizeof(hints));
 		hints.ai_family = families[i];
@@ -347,7 +409,7 @@ hosts_key(const char *key)
 		hints.ai_flags = AI_CANONNAME;
 		if (getaddrinfo(key, NULL, &hints, &res) != 0)
 			continue;
-		canon = res->ai_canonname != NULL ? res->ai_canonname : key;
+		canon = canon_name(res, key);
 		for (ai = res; ai != NULL; ai = ai->ai_next) {
 			printf("%-15s %s", addr_string(ai->ai_addr,
 			    abuf, sizeof(abuf)), canon);
@@ -410,7 +472,7 @@ ahosts(int family, int flags, int argc, char **argv)
 			printf("%-15s %-6s %s\n",
 			    addr_string(ai->ai_addr, abuf, sizeof(abuf)),
 			    socktype_name(ai->ai_socktype),
-			    ai == res ? str(res->ai_canonname) : "");
+			    ai == res ? canon_name(res, argv[i]) : "");
 		freeaddrinfo(res);
 	}
 	return rv;
@@ -570,22 +632,99 @@ static const struct database {
 
 #define NDATABASES (sizeof(databases) / sizeof(databases[0]))
 
+/*
+ * Databases the getent(1) manual lists that cannot be served here: musl
+ * has no lookup functions for them, or only stubs that find nothing.
+ */
+static const char *const unsupported[] = {
+	"aliases", "ethers", "gshadow", "netgroup", "networks", "rpc",
+};
+
+#define NUNSUPPORTED (sizeof(unsupported) / sizeof(unsupported[0]))
+
+#define SYNOPSIS "usage: getent [-i] [-s SERVICE] DATABASE [KEY ...]\n"
+
 static void
-usage(FILE *out)
+list_databases(FILE *out)
 {
 	size_t i;
 
-	fputs("usage: getent [-i] [-s SERVICE] DATABASE [KEY ...]\n"
+	fputs("Databases:", out);
+	for (i = 0; i < NDATABASES; i++)
+		fprintf(out, " %s", databases[i].name);
+	fputs("\nNot supported (musl has no lookup for them):", out);
+	for (i = 0; i < NUNSUPPORTED; i++)
+		fprintf(out, " %s", unsupported[i]);
+	fputs("\n", out);
+}
+
+static void
+usage(FILE *out)
+{
+	fputs(SYNOPSIS
 	    "\n"
 	    "Print the entries for KEY from DATABASE, or every entry when no\n"
 	    "KEY is given.  -i and -s are accepted for compatibility with\n"
 	    "glibc and ignored: musl reads the files in /etc and DNS only.\n"
-	    "\n"
-	    "Databases:", out);
-	for (i = 0; i < NDATABASES; i++)
-		fprintf(out, " %s", databases[i].name);
-	fputs("\n", out);
+	    "\n", out);
+	list_databases(out);
 }
+
+#ifdef GETENT_SELFTEST
+/*
+ * Built with -DGETENT_SELFTEST the program checks valid_hostname()
+ * against names a DNS server could send and exits 0 if all are judged
+ * right, instead of doing lookups.  The recipe runs it at build time.
+ */
+static int
+selftest(void)
+{
+	static const char *const good[] = {
+		"localhost", "a", "9lives.example.com", "good-host.example.test",
+		"under_score.example.test", "_srv.example", "xn--mnchen-3ya.de",
+		"EXAMPLE.COM", "host.example.com.",
+	};
+	static const char *const bad[] = {
+		"", "-rf", "-x.example.com", ".example.com",
+		"evil$(id).example.test", "a;reboot", "back`tick`", "a|b", "a&b",
+		"sp ace", "tab\there", "line\n10.0.0.1 trusted", "cr\rx",
+		"esc\033[31m", "bel\007", "del\177", "c1\302\2331m", "m\303\274nchen",
+		"quote'", "dq\"", "a\\b", "a/b", "a:b", "a%b", "a*", "a?", "a=b",
+		"a<b", "a>b", "a(b)", "a{b}", "a[b]", "a!b", "a~b", "a#b", "a@b",
+	};
+	char longname[300];
+	size_t i;
+	int fail = 0;
+
+	for (i = 0; i < sizeof(good) / sizeof(good[0]); i++)
+		if (!valid_hostname(good[i])) {
+			printf("FAIL: rejected '%s'\n", good[i]);
+			fail = 1;
+		}
+	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+		if (valid_hostname(bad[i])) {
+			printf("FAIL: accepted bad name number %zu\n", i);
+			fail = 1;
+		}
+	if (valid_hostname(NULL)) {
+		puts("FAIL: accepted NULL");
+		fail = 1;
+	}
+	memset(longname, 'a', sizeof(longname) - 1);
+	longname[sizeof(longname) - 1] = '\0';
+	if (valid_hostname(longname)) {
+		puts("FAIL: accepted a 299-byte name");
+		fail = 1;
+	}
+	longname[255] = '\0';
+	if (!valid_hostname(longname)) {
+		puts("FAIL: rejected a 255-byte name");
+		fail = 1;
+	}
+	puts(fail ? "valid_hostname: FAILED" : "valid_hostname: ok");
+	return fail;
+}
+#endif
 
 int
 main(int argc, char **argv)
@@ -594,6 +733,10 @@ main(int argc, char **argv)
 	char *arg;
 	size_t i;
 	int nops, a, rv;
+
+#ifdef GETENT_SELFTEST
+	return selftest();
+#endif
 
 	/*
 	 * Options may come before, between or after DATABASE and the keys,
@@ -611,8 +754,13 @@ main(int argc, char **argv)
 				argv[1 + nops++] = argv[a];
 			break;
 		}
-		if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+		if (strcmp(arg, "-h") == 0 || strcmp(arg, "-?") == 0 ||
+		    strcmp(arg, "--help") == 0) {
 			usage(stdout);
+			return RV_OK;
+		}
+		if (strcmp(arg, "--usage") == 0) {
+			fputs(SYNOPSIS, stdout);
 			return RV_OK;
 		}
 		if (strcmp(arg, "-V") == 0 || strcmp(arg, "--version") == 0) {
@@ -650,8 +798,16 @@ main(int argc, char **argv)
 		if (strcmp(db, databases[i].name) == 0)
 			break;
 	if (i == NDATABASES) {
-		fprintf(stderr, "Unknown database: %s\n"
-		    "Try 'getent --help' for more information.\n", db);
+		for (i = 0; i < NUNSUPPORTED; i++)
+			if (strcmp(db, unsupported[i]) == 0)
+				break;
+		if (i < NUNSUPPORTED) {
+			fprintf(stderr, "getent: database '%s' is not "
+			    "supported: musl has no lookup for it\n", db);
+			list_databases(stderr);
+		} else
+			fprintf(stderr, "Unknown database: %s\n"
+			    "Try 'getent --help' for more information.\n", db);
 		return RV_USAGE;
 	}
 

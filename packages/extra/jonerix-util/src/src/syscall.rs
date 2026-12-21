@@ -49,7 +49,10 @@ extern "C" {
     //     running Linux kernel.
     //   - `mode` is ignored unless O_CREAT or O_TMPFILE is in `flags`.
     //   - Returns a non-negative fd on success, -1 with errno set on error.
-    pub fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_int;
+    //   - C declares open() with a variable argument list: the mode is
+    //     read only when the flags create a file. The declaration here
+    //     must have the same shape (newer compilers reject any other).
+    pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
 
     // SAFETY contract for close():
     //   - `fd` must be a valid open file descriptor owned by the calling
@@ -126,6 +129,156 @@ extern "C" {
     //   - The caller must have the CAP_SYS_ADMIN capability (or own the
     //     namespace for user namespaces).
     pub fn setns(fd: c_int, nstype: c_int) -> c_int;
+
+    // SAFETY contract for the credential calls:
+    //   - setgroups(): `list` must point to `size` readable gid_t values, or
+    //     may be null when `size` is 0 (drop all supplementary groups).
+    //   - setgid()/setuid(): plain integers; the kernel validates them.
+    //   All three return 0 on success, -1 with errno set on error.
+    pub fn setgroups(size: usize, list: *const u32) -> c_int;
+    pub fn setgid(gid: u32) -> c_int;
+    pub fn setuid(uid: u32) -> c_int;
+
+    // SAFETY contract for getuid()/geteuid(): no arguments, cannot fail.
+    pub fn getuid() -> u32;
+    pub fn geteuid() -> u32;
+
+    // SAFETY contract for the directory calls:
+    //   - fchdir(): `fd` must be an open descriptor.
+    //   - chroot()/chdir(): `path` must be a non-null, NUL-terminated string
+    //     valid for the duration of the call.
+    pub fn fchdir(fd: c_int) -> c_int;
+    pub fn chroot(path: *const c_char) -> c_int;
+    pub fn chdir(path: *const c_char) -> c_int;
+
+    // SAFETY contract for kill(): plain integers; the kernel validates them.
+    pub fn kill(pid: c_int, sig: c_int) -> c_int;
+
+    // SAFETY contract for getauxval(): plain integer; returns 0 for an
+    // entry the kernel did not supply.
+    pub fn getauxval(kind: std::os::raw::c_ulong) -> std::os::raw::c_ulong;
+
+    // SAFETY contract for fcntl():
+    //   - `fd` must be an open file descriptor.
+    //   - The third argument must have the type `cmd` expects: for the
+    //     record-lock commands, a pointer to a `Flock` that stays valid
+    //     for the duration of the call.
+    //   - C declares fcntl() with a variable argument list, and so must
+    //     this declaration.
+    pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+}
+
+/// Auxiliary-vector entry that is non-zero when the program was started
+/// with raised privileges (set-user-ID, set-group-ID or file capabilities);
+/// see getauxval(3).
+pub const AT_SECURE: std::os::raw::c_ulong = 23;
+
+/// True when this process runs with privileges its invoker does not have:
+/// the kernel marked the exec as secure, or the real and effective user
+/// IDs differ.
+pub fn runs_with_raised_privileges() -> bool {
+    // SAFETY: getauxval(), getuid() and geteuid() take plain integers or
+    // nothing and cannot fault.
+    unsafe { getauxval(AT_SECURE) != 0 || getuid() != geteuid() }
+}
+
+/// True when a process with this PID exists (kill(2) with signal 0).
+pub fn process_exists(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 sends nothing; the kernel only checks the PID.
+    if unsafe { kill(pid, 0) } == 0 {
+        return true;
+    }
+    // EPERM: it exists but belongs to someone else. ESRCH: it is gone.
+    errno() != 3
+}
+
+// open(2) flags used across the crate (asm-generic/fcntl.h; identical on
+// x86_64 and aarch64 for the ones listed here except O_DIRECTORY, which the
+// callers do not need: fchdir() rejects a descriptor that is not a directory).
+pub const O_RDONLY: c_int = 0;
+pub const O_RDWR: c_int = 2;
+pub const O_CLOEXEC: c_int = 0x80000;
+
+// ── Record locks (fcntl(2), asm-generic/fcntl.h) ---------------------------
+
+/// `struct flock` on the 64-bit targets: two shorts, then two 64-bit
+/// offsets and the PID. `repr(C)` gives the same padding as C.
+#[repr(C)]
+pub struct Flock {
+    pub l_type: i16,
+    pub l_whence: i16,
+    pub l_start: i64,
+    pub l_len: i64,
+    pub l_pid: i32,
+}
+
+/// Process-associated record lock, no waiting (64-bit value).
+pub const F_SETLK: c_int = 6;
+/// Open-file-description lock, no waiting (Linux 3.15 and later).
+pub const F_OFD_SETLK: c_int = 37;
+pub const F_WRLCK: i16 = 1;
+pub const SEEK_SET: i16 = 0;
+
+const EAGAIN: i32 = 11;
+const EACCES: i32 = 13;
+const EINVAL: i32 = 22;
+
+/// Try to take a write lock on the whole file open as `fd`, without
+/// waiting. Ok(true): taken. Ok(false): somebody else holds a lock on it.
+///
+/// The lock belongs to the open file description, so it also excludes
+/// other threads of this process that opened the file themselves, and it
+/// is released when the descriptor is closed (or the process ends, however
+/// it ends). Kernels older than 3.15 lack such locks; there the
+/// per-process kind is used.
+pub fn try_write_lock(fd: c_int) -> std::io::Result<bool> {
+    for cmd in [F_OFD_SETLK, F_SETLK] {
+        let mut fl = Flock { l_type: F_WRLCK, l_whence: SEEK_SET, l_start: 0, l_len: 0, l_pid: 0 };
+        // SAFETY: `fd` is an open descriptor (the caller's contract) and
+        // `fl` is a properly laid out struct flock that lives across the
+        // call; the record-lock commands only read and write that struct.
+        let r = unsafe { fcntl(fd, cmd, &mut fl as *mut Flock) };
+        if r == 0 {
+            return Ok(true);
+        }
+        match errno() {
+            EAGAIN | EACCES => return Ok(false),
+            EINVAL if cmd == F_OFD_SETLK => continue,
+            e => return Err(std::io::Error::from_raw_os_error(e)),
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(EINVAL))
+}
+
+// ── renameat2(2) ------------------------------------------------------------
+//
+// Numbers from arch/x86/entry/syscalls/syscall_64.tbl (316) and
+// include/uapi/asm-generic/unistd.h (276); flags from linux/fs.h.
+
+#[cfg(target_arch = "x86_64")]
+pub const SYS_RENAMEAT2: c_long = 316;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_RENAMEAT2: c_long = 276;
+pub const AT_FDCWD: c_int = -100;
+pub const RENAME_EXCHANGE: c_long = 2;
+
+/// Swap the files at two paths in one atomic step: neither name is ever
+/// missing. Fails with EINVAL where the file system cannot do it.
+pub fn exchange(a: &std::ffi::CStr, b: &std::ffi::CStr) -> std::io::Result<()> {
+    // SAFETY: both pointers come from CStr values that outlive the call
+    // and are NUL-terminated; the other arguments are plain integers, in
+    // the order renameat2(olddirfd, oldpath, newdirfd, newpath, flags).
+    let r = unsafe {
+        syscall(SYS_RENAMEAT2, AT_FDCWD as c_long, a.as_ptr(), AT_FDCWD as c_long, b.as_ptr(), RENAME_EXCHANGE)
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(errno()))
+    }
 }
 
 // ── Syscall numbers -------------------------------------------------------
@@ -227,8 +380,8 @@ impl IoPriority {
 // ── namespace types (linux/sched.h UAPI) ----------------------------------
 //
 // These are distinct single-bit flags that are OR'd into clone(2)/setns(2)
-// calls.  They must be mutually exclusive bit positions — verified by the
-// Kani proof in tests/kani_proofs.rs.
+// calls.  They must be mutually exclusive bit positions — checked by
+// clone_flags_are_mutually_exclusive in tests/miri_safety.rs.
 pub const CLONE_NEWNS:    i32 = 0x00020000;
 pub const CLONE_NEWCGROUP:i32 = 0x02000000;
 pub const CLONE_NEWUTS:   i32 = 0x04000000;

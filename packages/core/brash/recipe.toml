@@ -1,11 +1,15 @@
 [package]
 # Clean-room Rust implementation of bash 5.3 with no GNU runtime and no
-# bash source-code reference.  Byte-identical with bash on 1100+ test
-# corpora across the bash 5.3 upstream suite, realworld scripts, dash
-# POSIX, busybox/mksh edge cases, and shellcheck/shfmt parser parity.
-# Beats bash on 10/13 hot-path benchmarks (median across ITER=10).
+# bash source-code reference.  For 1.0.28, byte-identical with GNU bash
+# 5.3.20 on 562 cases across 15 differential corpora (realworld scripts,
+# dash POSIX, busybox/mksh edge cases, shellcheck snippets, bashisms,
+# fuzz and more; one bashisms case differs only because the reference
+# bash was Homebrew's build), plus 29 brash-specific regression tests.
+# The bash 5.3 upstream suite was not re-run for this release.  On macOS
+# it beats bash 5.3.20 on 10 of its 13 hot-path benchmarks (median of 10
+# runs).
 name = "brash"
-version = "1.0.26"
+version = "1.0.28"
 license = "MIT"
 description = "Clean-room Rust reimplementation of bash 5.3 (no GNU runtime)"
 # Brash provides /bin/bash and /bin/rash.  /bin/sh stays with mksh, which
@@ -21,14 +25,39 @@ description = "Clean-room Rust reimplementation of bash 5.3 (no GNU runtime)"
 # so the tarball is mirrored to a jonerix GH release tag for CI.
 #
 # Forgejo URL (primary, reachable from inside the jonerix network):
-#   https://castle.great-morpho.ts.net:3000/jonerik/brash/archive/v1.0.26.tar.gz
+#   https://castle.great-morpho.ts.net:3000/jonerik/brash/archive/v1.0.28.tar.gz
+#   (once commit f116548 is pushed and tagged v1.0.28)
 #
 # The tarball here is `git archive --prefix=brash-X/` of the release commit
 # plus `cargo vendor --locked vendor` and a .cargo/config.toml that points
-# crates-io at vendor/, packed without macOS xattrs.  1.0.26 is Forgejo
-# commit c4c02d4; its Cargo.lock differs from 1.0.18's only in brash's own
-# version, so vendor/ and .cargo/ are 1.0.18's, byte for byte.
+# crates-io at vendor/, packed without macOS xattrs.  1.0.28 is commit
+# f116548 on the rel-1.2.5 branch; its Cargo.lock differs from 1.0.18's
+# only in brash's own version, so vendor/ and .cargo/ are 1.0.18's (as
+# shipped in 1.0.26), byte for byte.
 #
+# 1.0.28: help and --help are brash's own (help -d/-s/-m, pattern
+# matching, COLUMNS-wide list) and a brash(1) manual page ships; -r,
+# --restricted, rbash and rash give a real restricted shell, applied after
+# the startup files; --rcfile, --init-file, BASH_ENV and ENV are read as
+# bash reads them; names are ASCII only; SRANDOM and BASH_MONOSECONDS
+# exist and the dynamic variables become plain ones once unset; a
+# non-UTF-8 environment variable or argument no longer ends the shell;
+# ${ cmd; } with large output no longer hangs; subshells, $( ) and
+# background jobs reset caught signals and keep ignored ones ignored;
+# set -e no longer ends a script at a false test left of && or ||;
+# here-documents use TMPDIR; readonly, time, [[ -o ]] and expansion errors
+# match bash; ERR and DEBUG reach subshells and functions only with set -E
+# and set -T; jobs -l/-n/-x, wait (statuses of
+# finished jobs are kept, however quickly a job ends), read -n/-N,
+# mapfile callbacks, type -f, [[ -R ]], cd and enable options, shopt
+# login_shell, `--' before a script, long options after short ones,
+# unreadable or binary scripts (status 127 or 126) and NUL bytes in a
+# script behave as in bash 5.3.20; a script path that is not UTF-8 opens;
+# arithmetic parentheses nest at most 1024 deep instead of overflowing
+# the stack.  Each of the twenty bash 5.3 patches was reviewed from its
+# description; those that change what a script sees have tests.
+# 1.0.27: commands started at the prompt get the terminal in its normal
+# mode, so sudo su and nested shells echo what is typed.
 # 1.0.26: `set -x` no longer traces the expansion of PS4 itself, so a
 # PS4 holding a command substitution prints one trace line instead of
 # recursing into hundreds.  1.0.25 is Forgejo commit 34c99e4; 1.0.26 is
@@ -83,8 +112,8 @@ description = "Clean-room Rust reimplementation of bash 5.3 (no GNU runtime)"
 # lists completions on the second consecutive Tab (matches readline's
 # show-all-if-unmodified=off default), instead of immediately prompting
 # "Display all N possibilities?" or dumping the whole command list.
-url = "https://github.com/stormj-UH/jonerix/releases/download/source-brash-v1.0.26/brash-1.0.26.tar.gz"
-sha256 = "52335df617f44eacd10c386aafe70faae1d4f07030d6f5453f9ae7c492b85db5"
+url = "https://github.com/stormj-UH/jonerix/releases/download/source-brash-v1.0.28/brash-1.0.28.tar.gz"
+sha256 = "0963c7ba6eb400fa16dd20b52b7c7d94f27c2effa2f0a0be4f47b4e88ca9ce8a"
 
 [build]
 system = "custom"
@@ -106,6 +135,7 @@ ln -sf brash "$DESTDIR/bin/rash"
 # Skel: drop .brashrc + .brash_profile that mirror the macOS zsh prompt.
 install -Dm644 examples/dotfiles/brashrc       "$DESTDIR/share/brash/skel/.brashrc"
 install -Dm644 examples/dotfiles/brash_profile "$DESTDIR/share/brash/skel/.brash_profile"
+install -Dm644 docs/brash.1 "$DESTDIR/share/man/man1/brash.1"
 llvm-strip --strip-all "$DESTDIR/bin/brash" 2>/dev/null || true
 """
 

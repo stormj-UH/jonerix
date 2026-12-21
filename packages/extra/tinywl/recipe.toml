@@ -1,25 +1,28 @@
 # tinywl — the wlroots reference compositor, ~1100 LOC of C.  CC0
 # (public domain).  Stacking compositor with the bare minimum: multiple
-# xdg-shell clients, click-to-focus, Alt+drag to move, Alt+right-drag
-# to resize, Alt+F1 to cycle focus, Alt+Escape to exit.  No title bars
-# (clients use CSD or look like floating textareas), no status bar, no
-# menu — exactly the cairo+pango-free design that fits jonerix's
-# strict-permissive Wayland story.
+# xdg-shell clients, click-to-focus, move and resize when a client asks
+# for it (client-side title bars), Alt+F1 to cycle focus, Alt+Escape to
+# exit.  No title bars (clients use CSD or look like floating
+# textareas), no status bar, no menu — exactly the cairo+pango-free
+# design that fits jonerix's strict-permissive Wayland story.
 #
-# Source is the `tinywl/` subdirectory of the wlroots-0.20.0 release
-# tarball.  Reuses the same upstream tarball we already fetch for the
-# `wlroots` package — no separate download.
+# Source is the `tinywl/` subdirectory of the wlroots-0.20.3 release
+# tarball (tinywl.c is unchanged since 0.20.0; the wlroots fixes reach
+# tinywl through libwlroots-0.20.so).  Reuses the same upstream tarball
+# we already fetch for the `wlroots` package — no separate download.
 
 [package]
 name = "tinywl"
-version = "0.20.0"
+version = "0.20.3"
+# 0.20.3: follows the wlroots tarball (one tarball, one hash); rebuilt
+# against wayland 1.26.0 and wlroots 0.20.3.
 license = "CC0"
-description = "wlroots reference compositor — stacking, no built-in chrome (CSD only).  Alt+drag to move, Alt+right-drag to resize, Alt+F1 cycle focus, Alt+Esc exit.  Run with -s <cmd> to launch a startup client (typically foot)."
+description = "wlroots reference compositor — stacking, no built-in chrome (CSD only); moves and resizes windows when the client asks.  Alt+F1 cycle focus, Alt+Esc exit.  Run with -s <cmd> to launch a startup client (typically foot)."
 
 [source]
 # Same tarball wlroots uses — we just build a different subdir.
-url = "https://gitlab.freedesktop.org/wlroots/wlroots/-/releases/0.20.0/downloads/wlroots-0.20.0.tar.gz"
-sha256 = "33f52414e1b280839aeb70786f0ae2c9f54e27ad4873108d86270a2f89c4934b"
+url = "https://gitlab.freedesktop.org/wlroots/wlroots/-/releases/0.20.3/downloads/wlroots-0.20.3.tar.gz"
+sha256 = "461111b1642392c274d09b661147ed53e71e557c096ff63c9ff1ee1831b9fb62"
 
 [build]
 # Plain Makefile in tinywl/.  No configure step; build runs make
@@ -53,4 +56,5 @@ llvm-strip --strip-all "$DESTDIR/bin/tinywl" 2>/dev/null || true
 runtime = ["musl", "wlroots", "wayland", "libxkbcommon", "libinput", "pixman", "mesa", "libdrm", "libudev-zero", "seatd", "hwdata-stub", "libdisplay-info", "libcxx"]
 # Build adds make (no meson here) and the wlroots-Requires.private chain
 # so pkg-config can resolve every header path on a fresh extract.
-build = ["clang", "make", "pkgconf", "wlroots", "wayland", "wayland-protocols", "libxkbcommon", "libinput", "pixman", "mesa", "libdrm", "libudev-zero", "seatd", "hwdata-stub", "libdisplay-info", "libcxx", "jonerix-headers"]
+# mesa, pixman and seatd come first (see wlroots/recipe.toml).
+build = ["clang", "make", "pkgconf", "mesa", "pixman", "seatd", "wlroots", "wayland", "wayland-protocols", "libxkbcommon", "libinput", "libdrm", "libudev-zero", "hwdata-stub", "libdisplay-info", "libcxx", "jonerix-headers"]

@@ -1,0 +1,22 @@
+Backport of upstream libinput commit a487280e095e376a40354e69c01593153d61f126
+(main, released in 1.32.0, not on the 1.31 branch), "util: fix possible
+return of unsanitized input in str_sanitize".
+
+Follow-up to the CVE-2026-50292 fix in 1.31.3: str_sanitize() scans only
+the first 512 bytes, and when those are clean it returned strdup() of the
+whole string, so control characters after byte 512 (a long device phys or
+name) passed through unsanitized.  Return the same 512 bytes it checked.
+
+diff --git a/src/util-strings.h b/src/util-strings.h
+index 6186c1678..a6ff440bd 100644
+--- a/src/util-strings.h
++++ b/src/util-strings.h
+@@ -572,7 +572,7 @@ str_sanitize(const char *str)
+ 		}
+ 	}
+ 	if (!needs_sanitization)
+-		return strdup(str);
++		return strndup(str, slen);
+ 
+ 	char *sanitized = zalloc(2 * slen + 1);
+ 	const char *src = str;

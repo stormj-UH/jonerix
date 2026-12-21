@@ -1,16 +1,19 @@
 [package]
 name = "libnghttp3"
-version = "1.13.0-r1"
+version = "1.19.0"
 license = "MIT"
-description = "HTTP/3 C library (nghttp3) — implements RFC 9114 framing and QPACK"
-# Companion to libngtcp2 (which provides QUIC transport per RFC 9000).
-# Together with libngtcp2 + curl this gives jonerix HTTP/3 client support
-# without bundling. Library-only build; we don't ship the upstream
-# binaries.
+description = "HTTP/3 and QPACK C library (nghttp3); no jonerix package uses it (curl is built without HTTP/3)"
+# Library only; the upstream programs are not built. jonerix's curl is
+# built without HTTP/3, so nothing in the distribution links this library
+# today: it is here for software users build themselves, together with
+# libngtcp2 for the QUIC transport. 1.13.1 fixed header-name validation
+# where char is unsigned (aarch64: malformed names were accepted);
+# 1.16.0 to 1.19.0 tighten status-code, header-name, header-length and
+# priority-field checks. Soname stays libnghttp3.so.9.
 
 [source]
-url = "https://github.com/ngtcp2/nghttp3/releases/download/v1.13.0/nghttp3-1.13.0.tar.xz"
-sha256 = "926d358a74d6f15e5a11239e3e980dd4c66332e52e4d1b38c2cf8820458ad4d8"
+url = "https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.xz"
+sha256 = "228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155"
 
 [build]
 system = "autoconf"
@@ -22,7 +25,6 @@ configure = """./configure \
     --enable-lib-only \
     --enable-shared \
     --disable-static \
-    --without-cunit \
     CC=clang \
     CXX=clang++ \
     CFLAGS="-Os -fomit-frame-pointer --rtlib=compiler-rt --unwindlib=libunwind" \

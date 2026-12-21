@@ -1,69 +1,63 @@
 [package]
 name = "buildkit"
-version = "0.20.2-r1"
+version = "0.35.2"
 license = "Apache-2.0"
-description = "BuildKit — high-performance build backend for Docker and OCI images (buildkitd + buildctl)"
+description = "BuildKit build daemon and client (buildkitd, buildctl) for Docker and OCI images; jonerix runc has no seccomp, so a RUN step starts only as RUN --security=insecure"
 
 [source]
-url = "https://github.com/moby/buildkit/archive/refs/tags/v0.20.2.tar.gz"
-sha256 = "a6ec208e0572a16e52c33b1e145b59f9ea994f6a57f19715b244c4c11c6998ec"
+# Upstream tag archive (v0.35.2, commit 44bd8481ac31); it carries vendor/.
+# BuildKit fixes only its newest series: 0.35.2 takes the 30 advisories
+# published since March 2026, 24 of which apply to 0.20.2 (CVE-2026-33747,
+# CVE-2026-33748, CVE-2026-15789, CVE-2026-93318, CVE-2026-147367,
+# CVE-2026-147368 and others), and vendors x/crypto 0.58.0, grpc 1.85.1
+# and containerd 2.4.2.
+url = "https://github.com/moby/buildkit/archive/refs/tags/v0.35.2.tar.gz"
+sha256 = "7912de3a25c79658ce09e48fdc54da27b46d4c118b7d1290b90c0b2e6b932c45"
 
 [build]
 system = "custom"
 build = """set -e
-export GOFLAGS="-mod=vendor"
 export CGO_ENABLED=0
-VERSION=0.20.2
-REVISION=jonerix
+export GOTOOLCHAIN=local
+export GOPROXY=off
+export GOFLAGS=
 
-go build -mod=vendor -trimpath \
-  -ldflags "-s -w \
-    -X github.com/moby/buildkit/version.Version=${VERSION} \
-    -X github.com/moby/buildkit/version.Revision=${REVISION}" \
-  -o bin/buildkitd \
-  ./cmd/buildkitd
+# The Go standard library is linked in: refuse a toolchain older than the
+# one 1.2.5 rebuilds every Go package with.
+gover=$(go env GOVERSION)
+case "$gover" in
+    go1.27.[5-9]*|go1.27.[1-9][0-9]*|go1.2[89]*|go1.[3-9][0-9]*|go[2-9]*) ;;
+    *) echo "buildkit: needs go >= 1.27.5, found $gover" >&2; exit 1 ;;
+esac
 
-go build -mod=vendor -trimpath \
-  -ldflags "-s -w \
-    -X github.com/moby/buildkit/version.Version=${VERSION} \
-    -X github.com/moby/buildkit/version.Revision=${REVISION}" \
-  -o bin/buildctl \
-  ./cmd/buildctl
+# Static, without cgo, with the tags and version strings of upstream's
+# Dockerfile.
+PKG=github.com/moby/buildkit
+VFLAGS="-X $PKG/version.Version=v0.35.2 -X $PKG/version.Revision=44bd8481ac316b532d5514834d7796cfcd1f4ec6 -X $PKG/version.Package=$PKG"
+mkdir -p bin
+go build -mod=vendor -trimpath -tags "osusergo netgo static_build seccomp grpcnotrace" -ldflags "-s -w $VFLAGS -extldflags -static" -o bin/buildkitd ./cmd/buildkitd
+go build -mod=vendor -trimpath -tags "grpcnotrace" -ldflags "-s -w $VFLAGS" -o bin/buildctl ./cmd/buildctl
+
+./bin/buildkitd --version
+./bin/buildkitd --version | grep -q ' v0.35.2 44bd8481ac316b532d5514834d7796cfcd1f4ec6$'
+./bin/buildctl --version | grep -q ' v0.35.2 44bd8481ac316b532d5514834d7796cfcd1f4ec6$'
 """
 install = """set -e
 mkdir -p "$DESTDIR/bin"
-install -m755 bin/buildkitd "$DESTDIR/bin/buildkitd"
-install -m755 bin/buildctl  "$DESTDIR/bin/buildctl"
-
-# Strip /lib64 references from ELF files only (Go embeds the dynamic
-# linker path in its string table even for static binaries). Null-pad
-# /lib64 -> /lib\0\0 (same length, terminates string early). Safe:
-# jonerix has no /lib64, so the padded path dereferences to /lib.
-ELF_LIST=$(mktemp)
-find "$DESTDIR" -type f -exec sh -c '
-    head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d " " | grep -q "^7f454c46" && printf "%s\n" "$1"
-' _ {} \; > "$ELF_LIST" 2>/dev/null || true
-if [ -s "$ELF_LIST" ]; then
-    python3 - "$ELF_LIST" <<'PYEOF' || true
-import sys
-with open(sys.argv[1]) as f:
-    files = [ln.rstrip("\n") for ln in f if ln.strip()]
-for p in files:
-    with open(p, "rb") as fh: d = fh.read()
-    n = d.count(b"/lib64")
-    if not n: continue
-    d = d.replace(b"/lib64", b"/lib\x00\x00")
-    with open(p, "wb") as fh: fh.write(d)
-    print(f"buildkit lib64-fix: {p} replaced {n} refs")
-PYEOF
-fi
-rm -f "$ELF_LIST"
-
-for bin in "$DESTDIR/bin/buildkitd" "$DESTDIR/bin/buildctl"; do
-    llvm-strip --strip-all "$bin" 2>/dev/null || true
+for bin in buildkitd buildctl; do
+    install -m755 "bin/$bin" "$DESTDIR/bin/$bin"
+    llvm-strip --strip-all "$DESTDIR/bin/$bin" 2>/dev/null || true
 done
+# jpkg refuses a package with "/lib64" in it; neither binary holds the
+# string.  Name the file if that changes.
+if grep -l '/lib64' "$DESTDIR/bin/buildkitd" "$DESTDIR/bin/buildctl"; then
+    echo "buildkit: /lib64 found in the file(s) listed above" >&2
+    exit 1
+fi
 """
 
 [depends]
+# runc: the OCI worker runs build steps with it; containerd: the
+# containerd worker.
 runtime = ["musl", "containerd", "runc"]
 build = ["go"]

@@ -1,12 +1,19 @@
 [package]
 name = "stormwall"
-version = "1.1.15"
+version = "1.1.17"
 license = "MIT"
-description = "Drop-in firewall front-end — accepts nft, pf and iptables CLI dialects against the same in-kernel netfilter backend"
+description = "Firewall front-end that takes nft, iptables and pf command lines and programs nf_tables over netlink"
 
 [source]
-# Canonical source: castle.great-morpho.ts.net:3000/jonerik/stormwall tag v1.1.15
+# Canonical source: castle.great-morpho.ts.net:3000/jonerik/stormwall tag v1.1.17
 # Mirrored to GitHub for CI (castle is behind Tailscale).
+#
+# 1.1.17: the router profile's ruleset loads (`iif lo`); DSCP/TOS writes
+#   no longer break the IPv4 checksum; saved listings load back as the
+#   same rules; ip/ip6 matches in bridge and netdev tables, host-order
+#   sets, ct zone, time windows across midnight, missing chains and pfctl
+#   table/anchor loads fixed. See README.md.
+# 1.1.16: merged the 1.1.12-1.1.15 line with the strict parser.
 #
 # 1.1.15: a state, ICMP type or reject kind stormwall cannot encode is
 #   refused instead of installed as another one.
@@ -201,9 +208,8 @@ description = "Drop-in firewall front-end — accepts nft, pf and iptables CLI d
 # 1.1.12 (jonerix-only): repackaged 1.1.11 without the /sbin and
 # /usr/sbin compat symlinks (see [hooks]).
 #
-# 1.1.11: parallel-worker integration — three Sonnet subagents
-# implemented orthogonal feature additions in isolated worktrees, then
-# the diffs were layer-merged into a single release.
+# 1.1.11: several independent feature additions, developed in
+# parallel and merged into one release.
 #
 # Match modules (10 new):
 #   -m hashlimit                 (rate-limit per IP/port hash)
@@ -464,8 +470,8 @@ description = "Drop-in firewall front-end — accepts nft, pf and iptables CLI d
 # 1.1.3 (prior): jump-target user-chain auto-create + `ct state { … }`.
 # 1.1.2 (prior): user-chain auto-create on the operating chain.
 # 1.1.1 (prior): help-text refresh.
-url = "https://github.com/stormj-UH/jonerix/releases/download/source-stormwall-v1.1.15/stormwall-1.1.15.tar.gz"
-sha256 = "a3da828b2ee3c2b087daf3154f944f7d63fcf9e0e844099eefbac70b7096738d"
+url = "https://github.com/stormj-UH/jonerix/releases/download/source-stormwall-v1.1.17/stormwall-1.1.17.tar.gz"
+sha256 = "0acceeb75219ca803b9efea102461e3a4ffd01b8f5b835a14a82222435149ff0"
 
 [build]
 system = "custom"

@@ -1,65 +1,56 @@
 [package]
 name = "docker-cli"
-version = "27.5.1-r1"
+version = "29.10.2"
 license = "Apache-2.0"
-description = "Docker CLI — the 'docker' command for interacting with a Docker daemon or containerd"
+description = "Docker CLI — the 'docker' command, a client for the Docker Engine API (dockerd)"
 # nerdctl installs /bin/docker as a symlink; docker-cli takes that file over.
 replaces = ["nerdctl"]
 
+# 29.10.2: the 27.x series is dead. Fixes CVE-2025-27144 and the go-jose
+# advisories (go-jose/v4 4.1.7), CVE-2026-17106 (docker cp tar escape,
+# go-archive 0.3.3), the zstd panic CVE-2026-116591, the grpc and x/net
+# HTTP/2 client advisories, and the Go standard library ones (built with
+# go 1.27.5). 29.0 removed 'docker trust' (Docker Content Trust).
+
 [source]
-url = "https://github.com/docker/cli/archive/refs/tags/v27.5.1.tar.gz"
-sha256 = "abd16e3911bc7bbd00596ebe4f58baf3d577160d99eefd749a908507ddfc587b"
+url = "https://github.com/docker/cli/archive/refs/tags/v29.10.2.tar.gz"
+sha256 = "484b866122bdd9a6487cba611b1dc8cd0fa1f5103555ea6fcfd313f3350b486b"
 
 [build]
 system = "custom"
 build = """set -e
-# docker/cli ships vendor.mod / vendor.sum at the repo root, like moby.
-# Rename so 'go build' finds a module file.
+# docker/cli ships vendor.mod / vendor.sum at the repo root (the repo is
+# not a Go module on purpose); copy them so 'go build' finds a module file.
 [ -f go.mod ] || cp vendor.mod go.mod
 [ -f go.sum ] || cp vendor.sum go.sum
 
 export GOFLAGS="-mod=vendor"
+export GOTOOLCHAIN=local
 export CGO_ENABLED=0
-VERSION=27.5.1
-GITCOMMIT=jonerix
+# The VERSION file in the tarball still says 29.10.0: pass the release
+# version, the tag's commit and its commit time (what upstream's
+# scripts/build/.variables injects).
+VERSION=29.10.2
+GITCOMMIT=57d3ebd
+BUILDTIME=2026-12-10T17:21:09Z
 
-# docker/cli uses a generated version package; inject the version via ldflags.
-go build -mod=vendor -trimpath \
+# grpcnotrace as upstream: the CLI makes no gRPC connections of its own.
+go build -mod=vendor -trimpath -tags grpcnotrace \
   -ldflags "-s -w \
     -X github.com/docker/cli/cli/version.Version=${VERSION} \
-    -X github.com/docker/cli/cli/version.GitCommit=${GITCOMMIT}" \
+    -X github.com/docker/cli/cli/version.GitCommit=${GITCOMMIT} \
+    -X github.com/docker/cli/cli/version.BuildTime=${BUILDTIME}" \
   -o build/docker \
   ./cmd/docker
+
+./build/docker --version | grep -qF "Docker version ${VERSION}, build ${GITCOMMIT}"
 """
 install = """set -e
 mkdir -p "$DESTDIR/bin"
 install -m755 build/docker "$DESTDIR/bin/docker"
-
-# Strip /lib64 references from ELF files only (Go embeds the dynamic
-# linker path in its string table even for static binaries). Null-pad
-# /lib64 -> /lib\0\0 (same length, terminates string early). Safe:
-# jonerix has no /lib64, so the padded path dereferences to /lib.
-ELF_LIST=$(mktemp)
-find "$DESTDIR" -type f -exec sh -c '
-    head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d " " | grep -q "^7f454c46" && printf "%s\n" "$1"
-' _ {} \; > "$ELF_LIST" 2>/dev/null || true
-if [ -s "$ELF_LIST" ]; then
-    python3 - "$ELF_LIST" <<'PYEOF' || true
-import sys
-with open(sys.argv[1]) as f:
-    files = [ln.rstrip("\n") for ln in f if ln.strip()]
-for p in files:
-    with open(p, "rb") as fh: d = fh.read()
-    n = d.count(b"/lib64")
-    if not n: continue
-    d = d.replace(b"/lib64", b"/lib\x00\x00")
-    with open(p, "wb") as fh: fh.write(d)
-    print(f"docker-cli lib64-fix: {p} replaced {n} refs")
-PYEOF
-fi
-rm -f "$ELF_LIST"
-
 llvm-strip --strip-all "$DESTDIR/bin/docker" 2>/dev/null || true
+# No /lib64 rewrite: jpkg refuses a package that contains "/lib64", and the
+# 29.10.2 binary has no such string.
 """
 
 [depends]

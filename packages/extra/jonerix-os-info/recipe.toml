@@ -1,14 +1,27 @@
 [package]
 name = "jonerix-os-info"
-version = "1.0.0-r1"
+version = "1.0.0-r2"
 license = "0BSD"
-description = "Legacy distro-marker files (/etc/lsb-release, /etc/jonerix-release, /etc/system-release{,-cpe}, /etc/issue, /etc/issue.net) regenerated from /etc/os-release"
+description = "Legacy distro-marker files (/etc/lsb-release, /etc/jonerix-release, /etc/system-release{,-cpe}, /etc/issue, /etc/issue.net) generated from /etc/os-release by /share/jonerix-os-info/regen.sh: at install, at the next boot after the release changed (jonerix-os-info OpenRC service), and by jpkg conform right after it writes os-release from 1.2.5 on"
 
+# r2: a release upgrade left the markers at the old version: jpkg-conform
+# writes the new /etc/os-release after every package has conformed, so
+# this package's hook (if it ran at all) saw the old one. The 1.2.5
+# jpkg-conform runs regen.sh right after it installs os-release, but an
+# upgrade FROM 1.2.4e runs the 1.2.4e jpkg-conform, which does not; the
+# new boot service jonerix-os-info (boot runlevel, added once per
+# install) runs `regen.sh --if-changed` and catches up at the next boot.
+# regen.sh records the VERSION_ID it last applied in
+# /var/lib/jonerix-os-info/release; it is safe to call repeatedly and
+# from another package's step. regen.sh needs no
+# awk any more (onetrueawk dropped), checks VERSION_ID, writes through a
+# temporary file, and the hooks honour another root. issue and issue.net
+# carry the version too; issue.net loses the agetty escape \r, which
+# network daemons print as it is.
 # r1: post_remove never removed anything. It fed each state line through
 # printf with a doubled backslash before the n -- which reaches the shell as
 # two characters -- so every parsed path ended in a literal backslash-n and
-# matched no file. It now parses with read and needs no awk, which toybox
-# does not ship. regen.sh still needs awk, now declared (onetrueawk).
+# matched no file. It now parses with read and needs no awk.
 #
 # WHAT THIS PACKAGE DOES
 # ----------------------
@@ -23,25 +36,25 @@ description = "Legacy distro-marker files (/etc/lsb-release, /etc/jonerix-releas
 #   /etc/issue                — local-tty pre-login banner (agetty-rendered)
 #   /etc/issue.net            — network-tty banner (telnet/ssh deny-by-default)
 #
-# All five regular files derive their version string from VERSION_ID in
-# /etc/os-release rather than hardcoding it.  When jonerix bumps to
-# 1.2.2 and a `jpkg -uu` upgrades this package (or the operator runs
-# `jpkg install --force jonerix-os-info`), the post_install hook
-# regenerates everything against the live /etc/os-release.
+# All five regular files carry VERSION_ID from /etc/os-release rather
+# than a hardcoded version. They are generated again whenever
+# regen.sh runs: by this package's post_install (install, upgrade,
+# `jpkg install --force jonerix-os-info`), by the jonerix-os-info boot
+# service when VERSION_ID differs from the release it last applied, by
+# jpkg-conform (1.2.5 and later) right after it writes a new
+# /etc/os-release, or by hand after editing it. openrc is not a
+# dependency: without /etc/runlevels the service file is inert and
+# post_install adds no link.
 #
 # REGEN BEHAVIOUR
 # ---------------
-# The post_install hook just invokes /share/jonerix-os-info/regen.sh.
-# That script reads VERSION_ID from /etc/os-release, renders the
-# templates in /share/jonerix-os-info/*.tmpl, and writes the results to
-# /etc/ — preserving any hand-edits the operator has made.  It records
-# the sha256 of every file it wrote into
-# /var/lib/jonerix-os-info/shipped.sha256, and on subsequent regens
-# leaves alone any target whose live hash no longer matches that
-# record (i.e. has been hand-edited).
-#
-# The same regen.sh is exposed as a standalone command so the operator
-# can run it manually after editing /etc/os-release.
+# regen.sh reads VERSION_ID from /etc/os-release, renders the templates
+# in /share/jonerix-os-info/*.tmpl, and writes the results to /etc/ —
+# preserving any hand-edits the operator has made.  It records the
+# sha256 of every file it wrote into
+# /var/lib/jonerix-os-info/shipped.sha256, and on later runs leaves
+# alone any target whose live hash no longer matches that record
+# (hand-edited) or that it never wrote.
 #
 # /etc/system-release is the rpm-family fallback.  Fedora ships it as a
 # symlink to /etc/fedora-release; we mirror that pattern with a
@@ -56,17 +69,11 @@ build = """
 set -e
 cd "$RECIPE_DIR"
 
-# Syntax-check regen.sh against both /bin/sh (build host: dash/bash)
-# and mksh (jonerix host).  mksh isn't guaranteed on every builder, so
-# run it conditionally — sh -n is the hard gate.
 sh -n regen.sh
-if command -v mksh >/dev/null 2>&1; then
-    mksh -n regen.sh
-fi
+mksh -n regen.sh
 
 # Templates ship under /share/jonerix-os-info/ so they're discoverable
-# alongside the regen script.  Mode 644 — they're read-only data, not
-# executables, and the script awk-renders them.
+# alongside the regen script.  Mode 644 — they're read-only data.
 install -Dm644 lsb-release.tmpl         "$DESTDIR/share/jonerix-os-info/lsb-release.tmpl"
 install -Dm644 jonerix-release.tmpl     "$DESTDIR/share/jonerix-os-info/jonerix-release.tmpl"
 install -Dm644 system-release-cpe.tmpl  "$DESTDIR/share/jonerix-os-info/system-release-cpe.tmpl"
@@ -75,20 +82,37 @@ install -Dm644 issue.net.tmpl           "$DESTDIR/share/jonerix-os-info/issue.ne
 
 # regen.sh: 755 so the operator can call it directly.
 install -Dm755 regen.sh                 "$DESTDIR/share/jonerix-os-info/regen.sh"
+
+# Boot service: regen.sh --if-changed after a release change.
+sh -n init.d/jonerix-os-info
+install -Dm755 init.d/jonerix-os-info   "$DESTDIR/etc/init.d/jonerix-os-info"
+
+# Tests in a temporary DEST_ROOT: fresh install, repeat run, the
+# jpkg-conform upgrade (1.2.5 and 1.2.4e order), --if-changed and the
+# boot service, hand edits, bad input, the hooks.
+SH=mksh sh tests/t-regen.sh
 """
 install = ""
 
 [hooks]
-# Regenerate the distro-marker files against the live /etc/os-release.
-# Runs at install time (after extract, before jpkg returns), and on
-# every upgrade — including same-version reinstall via --force, which
-# is how the operator can refresh after editing /etc/os-release
-# without bumping this package.
-#
-# regen.sh is idempotent and leaves hand-edits alone, so a noisy
-# re-run during a `jpkg -uu` that pulled in many packages is safe.
-post_install = """if [ -x /share/jonerix-os-info/regen.sh ]; then
-    /share/jonerix-os-info/regen.sh
+# Regenerate the distro-marker files against /etc/os-release. Runs at
+# install time and on every upgrade, including a same-version
+# reinstall via --force. _r is the target root as a path prefix: jpkg
+# exports JPKG_ROOT for --root X also into the chroot it runs the hook
+# in, where that host path does not exist and "/" is the target.
+post_install = """_r=${JPKG_ROOT:-}
+[ "$_r" = / ] && _r=
+[ -z "$_r" ] || [ -d "$_r/etc" ] || _r=
+if [ -f "$_r/share/jonerix-os-info/regen.sh" ]; then
+    DEST_ROOT=$_r /bin/sh "$_r/share/jonerix-os-info/regen.sh" ||
+        echo "jonerix-os-info: regen.sh failed; run /share/jonerix-os-info/regen.sh by hand" >&2
+fi
+# The boot service goes into the boot runlevel once per install, so
+# `rc-update del jonerix-os-info boot` survives upgrades.
+_mark=$_r/var/lib/jonerix-os-info/boot-service
+if [ -d "$_r/etc/runlevels/boot" ] && [ -f "$_r/etc/init.d/jonerix-os-info" ] && [ ! -e "$_mark" ]; then
+    ln -sf /etc/init.d/jonerix-os-info "$_r/etc/runlevels/boot/jonerix-os-info" &&
+        mkdir -p "${_mark%/*}" && : > "$_mark"
 fi
 exit 0"""
 
@@ -96,44 +120,52 @@ exit 0"""
 # files.  The generated /etc/* files aren't tracked (they're written
 # by the hook), so we sweep them here — but only if they still match
 # what we last shipped (don't clobber hand-edits).
-post_remove = """STATE=/var/lib/jonerix-os-info/shipped.sha256
-[ -f "$STATE" ] || exit 0
+post_remove = """_r=${JPKG_ROOT:-}
+[ "$_r" = / ] && _r=
+[ -z "$_r" ] || [ -d "$_r/etc" ] || _r=
+if [ -L "$_r/etc/runlevels/boot/jonerix-os-info" ]; then
+    rm -f "$_r/etc/runlevels/boot/jonerix-os-info"
+fi
+rm -f "$_r/var/lib/jonerix-os-info/boot-service" "$_r/var/lib/jonerix-os-info/release"
+STATE=$_r/var/lib/jonerix-os-info/shipped.sha256
+if [ ! -f "$STATE" ]; then
+    rmdir "$_r/var/lib/jonerix-os-info" 2>/dev/null || true
+    exit 0
+fi
 
 sha256_of() {
     if [ ! -f "$1" ]; then printf ''; return 0; fi
-    # Parameter expansion, not awk: toybox ships no awk, and a remove hook
-    # must not depend on a package the admin may already have removed.
+    # Parameter expansion, not awk: a remove hook must not depend on a
+    # package the admin may already have removed.
     if command -v sha256sum >/dev/null 2>&1; then
-        _sum=$(sha256sum "$1")
+        _sum=$(sha256sum < "$1")
         printf '%s' "${_sum%% *}"
     else
-        _sum=$(openssl dgst -sha256 "$1")
+        _sum=$(openssl dgst -sha256 < "$1")
         printf '%s' "${_sum##* }"
     fi
 }
 
-# read splits on runs of blanks exactly as awk's $1/$2 did. The old
-# printf|awk wrote a literal backslash-n onto every path (a doubled backslash
-# in a recipe body reaches the shell as two characters), so no shipped file
-# ever matched and nothing was ever removed.
 while read -r hash path _rest || [ -n "$hash" ]; do
     # Each line is `HASH  PATH` or `symlink:TARGET  PATH`.
     [ -n "$path" ] || continue
+    case "$path" in /etc/*) ;; *) continue ;; esac
+    f=$_r$path
     case "$hash" in
         symlink:*)
             target=${hash#symlink:}
-            if [ -L "$path" ]; then
-                cur=$(readlink "$path" 2>/dev/null || true)
+            if [ -L "$f" ]; then
+                cur=$(readlink "$f" 2>/dev/null || true)
                 if [ "$cur" = "$target" ]; then
-                    rm -f "$path"
+                    rm -f "$f"
                 fi
             fi
             ;;
         *)
-            if [ -f "$path" ]; then
-                cur=$(sha256_of "$path")
+            if [ -f "$f" ] && [ ! -L "$f" ]; then
+                cur=$(sha256_of "$f")
                 if [ "$cur" = "$hash" ]; then
-                    rm -f "$path"
+                    rm -f "$f"
                 fi
             fi
             ;;
@@ -141,14 +173,13 @@ while read -r hash path _rest || [ -n "$hash" ]; do
 done < "$STATE"
 
 rm -f "$STATE"
-rmdir /var/lib/jonerix-os-info 2>/dev/null || true
+rmdir "$_r/var/lib/jonerix-os-info" 2>/dev/null || true
 exit 0"""
 
 [depends]
-# regen.sh uses /bin/sh (mksh on jonerix), awk, and sha256sum (toybox;
-# openssl is the documented fallback inside the script). toybox ships NO
-# awk applet, so onetrueawk is a real runtime dependency: without it
-# regen.sh exits 127 and post_install silently does nothing. post_remove
-# needs no awk (r1).
-runtime = ["toybox", "onetrueawk"]
-build = []
+# regen.sh: /bin/sh (mksh on jonerix) and toybox (sha256sum, mkdir, mv,
+# ln, readlink, chmod, printf). No awk.
+runtime = ["mksh", "toybox"]
+# The build runs tests/t-regen.sh: mksh, toybox, python3 (reads the
+# hooks out of this recipe).
+build = ["mksh", "toybox", "python3"]

@@ -1,20 +1,24 @@
 # libpng — reference PNG codec.  Required by the Rust `png` crate's
 # C-FFI path, by FreeType's PNG-glyph (sbix/CBDT) support, and by the
 # Tectonic XeTeX engine.  No GNU runtime: clang/lld/musl/zlib only.
+#
+# 1.6.59 fixes CVE-2026-33636 (Neon palette expansion out of bounds,
+# the aarch64 build, reachable through FreeType's PNG glyph loader),
+# CVE-2026-33416, CVE-2026-34757, CVE-2026-46675, CVE-2026-25646,
+# CVE-2026-22801, CVE-2025-64720, CVE-2025-65018, CVE-2025-66293,
+# CVE-2025-64505 and CVE-2025-64506.
 
 [package]
 name = "libpng"
-version = "1.6.45"
+version = "1.6.59"
 license = "libpng-2.0"
-description = "Reference PNG codec (libpng + pngfix + pnginfo + pngtest)"
+description = "Reference PNG codec (libpng16 shared and static library, headers, libpng-config, pngfix + png-fix-itxt)"
 
 [source]
-# Canonical upstream is github.com/pnggroup/libpng.  The release
-# tarballs on SourceForge are bit-identical to the GitHub tag
-# archive; we pull from GitHub so jpkg fetches through HTTPS without
-# SourceForge's redirect dance.
-url = "https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.45.tar.gz"
-sha256 = "7ff6898520645716ddc3d8381d97b6e02937b03da92e6fd0d7cf9d7d2b0da780"
+# Release tarball; libpng.org publishes its SHA-256 next to the
+# download links.  (The GitHub tag archive is a different file.)
+url = "https://download.sourceforge.net/libpng/libpng-1.6.59.tar.xz"
+sha256 = "d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389"
 
 [build]
 # libpng ships both a CMake build and an autotools build.  We use

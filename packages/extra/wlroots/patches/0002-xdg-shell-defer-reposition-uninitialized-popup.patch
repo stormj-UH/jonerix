@@ -1,0 +1,26 @@
+Backport of upstream wlroots commit 9a5df72b49578efeb321cfbd4e9ca4236b4c7886
+(master, 2026-12-17; not on the 0.20 branch), "xdg-shell: defer reposition
+of an uninitialized popup" (upstream issue 4166).
+
+xdg_popup.reposition sent before the popup's initial commit scheduled a
+configure on an uninitialized surface and tripped
+assert(surface->initialized), aborting the compositor.  Record the new
+geometry and send it with the initial configure instead.  No CVE.
+
+Applies on top of 0001.
+
+diff --git a/types/xdg_shell/wlr_xdg_popup.c b/types/xdg_shell/wlr_xdg_popup.c
+index 17c93c529..475fc8b96 100644
+--- a/types/xdg_shell/wlr_xdg_popup.c
++++ b/types/xdg_shell/wlr_xdg_popup.c
+@@ -337,6 +337,10 @@ static void xdg_popup_handle_reposition(
+ 	popup->scheduled.fields |= WLR_XDG_POPUP_CONFIGURE_REPOSITION_TOKEN;
+ 	popup->scheduled.reposition_token = token;
+ 
++	if (!popup->base->initialized) {
++		return;
++	}
++
+ 	wlr_xdg_surface_schedule_configure(popup->base);
+ 
+ 	wl_signal_emit_mutable(&popup->events.reposition, NULL);

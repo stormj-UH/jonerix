@@ -1,9 +1,9 @@
 [package]
 name = "jonerix-util"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
-description = "Clean-room permissive-licensed replacement for the GPL util-linux suite"
+description = "Clean-room MIT-licensed replacements for five util-linux commands: lscpu, hwclock, ionice, nsenter, chsh"
 authors = ["jonerix contributors"]
 
 [lib]
@@ -26,13 +26,10 @@ path = "src/bin/ionice.rs"
 name = "nsenter"
 path = "src/bin/nsenter.rs"
 
-[dev-dependencies]
-# Kani model checker — only present when running `cargo kani`.
-# Under normal `cargo test` / `cargo build` the kani crate is absent;
-# all proof harnesses are gated behind `#[cfg(kani)]` so they compile
-# away to nothing without it.
-# kani = "0.57"   # pin when Kani toolchain is installed; kept commented
-                  # so the project builds with stock rustc.
+[[bin]]
+name = "chsh"
+path = "src/bin/chsh.rs"
+
 
 [profile.release]
 opt-level = "s"

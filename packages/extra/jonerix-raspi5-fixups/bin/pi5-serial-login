@@ -18,7 +18,7 @@
 #
 # Run by /etc/init.d/serial-login under supervise-daemon.
 #
-# Part of jonerix-raspi5-fixups — MIT License
+# Part of jonerix-raspi5-fixups — 0BSD License
 
 tty=$1
 baud=${2:-115200}

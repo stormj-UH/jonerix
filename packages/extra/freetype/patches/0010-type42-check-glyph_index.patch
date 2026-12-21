@@ -1,0 +1,30 @@
+From 3acd02d78096d8cbb0671e4c97a240d2f11ade26 Mon Sep 17 00:00:00 2001
+From: justwild <setiataektah@gmail.com>
+Date: Sat, 12 Dec 2026 19:36:36 -0500
+Subject: [PATCH] * src/type42/t42objs.c (T42_GlyphSlot_Load): Check
+ glyph_index.
+
+Reported in
+  https://issues.oss-fuzz.com/issues/578570975
+
+Upstream commit: https://gitlab.freedesktop.org/freetype/freetype/-/commit/3acd02d78096d8cbb0671e4c97a240d2f11ade26
+jonerix: not in a FreeType release yet (2.15.0 is the newest). oss-fuzz
+578570975: T42_GlyphSlot_Load did not check the glyph index.
+
+diff --git a/src/type42/t42objs.c b/src/type42/t42objs.c
+index a01c3129d..42fec9a02 100644
+--- a/src/type42/t42objs.c
++++ b/src/type42/t42objs.c
+@@ -660,6 +660,12 @@
+ 
+     FT_TRACE1(( "T42_GlyphSlot_Load: glyph index %u\n", glyph_index ));
+ 
++    if ( glyph_index >= (FT_UInt)t42face->root.num_glyphs )
++    {
++      FT_ERROR(( "T42_GlyphSlot_Load: invalid glyph index\n" ));
++      return FT_THROW( Invalid_Argument );
++    }
++
+     /* map T42 glyph index to embedded TTF's glyph index */
+     glyph_index = (FT_UInt)ft_strtol(
+                     (const char *)t42face->type1.charstrings[glyph_index],

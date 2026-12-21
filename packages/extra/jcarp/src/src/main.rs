@@ -1,15 +1,14 @@
 use std::env;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use jcarp::config::{CarpNodeConfig, Config};
 use jcarp::daemon::run_daemon;
 use jcarp::io::{
-    default_peer, default_peer6, AdvertisementTransport, AdvertisementTransport6, RawCarpSocket,
-    RawCarpSocket6,
+    default_peer, default_peer6, replay_cookie, AdvertisementTransport, AdvertisementTransport6,
+    RawCarpSocket, RawCarpSocket6,
 };
 use jcarp::proto::{carp_hmac_sha1_mixed, CarpHeader, HmacMode};
 use jcarp::state::LocalNode;
@@ -59,7 +58,7 @@ fn run() -> io::Result<()> {
 
     match command.as_deref().unwrap_or("check") {
         "check" => {
-            let cfg = Config::load(&config_path)?;
+            let cfg = load_config(&config_path)?;
             println!(
                 "config ok: interface={} effective_interface={} nodes={} vips={}",
                 cfg.interface,
@@ -70,7 +69,7 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         "show" => {
-            let cfg = Config::load(&config_path)?;
+            let cfg = load_config(&config_path)?;
             let mut node =
                 LocalNode::new(cfg.vhid, cfg.advbase, cfg.advskew, cfg.demote, cfg.preempt);
             node.start();
@@ -96,10 +95,11 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         "send-once" => {
-            let cfg = Config::load(&config_path)?;
+            let cfg = load_config(&config_path)?;
             let socket4 = if !cfg.vips.is_empty() || cfg.peer.is_some() {
                 Some(RawCarpSocket::open_v4_for_interface(
                     cfg.effective_interface(),
+                    default_peer(cfg.peer),
                 )?)
             } else {
                 None
@@ -112,7 +112,7 @@ fn run() -> io::Result<()> {
                 None
             };
             for node in &cfg.nodes {
-                let packet = build_advertisement(&cfg, *node);
+                let packet = build_advertisement(&cfg, *node, replay_cookie()?);
                 if let Some(socket) = &socket4 {
                     let destination = default_peer(cfg.peer);
                     socket.send_advertisement(destination, &packet)?;
@@ -133,7 +133,7 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         "run" => {
-            let cfg = Config::load(&config_path)?;
+            let cfg = load_config(&config_path)?;
             install_signal_handlers();
             run_daemon(cfg, || TERMINATE.load(Ordering::Relaxed))
         }
@@ -141,8 +141,20 @@ fn run() -> io::Result<()> {
     }
 }
 
-fn build_advertisement(cfg: &Config, node: CarpNodeConfig) -> [u8; jcarp::proto::CARP_HEADER_LEN] {
-    let counter = replay_counter();
+fn load_config(path: &Path) -> io::Result<Config> {
+    let (cfg, warnings) = Config::load_with_warnings(path)
+        .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
+    for warning in warnings {
+        eprintln!("jcarp: warning: {}: {warning}", path.display());
+    }
+    Ok(cfg)
+}
+
+fn build_advertisement(
+    cfg: &Config,
+    node: CarpNodeConfig,
+    counter: [u8; 8],
+) -> [u8; jcarp::proto::CARP_HEADER_LEN] {
     let digest = carp_hmac_sha1_mixed(
         &cfg.key,
         node.vhid,
@@ -161,14 +173,6 @@ fn build_advertisement(cfg: &Config, node: CarpNodeConfig) -> [u8; jcarp::proto:
     )
     .with_computed_checksum()
     .encode()
-}
-
-fn replay_counter() -> [u8; 8] {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    nanos.to_be_bytes()
 }
 
 fn invalid(msg: &str) -> io::Error {

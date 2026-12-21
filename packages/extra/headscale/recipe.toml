@@ -1,28 +1,60 @@
 [package]
+# 0.29.8 carries upstream's registration, re-authentication, OIDC and
+# map-request hardening (0.29.3 to 0.29.7, the 0.29.7 security release
+# among them), pgx 5.10.0 (CVE-2026-33815, CVE-2026-33816), x/net 0.60.0,
+# x/text 0.43.0 and grpc 1.83.2, and is built with Go 1.27.5.
+# Upgrading from 0.28: the database is migrated at start-up (back it up
+# first), the policy format changed ('*' no longer means every IP
+# address), and Tailscale clients older than 1.80.0 are refused.
 name = "headscale"
-version = "0.28.0"
+version = "0.29.8"
 license = "BSD-3-Clause"
 description = "Open-source self-hosted Tailscale control server"
 
 [source]
-url = "https://github.com/juanfont/headscale/archive/refs/tags/v0.28.0.tar.gz"
-sha256 = "7cdb42b262e8179836fb021986c7763730bbff320b47d1ecba4d6edd5fa0f99d"
+# Canonical: github.com/juanfont/headscale v0.29.8 (commit 5aeae67c55,
+# tag archive sha256 77dcadd5e9f6620a20152508af38d65e61aef2c9977bdc031d76db3355e54300).
+# This tar.xz holds that archive's tree plus the vendor/ directory
+# `go mod vendor` writes for it (go.mod and go.sum unchanged), so the
+# build needs no network.
+url = "https://github.com/stormj-UH/jonerix/releases/download/source-headscale-v0.29.8/headscale-0.29.8.tar.xz"
+sha256 = "8f9443b92da8e385fe71a9c12142aeef3285746c0cd510ccd944b6d888db66fc"
 
 [build]
 system = "custom"
 build = """
-cd headscale-0.28.0
-export GOPATH=/tmp/go
-export GOCACHE=/tmp/go-cache
-export GOMODCACHE=/tmp/go/pkg/mod
+set -e
 export CGO_ENABLED=0
-go build -mod=vendor -buildmode=pie \
-  -ldflags "-s -w -X github.com/juanfont/headscale/hscontrol.Version=0.28.0" \
-  -o $DESTDIR/bin/headscale \
-  ./cmd/headscale
+export GOTOOLCHAIN=local
+export GOFLAGS=-mod=vendor
+export GOPROXY=off
+export GOSUMDB=off
+
+# The Go standard library is linked in: refuse a toolchain older than the
+# one 1.2.5 rebuilds every Go package with.
+gover=$(go env GOVERSION)
+case "$gover" in
+    go1.27.[5-9]*|go1.27.[1-9][0-9]*|go1.2[89]*|go1.[3-9][0-9]*|go[2-9]*) ;;
+    *) echo "headscale: needs go >= 1.27.5, found $gover" >&2; exit 1 ;;
+esac
+
+# A PIE, as upstream builds it; Go links it internally and points it at
+# musl's loader.  The version flags need patches/0001-version-link-flags.patch:
+# without them headscale reports "dev" and skips its database version check.
+go build ${BUILD_JOBS:+-p $BUILD_JOBS} -mod=vendor -trimpath -buildmode=pie \
+  -ldflags "-s -w -X github.com/juanfont/headscale/hscontrol/types.Version=v0.29.8 -X github.com/juanfont/headscale/hscontrol/types.GitCommitHash=5aeae67c551d681f79e14be45eddac093c604de8" \
+  -o bin/headscale ./cmd/headscale
+
+./bin/headscale version > headscale-version.txt
+cat headscale-version.txt
+head -n 1 headscale-version.txt | grep -qx 'headscale version v0.29.8'
 """
-install = ""
+install = """
+set -e
+install -Dm755 bin/headscale "$DESTDIR/bin/headscale"
+"""
 
 [depends]
+# Go PIE with no NEEDED libraries; its program interpreter is musl's.
 runtime = ["musl"]
 build = ["go"]

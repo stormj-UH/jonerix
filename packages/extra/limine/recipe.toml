@@ -1,20 +1,25 @@
 [package]
 name = "limine"
-version = "11.2.1"
+version = "12.12.0"
 license = "BSD-2-Clause"
-description = "Modern, portable bootloader supporting UEFI and legacy BIOS (BSD-2-Clause)"
+description = "Limine bootloader: aarch64 UEFI image (BOOTAA64.EFI) and the limine host utility"
+# 12.12.0: the 12.x Secure Boot hash enforcement and loader hardening.
+# Only the aarch64 UEFI port is built, on both architectures: it needs
+# nothing but clang and lld. The x86 ports (BOOTX64.EFI, BIOS) need nasm,
+# which jonerix does not package, so the host utility is built without BIOS
+# support and `limine bios-install` is refused.
 
 [source]
-url = "https://github.com/limine-bootloader/limine/releases/download/v11.2.1/limine-11.2.1.tar.gz"
-sha256 = "1d0ab886b8ee213418f626b5cf8a4a89df35f967d7f421945124147ef04f3e01"
+url = "https://github.com/limine-bootloader/limine/releases/download/v12.12.0/limine-12.12.0.tar.gz"
+sha256 = "8c231fc8de9b7e89fce9ba0b9876af0d0000b82b4183662676e4c6189ea6aa23"
 
 [build]
 system = "custom"
-# Built in the normal jonerix builder environment where `make` resolves to
-# `jmake`. On current aarch64 runs Limine only builds the host utility plus the
-# UEFI payloads; BIOS artifacts stay disabled via `-DLIMINE_NO_BIOS`.
 configure = """./configure \
   --prefix=/ \
+  --datarootdir=/share \
+  --enable-uefi-aarch64 \
+  --disable-uefi-cd \
   CC=clang \
   CFLAGS="-Os -pipe"
 """
@@ -28,25 +33,23 @@ if [ -d "$DESTDIR/usr" ]; then
     rm -rf "$DESTDIR/usr"
 fi
 
-# Limine installs its data files to share/limine/ — ensure they are present
-mkdir -p "$DESTDIR/share/limine"
-
-# Copy EFI binaries if not already placed by `make install`
-for f in BOOTX64.EFI BOOTAA64.EFI limine-bios.sys limine-bios-pxe.bin; do
-    [ -f "$f" ] && cp "$f" "$DESTDIR/share/limine/" 2>/dev/null || true
+# The package exists for these two files: stop if either is missing.
+for f in "$DESTDIR/share/limine/BOOTAA64.EFI" "$DESTDIR/bin/limine"; do
+    if [ ! -s "$f" ]; then
+        echo "limine: $f was not built" >&2
+        exit 1
+    fi
 done
 
-# Install the example config
-install -m644 /workspace/packages/extra/limine/limine.conf.example \
-    "$DESTDIR/share/limine/limine.conf.example" 2>/dev/null || true
+install -m644 "$RECIPE_DIR/limine.conf.example" \
+    "$DESTDIR/share/limine/limine.conf.example"
 
-# Strip the host utility
-llvm-strip --strip-all "$DESTDIR/bin/limine" 2>/dev/null || true
+llvm-strip --strip-all "$DESTDIR/bin/limine"
 """
 
 [depends]
-# Runtime: the `limine` host utility (for bios-install) links musl.
-# EFI/BIOS binaries are self-contained and need no runtime deps.
+# The host utility links musl; BOOTAA64.EFI is freestanding.
 runtime = ["musl"]
-# `make` is provided by jmake in the builder image.
-build = ["clang", "jmake"]
+# lld links the EFI image; the clang package ships llvm-objcopy,
+# llvm-objdump and llvm-readelf, which the port build also runs.
+build = ["clang", "lld", "jmake", "onetrueawk"]

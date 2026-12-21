@@ -1,205 +1,249 @@
 #!/bin/sh
-# /share/jonerix-os-info/regen.sh — regenerate distro-marker files from
-# /etc/os-release.
+# /share/jonerix-os-info/regen.sh — regenerate the legacy release files
+# from /etc/os-release.
 #
-# Reads VERSION_ID from /etc/os-release, substitutes it into the templates
-# under /share/jonerix-os-info/, and writes the result to /etc/.
+# Writes /etc/lsb-release, /etc/jonerix-release, /etc/system-release-cpe,
+# /etc/issue and /etc/issue.net from the templates in
+# /share/jonerix-os-info/, with ${VERSION_ID} taken from /etc/os-release,
+# and keeps /etc/system-release a symlink to jonerix-release.
 #
-# Safe to re-run.  A target file is left alone if it has been hand-edited
-# (its sha256 differs from the recorded "we last shipped this" hash in
-# /var/lib/jonerix-os-info/shipped.sha256).  Otherwise it's overwritten.
-# Newly-created files are recorded so the next regen recognises them.
+# Safe to run any number of times, by hand or from another package's
+# upgrade step (jpkg-conform runs it right after it installs a new
+# /etc/os-release from 1.2.5 on; the jonerix-os-info boot service runs
+# it with --if-changed):
+#   - a target is replaced only when it is missing or still exactly what
+#     this script last wrote (its sha256 is recorded in
+#     /var/lib/jonerix-os-info/shipped.sha256); a hand-edited target, or
+#     one this script never wrote, is left alone and named on stderr;
+#   - files are written under a temporary name and renamed into place;
+#   - a run with nothing changed changes nothing;
+#   - after a run without errors, VERSION_ID is recorded in
+#     /var/lib/jonerix-os-info/release.
 #
-# Idempotent on repeat invocation against an unmodified target.
+# Usage: regen.sh [--if-changed]
+#   --if-changed  do nothing when /var/lib/jonerix-os-info/release holds
+#                 the VERSION_ID of /etc/os-release already, i.e. the
+#                 release did not change since the last run without
+#                 errors (the boot service uses this, so a file the
+#                 admin deleted is not recreated at every boot)
 #
-# POSIX shell.  /bin/sh on jonerix is mksh, on most build hosts is dash
-# or bash; this script targets the intersection.
+# Environment: DEST_ROOT=DIR works on DIR/etc and DIR/var instead of
+# /etc and /var (templates from DIR/share/jonerix-os-info unless SHARE
+# is set); OS_RELEASE=FILE reads that file instead.
+#
+# Exit: 0 done, also when a target was left alone; 1 os-release missing
+# or without a usable VERSION_ID, a template missing, or a write failed;
+# 2 usage error.
+#
+# POSIX sh: runs under mksh (jonerix's /bin/sh) or any other sh. Needs
+# sha256sum (toybox) or openssl; no awk.
 
-set -e
+IF_CHANGED=
+case $# in
+    0) ;;
+    1)  case $1 in
+            --if-changed) IF_CHANGED=1 ;;
+            *) echo "usage: regen.sh [--if-changed]" >&2; exit 2 ;;
+        esac ;;
+    *) echo "usage: regen.sh [--if-changed]" >&2; exit 2 ;;
+esac
 
 DEST_ROOT=${DEST_ROOT:-}
-SHARE=${SHARE:-${DEST_ROOT}/share/jonerix-os-info}
-STATE_DIR=/var/lib/jonerix-os-info
-STATE_FILE="$STATE_DIR/shipped.sha256"
+DEST_ROOT=${DEST_ROOT%/}
+SHARE=${SHARE:-$DEST_ROOT/share/jonerix-os-info}
+STATE_DIR=$DEST_ROOT/var/lib/jonerix-os-info
+STATE=$STATE_DIR/shipped.sha256
+RELEASE=$STATE_DIR/release
+OS_RELEASE=${OS_RELEASE:-$DEST_ROOT/etc/os-release}
+rc=0
 
-OS_RELEASE=${OS_RELEASE:-${DEST_ROOT}/etc/os-release}
+die() { echo "jonerix-os-info: $*" >&2; exit 1; }
 
-# Pull VERSION_ID out of /etc/os-release.  Strip optional surrounding
-# double quotes (POSIX-safe, no GNU sed -E).
-if [ ! -r "$OS_RELEASE" ]; then
-    echo "jonerix-os-info: cannot read $OS_RELEASE" >&2
-    exit 1
+# VERSION_ID from os-release, without its optional quotes
+[ -r "$OS_RELEASE" ] || die "cannot read $OS_RELEASE"
+VERSION_ID=
+line=
+while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+        VERSION_ID=*) VERSION_ID=${line#VERSION_ID=}; break ;;
+    esac
+    line=
+done < "$OS_RELEASE"
+case $VERSION_ID in
+    \"*\") VERSION_ID=${VERSION_ID#\"}; VERSION_ID=${VERSION_ID%\"} ;;
+    \'*\') VERSION_ID=${VERSION_ID#\'}; VERSION_ID=${VERSION_ID%\'} ;;
+esac
+# os-release(5): lower-case letters, digits, ".", "_" and "-"; nothing
+# that could end up as markup or a second line in the files below
+case $VERSION_ID in
+    ''|*[!A-Za-z0-9._~+-]*) die "no usable VERSION_ID in $OS_RELEASE" ;;
+esac
+
+# the release the last run without errors was for
+LAST=
+if [ -f "$RELEASE" ]; then
+    IFS= read -r LAST < "$RELEASE" || :
 fi
-VERSION_ID=$(
-    awk -F= '/^VERSION_ID=/ {
-        v = $2
-        gsub(/^"/, "", v)
-        gsub(/"$/, "", v)
-        print v
-        exit
-    }' "$OS_RELEASE"
-)
-if [ -z "$VERSION_ID" ]; then
-    echo "jonerix-os-info: VERSION_ID not found in $OS_RELEASE" >&2
-    exit 1
-fi
+[ -n "$IF_CHANGED" ] && [ "$LAST" = "$VERSION_ID" ] && exit 0
 
-mkdir -p "${DEST_ROOT}$STATE_DIR"
+mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
 
-# sha256_of FILE — print just the hex digest (toybox sha256sum or
-# openssl dgst as a fallback).  Empty string when FILE is missing.
+# sha256_of FILE: the hex digest, empty when FILE does not exist
 sha256_of() {
-    if [ ! -f "$1" ]; then
-        printf ''
-        return 0
-    fi
+    [ -f "$1" ] || return 0
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
+        _s=$(sha256sum < "$1") || return 1
+        echo "${_s%% *}"
     else
-        # LibreSSL ships /bin/openssl.  `dgst -sha256` prints
-        #   SHA2-256(file)= <hex>
-        openssl dgst -sha256 "$1" | awk '{print $NF}'
+        _s=$(openssl dgst -sha256 < "$1") || return 1
+        echo "${_s##* }"
     fi
 }
 
-# lookup_shipped DEST_PATH — print the recorded sha256 for DEST_PATH
-# from the state file, or empty if no record.
+# lookup_shipped PATH: the recorded hash for PATH, or nothing
 lookup_shipped() {
-    [ -f "${DEST_ROOT}$STATE_FILE" ] || { printf ''; return 0; }
-    awk -v path="$1" '$2 == path { print $1; exit }' "${DEST_ROOT}$STATE_FILE"
+    [ -f "$STATE" ] || return 0
+    _h=
+    while read -r _h _p _rest || [ -n "$_h" ]; do
+        if [ "$_p" = "$1" ]; then
+            echo "$_h"
+            return 0
+        fi
+        _h=
+    done < "$STATE"
 }
 
-# record_shipped DEST_PATH HASH — rewrite the state file with the new
-# (path, hash) pairing.  Removes any prior entry for the same path.
+# record_shipped PATH HASH: replace the record for PATH
 record_shipped() {
-    _path=$1
-    _hash=$2
-    _state="${DEST_ROOT}$STATE_FILE"
-    _tmp="${_state}.tmp.$$"
-    if [ -f "$_state" ]; then
-        awk -v path="$_path" '$2 != path' "$_state" > "$_tmp"
-    else
-        : > "$_tmp"
-    fi
-    printf '%s  %s\n' "$_hash" "$_path" >> "$_tmp"
-    mv "$_tmp" "$_state"
+    _tmp=$STATE.tmp.$$
+    {
+        if [ -f "$STATE" ]; then
+            _h=
+            while read -r _h _p _rest || [ -n "$_h" ]; do
+                if [ -n "$_p" ] && [ "$_p" != "$1" ]; then
+                    echo "$_h  $_p"
+                fi
+                _h=
+            done < "$STATE"
+        fi
+        echo "$2  $1"
+    } > "$_tmp" && mv -f "$_tmp" "$STATE" && return 0
+    rm -f "$_tmp"
+    echo "jonerix-os-info: cannot update $STATE" >&2
+    return 1
 }
 
-# render TEMPLATE — write template content with ${VERSION_ID}
-# substituted, to stdout.  Pure shell (no sed -i, no envsubst) so we
-# don't depend on either tool's flavour.
+# render TEMPLATE: its text with every ${VERSION_ID} replaced; other
+# text, backslashes included, is copied as it is
 render() {
-    awk -v ver="$VERSION_ID" '{
-        gsub(/\$\{VERSION_ID\}/, ver)
-        print
-    }' "$1"
+    _l=
+    while IFS= read -r _l || [ -n "$_l" ]; do
+        _o=
+        while :; do
+            case $_l in
+                *'${VERSION_ID}'*)
+                    _o=$_o${_l%%'${VERSION_ID}'*}$VERSION_ID
+                    _l=${_l#*'${VERSION_ID}'} ;;
+                *) break ;;
+            esac
+        done
+        printf '%s\n' "$_o$_l"
+        _l=
+    done < "$1"
 }
 
-# install_file TEMPLATE DEST_REL_PATH MODE
-#
-# Render TEMPLATE with the current VERSION_ID and write it to
-# ${DEST_ROOT}/DEST_REL_PATH, but only if:
-#   - the destination does not exist, OR
-#   - the destination's current sha256 matches what we last shipped
-#     (i.e. nobody hand-edited it).
-# Otherwise leave the destination alone and log to stderr.  In all
-# success paths, record the resulting (path, hash) so the next regen
-# recognises it.
+# install_file TEMPLATE PATH: write the rendered TEMPLATE to
+# DEST_ROOT/PATH (mode 644) when PATH is missing or unchanged since the
+# last run; otherwise leave it alone
 install_file() {
-    _tmpl=$1
-    _dest_rel=$2
-    _mode=$3
-    _dest="${DEST_ROOT}$_dest_rel"
-    _tmp="${_dest}.jonerix-os-info.tmp.$$"
-
-    if [ ! -f "$_tmpl" ]; then
-        echo "jonerix-os-info: missing template $_tmpl" >&2
+    _dest=$DEST_ROOT$2
+    _tmp=$_dest.jonerix-os-info.tmp.$$
+    if [ ! -f "$1" ]; then
+        echo "jonerix-os-info: missing template $1" >&2
         return 1
     fi
-
-    # Render to a temp file so we know the would-be hash before we
-    # decide whether to overwrite.
-    mkdir -p "$(dirname "$_dest")"
-    render "$_tmpl" > "$_tmp"
-    chmod "$_mode" "$_tmp"
-    _new_hash=$(sha256_of "$_tmp")
-
-    if [ -e "$_dest" ] && [ ! -L "$_dest" ]; then
-        _cur_hash=$(sha256_of "$_dest")
-        if [ "$_cur_hash" = "$_new_hash" ]; then
-            # Already correct.  Update the state record so future
-            # regens recognise this file even if it predates state.
-            rm -f "$_tmp"
-            record_shipped "$_dest_rel" "$_new_hash"
-            return 0
-        fi
-        _shipped_hash=$(lookup_shipped "$_dest_rel")
-        if [ -n "$_shipped_hash" ] && [ "$_cur_hash" != "$_shipped_hash" ]; then
-            echo "jonerix-os-info: $_dest_rel is hand-edited, leaving alone" >&2
-            rm -f "$_tmp"
-            return 0
-        fi
-        if [ -z "$_shipped_hash" ] && [ "$_cur_hash" != "$_new_hash" ]; then
-            # No state record + existing file we didn't write.  Be
-            # conservative: don't clobber a file we don't recognise.
-            echo "jonerix-os-info: $_dest_rel exists and is not tracked, leaving alone" >&2
-            rm -f "$_tmp"
-            return 0
-        fi
-    elif [ -L "$_dest" ]; then
-        # Existing symlink at this path is unexpected for a regular
-        # file target — leave it alone.
-        echo "jonerix-os-info: $_dest_rel is a symlink, leaving alone" >&2
+    mkdir -p "${_dest%/*}" || return 1
+    if ! render "$1" > "$_tmp"; then
+        rm -f "$_tmp"
+        echo "jonerix-os-info: cannot write $_tmp" >&2
+        return 1
+    fi
+    chmod 644 "$_tmp"
+    _new=$(sha256_of "$_tmp")
+    if [ -L "$_dest" ]; then
+        echo "jonerix-os-info: $2 is a symlink, leaving it alone" >&2
         rm -f "$_tmp"
         return 0
     fi
-
-    mv "$_tmp" "$_dest"
-    chmod "$_mode" "$_dest"
-    record_shipped "$_dest_rel" "$_new_hash"
-}
-
-# ensure_symlink DEST_REL_PATH TARGET
-#
-# Manage /etc/system-release as a symlink to jonerix-release.  Same
-# leave-alone-if-hand-edited rule as install_file, but the "hash" is
-# the link target itself.
-ensure_symlink() {
-    _dest_rel=$1
-    _target=$2
-    _dest="${DEST_ROOT}$_dest_rel"
-    _marker="symlink:$_target"
-
-    if [ -L "$_dest" ]; then
-        _cur=$(readlink "$_dest")
-        if [ "$_cur" = "$_target" ]; then
-            record_shipped "$_dest_rel" "$_marker"
-            return 0
+    if [ -e "$_dest" ]; then
+        _cur=$(sha256_of "$_dest")
+        if [ "$_cur" = "$_new" ]; then
+            # already right; (re)record it so later runs know it
+            rm -f "$_tmp"
+            record_shipped "$2" "$_new"
+            return
         fi
-        _shipped=$(lookup_shipped "$_dest_rel")
-        if [ -n "$_shipped" ] && [ "$_shipped" != "symlink:$_cur" ]; then
-            echo "jonerix-os-info: $_dest_rel symlink target hand-edited, leaving alone" >&2
-            return 0
-        fi
-    elif [ -e "$_dest" ]; then
-        _shipped=$(lookup_shipped "$_dest_rel")
+        _shipped=$(lookup_shipped "$2")
         if [ -z "$_shipped" ]; then
-            echo "jonerix-os-info: $_dest_rel exists as a regular file, leaving alone" >&2
+            echo "jonerix-os-info: $2 exists and was not written by regen.sh, leaving it alone" >&2
+            rm -f "$_tmp"
+            return 0
+        fi
+        if [ "$_cur" != "$_shipped" ]; then
+            echo "jonerix-os-info: $2 is hand-edited, leaving it alone" >&2
+            rm -f "$_tmp"
             return 0
         fi
     fi
-
-    mkdir -p "$(dirname "$_dest")"
-    rm -f "$_dest"
-    ln -s "$_target" "$_dest"
-    record_shipped "$_dest_rel" "$_marker"
+    if ! mv -f "$_tmp" "$_dest"; then
+        rm -f "$_tmp"
+        echo "jonerix-os-info: cannot replace $_dest" >&2
+        return 1
+    fi
+    record_shipped "$2" "$_new"
 }
 
-install_file "$SHARE/lsb-release.tmpl"         /etc/lsb-release         644
-install_file "$SHARE/jonerix-release.tmpl"     /etc/jonerix-release     644
-install_file "$SHARE/system-release-cpe.tmpl"  /etc/system-release-cpe  644
-install_file "$SHARE/issue.tmpl"               /etc/issue               644
-install_file "$SHARE/issue.net.tmpl"           /etc/issue.net           644
-ensure_symlink                                 /etc/system-release      jonerix-release
+# ensure_symlink PATH TARGET: the same rule for a symlink; the record
+# holds "symlink:TARGET" instead of a hash
+ensure_symlink() {
+    _dest=$DEST_ROOT$1
+    if [ -L "$_dest" ]; then
+        _cur=$(readlink "$_dest")
+        if [ "$_cur" = "$2" ]; then
+            record_shipped "$1" "symlink:$2"
+            return
+        fi
+        _shipped=$(lookup_shipped "$1")
+        if [ "$_shipped" != "symlink:$_cur" ]; then
+            echo "jonerix-os-info: $1 points elsewhere ($_cur), leaving it alone" >&2
+            return 0
+        fi
+    elif [ -e "$_dest" ]; then
+        echo "jonerix-os-info: $1 exists and is not a symlink, leaving it alone" >&2
+        return 0
+    fi
+    mkdir -p "${_dest%/*}" || return 1
+    rm -f "$_dest"
+    if ! ln -s "$2" "$_dest"; then
+        echo "jonerix-os-info: cannot create $_dest" >&2
+        return 1
+    fi
+    record_shipped "$1" "symlink:$2"
+}
 
-exit 0
+install_file "$SHARE/lsb-release.tmpl"        /etc/lsb-release        || rc=1
+install_file "$SHARE/jonerix-release.tmpl"    /etc/jonerix-release    || rc=1
+install_file "$SHARE/system-release-cpe.tmpl" /etc/system-release-cpe || rc=1
+install_file "$SHARE/issue.tmpl"              /etc/issue              || rc=1
+install_file "$SHARE/issue.net.tmpl"          /etc/issue.net          || rc=1
+ensure_symlink /etc/system-release jonerix-release                    || rc=1
+if [ "$rc" -eq 0 ] && [ "$LAST" != "$VERSION_ID" ]; then
+    if printf '%s\n' "$VERSION_ID" > "$RELEASE.tmp.$$" && mv -f "$RELEASE.tmp.$$" "$RELEASE"; then
+        :
+    else
+        rm -f "$RELEASE.tmp.$$"
+        echo "jonerix-os-info: cannot update $RELEASE" >&2
+        rc=1
+    fi
+fi
+exit $rc

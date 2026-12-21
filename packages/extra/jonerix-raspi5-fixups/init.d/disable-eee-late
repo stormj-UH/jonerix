@@ -21,7 +21,7 @@
 # during which the PHY can renegotiate. Cheap, no link bounce when
 # EEE is already off.
 #
-# Part of jonerix - MIT License
+# Part of jonerix - 0BSD License
 
 description="Late-boot EEE-off retry for the BCM54213PE PHY"
 

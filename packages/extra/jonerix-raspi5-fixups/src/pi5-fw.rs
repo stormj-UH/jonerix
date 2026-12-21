@@ -264,7 +264,7 @@ fn cmd_bootloader_config() -> io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// `set` subcommand — persist EEPROM bootloader keys.
+// `set` subcommand — queue EEPROM bootloader keys for the next boot.
 //
 // The actual write path (TLV section parsing of the 2 MiB pieeprom
 // image, sha256 .sig generation, base-bin fetch from raspberrypi/
@@ -285,10 +285,10 @@ fn cmd_set(args: &[String]) -> io::Result<()> {
         eprintln!("Currently supported keys:");
         eprintln!("  boot_order HEX   EEPROM BOOT_ORDER (read right-to-left)");
         eprintln!("                   common values:");
-        eprintln!("                     f41   default — try SD, then USB");
-        eprintln!("                     f14   try USB, then SD");
-        eprintln!("                     f164  try USB, then NVMe, then SD");
-        eprintln!("                     f461  try NVMe, then USB, then SD");
+        eprintln!("                     f461  SD, then NVMe, then USB (image default)");
+        eprintln!("                     f41   SD, then USB");
+        eprintln!("                     f14   USB, then SD");
+        eprintln!("                     f164  USB, then NVMe, then SD");
         process::exit(2);
     }
 
@@ -305,11 +305,11 @@ fn cmd_set(args: &[String]) -> io::Result<()> {
                 process::exit(2);
             }
             // Hand off to pi5-netboot-config, which owns the .upd/.sig
-            // staging path the Pi 5 ROM bootloader uses to flash the
-            // EEPROM on next boot.  Any failure modes (no boot
-            // partition mounted, no base .bin in cache, sha256
-            // mismatch) are surfaced by that tool with its own
-            // diagnostics — don't paper over them here.
+            // staging path: the bootloader's self-update applies the
+            // pair at the next boot.  Any failure modes (no boot
+            // partition mounted, no base .bin, sha256 mismatch, image
+            // older than the running bootloader) are surfaced by that
+            // tool with its own diagnostics — don't paper over them here.
             let arg = format!("BOOT_ORDER=0x{}", value);
             let status = std::process::Command::new("/bin/pi5-netboot-config")
                 .arg("set")
@@ -323,14 +323,8 @@ fn cmd_set(args: &[String]) -> io::Result<()> {
                 process::exit(1);
             }
             println!();
-            println!("BOOT_ORDER staged for next reboot:");
-            println!("  new value: 0x{}", value);
-            println!();
-            println!("Reboot to apply.  The Pi 5 ROM bootloader will verify");
-            println!("the staged image's sha256, flash it into the SPI EEPROM,");
-            println!("and then continue booting per the new BOOT_ORDER.  If");
-            println!("the new image is rejected (sha256 mismatch, wrong board");
-            println!("revision, etc.) the existing EEPROM is left untouched.");
+            println!("BOOT_ORDER queued for the next boot: 0x{}", value);
+            println!("After the reboot, check with: pi5-netboot-config show");
             Ok(())
         }
         other => {
@@ -358,9 +352,9 @@ fn usage() {
     eprintln!("  clock_rates            ARM clock current/max");
     eprintln!("  bootloader_config      Bootloader and reboot configuration");
     eprintln!("  reboot_mode [MODE]     Get/set kernel reboot mode (cold/warm)");
-    eprintln!("  set KEY VALUE          Stage an EEPROM bootloader key for");
-    eprintln!("                         flash on next reboot (`set` alone lists");
-    eprintln!("                         supported KEYs).");
+    eprintln!("  set KEY VALUE          Queue a bootloader setting for the next");
+    eprintln!("                         boot via pi5-netboot-config (`set` alone");
+    eprintln!("                         lists supported KEYs).");
 }
 
 fn main() {

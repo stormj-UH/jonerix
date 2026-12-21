@@ -1,12 +1,14 @@
 [package]
 name = "btop"
-version = "1.4.5-r5"
+version = "1.4.8"
 license = "Apache-2.0"
 description = "Terminal resource monitor with CPU, memory, disk, network, and process views"
+# 1.4.8: crash fixes for musl (directory entries used after closedir,
+# 1.4.6), ARM CPUs (1.4.6) and data races in the collector thread (1.4.8).
 
 [source]
-url = "https://github.com/aristocratos/btop/archive/refs/tags/v1.4.5.tar.gz"
-sha256 = "0ffe03d3e26a3e9bbfd5375adf34934137757994f297d6b699a46edd43c3fc02"
+url = "https://github.com/aristocratos/btop/archive/refs/tags/v1.4.8.tar.gz"
+sha256 = "67e07c21b770a6d884c5e50ba1d2cfc90732ea57459367d8732ec7ecbeb3be5f"
 
 [build]
 system = "cmake"
@@ -25,14 +27,13 @@ system = "cmake"
 # in libc++. Manifests as occasional crashes on the Pi 5's HDMI tty1
 # (busier process churn than SSH). See proc-stream-race-patch.py.
 #
-# CMAKE_CXX_STANDARD=20 must be set at the command line (not just via
-# the target property the upstream CMakeLists sets later). btop's
-# CMakeLists.txt does a `check_include_file_cxx(ranges ...)` probe BEFORE
-# it applies its own CXX_STANDARD target property, and CMake's
-# try_compile uses the compiler default (clang 21 still defaults to
-# gnu++17). Without this override, the check fails with "The compiler
-# doesn't support <ranges>" even though libcxx definitely has it.
-configure = "python3 \"$RECIPE_DIR/cpuname-patch.py\" && python3 \"$RECIPE_DIR/proc-stream-race-patch.py\" && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_STANDARD=20 -DCMAKE_CXX_STANDARD_REQUIRED=ON -DCMAKE_INSTALL_PREFIX=/ -DCMAKE_INSTALL_LIBDIR=lib -DBTOP_GPU=OFF"
+# btop 1.4.6 and later need C++23 (std::ranges::to, std::expected) and
+# CMake 3.25. CMAKE_CXX_STANDARD=23 is also given on the command line so
+# the library feature probes in CMakeLists.txt run in C++23 mode whatever
+# the compiler default is (clang 21 defaults to gnu++17).
+# BUILD_TESTING=OFF: the test suite (CTest, on by default since 1.4.6)
+# would download googletest at configure time.
+configure = "python3 \"$RECIPE_DIR/cpuname-patch.py\" && python3 \"$RECIPE_DIR/proc-stream-race-patch.py\" && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_STANDARD=23 -DCMAKE_CXX_STANDARD_REQUIRED=ON -DCMAKE_INSTALL_PREFIX=/ -DCMAKE_INSTALL_LIBDIR=lib -DBTOP_GPU=OFF -DBUILD_TESTING=OFF"
 build = "samu -C build -j$(nproc)"
 install = """DESTDIR=$DESTDIR cmake --install build
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
@@ -41,4 +42,4 @@ find $DESTDIR/bin -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true
 
 [depends]
 runtime = ["musl", "libcxx"]
-build = ["clang", "cmake", "samurai"]
+build = ["clang", "cmake", "samurai", "libcxx", "python3"]

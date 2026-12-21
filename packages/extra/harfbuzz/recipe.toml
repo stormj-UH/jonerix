@@ -4,31 +4,48 @@
 # rejects copyleft licences.  See the comment under -Dgraphite=disabled
 # below for the consequences (Graphite-shaped fonts won't shape, but
 # OpenType — the 99.9% case — works).
+#
+# 15.2.0 fixes GHSA-p965-5rr7-9mhq (11.3.0), CVE-2026-22693 (12.3.0),
+# GHSA-q4gc-p4hh-3765 (14.0.0), GHSA-r62p-jr5f-3mjm (15.0.0) and the
+# malformed-font fixes of 15.0.0-15.2.0.  The package holds the same
+# three libraries as before: the raster, vector and GPU libraries that
+# 15.x adds by default are turned off.  The hb-* command-line tools
+# need glib, which jonerix does not have, so none is built.
 
 [package]
 name = "harfbuzz"
-version = "11.2.0"
+version = "15.2.0"
 license = "MIT"
-description = "OpenType text shaping engine (libharfbuzz, libharfbuzz-subset, hb-shape, hb-view, hb-subset)"
+description = "OpenType text shaping engine: libharfbuzz, libharfbuzz-subset and libharfbuzz-icu with headers (no command-line tools)"
 
 [source]
-url = "https://github.com/harfbuzz/harfbuzz/releases/download/11.2.0/harfbuzz-11.2.0.tar.xz"
-sha256 = "50f7d0a208367e606dbf6eecc5cfbecc01a47be6ee837ae7aff2787e24b09b45"
+# GitHub release asset; its sha256 matches the digest GitHub records
+# for the asset.
+url = "https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz"
+sha256 = "e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb"
 
 [build]
 # Meson + samurai, matching the rest of the typography stack.
+# --wrap-mode=nodownload: no subproject is ever fetched.
 #
 # Build matrix:
 #   freetype    enabled  — required by Tectonic + typst
 #   icu         enabled  — Unicode normalisation / line-break tables
+#   subset      enabled  — libharfbuzz-subset
+#   raster      disabled — libharfbuzz-raster (new in 15.x), not shipped
+#   vector      disabled — libharfbuzz-vector (new in 15.x), not shipped
+#   gpu         disabled — libharfbuzz-gpu (new in 15.x), not shipped
+#   png, zlib   disabled — only used by the raster/vector libraries
 #   cairo       disabled — no cairo in jonerix
 #   chafa       disabled — terminal preview, not needed
 #   glib        disabled — no glib in jonerix
 #   gobject     disabled — implied by glib disabled
 #   graphite    disabled — LGPL, rejected by jpkg's licence gate
+#   wasm        disabled — experimental shaper (the default)
 #   tests       disabled — keep build time down
 #   docs        disabled — no GTK-doc on jonerix
 #   introspection disabled — no gobject-introspection
+#   utilities   disabled — every hb-* tool needs glib
 system = "custom"
 configure = """
 set -e
@@ -43,18 +60,27 @@ meson setup build \
   --libdir=lib \
   --buildtype=release \
   --default-library=both \
+  --wrap-mode=nodownload \
   -Dfreetype=enabled \
   -Dicu=enabled \
+  -Dsubset=enabled \
+  -Draster=disabled \
+  -Dvector=disabled \
+  -Dgpu=disabled \
+  -Dgpu_demo=disabled \
+  -Dpng=disabled \
+  -Dzlib=disabled \
   -Dcairo=disabled \
   -Dchafa=disabled \
   -Dglib=disabled \
   -Dgobject=disabled \
   -Dgraphite=disabled \
   -Dgraphite2=disabled \
+  -Dwasm=disabled \
   -Dtests=disabled \
   -Ddocs=disabled \
   -Dintrospection=disabled \
-  -Dutilities=enabled
+  -Dutilities=disabled
 """
 build = "samu -C build"
 install = """set -e

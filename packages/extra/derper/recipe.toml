@@ -1,23 +1,57 @@
 [package]
+# 1.106.7 is built with Go 1.27.5 for the HTTP/2 server and TLS fixes in
+# the standard library (CVE-2026-78663, CVE-2026-78659, CVE-2026-97032,
+# CVE-2026-32283, CVE-2026-56862), vendors x/net 0.62.0 and x/text 0.44.0
+# (CVE-2026-39821, CVE-2026-46600, CVE-2026-56852), and has the DERP
+# server's frame-size, duplicate-client memory and keep-alive race fixes
+# made since 1.98.
 name = "derper"
-version = "1.96.5"
+version = "1.106.7"
 license = "BSD-3-Clause"
 description = "Tailscale DERP relay server"
 
 [source]
-url = "https://github.com/tailscale/tailscale/archive/refs/tags/v1.96.5.tar.gz"
-sha256 = "1f0a56b077b7ea8ad272d34273a23873bbc534a6f272731654a3522b7080f0b4"
+# Canonical: github.com/tailscale/tailscale v1.106.7 (commit d2641f8fb8,
+# tag archive sha256 2d94275c1370e6cf1e759fb292ba2b9907cf96de53094b9af19b12ae52abc38e).
+# This tar.xz holds that archive's tree plus the vendor/ directory
+# `go mod vendor` writes for it (go.mod and go.sum unchanged), so the
+# build needs no network.
+url = "https://github.com/stormj-UH/jonerix/releases/download/source-derper-v1.106.7/derper-1.106.7.tar.xz"
+sha256 = "5c4b4745bb85fb2f3a63fc2851e507fd7561c5635db80c2b4e108f5a2e669a66"
 
 [build]
 system = "custom"
-build = """set -e
-export GOCACHE=/tmp/go-cache
+build = """
+set -e
 export CGO_ENABLED=0
-go build -mod=vendor -trimpath -ldflags="-s -w" -o derper ./cmd/derper
+export GOTOOLCHAIN=local
+export GOFLAGS=-mod=vendor
+export GOPROXY=off
+export GOSUMDB=off
+
+# The Go standard library is linked in: refuse a toolchain older than the
+# one 1.2.5 rebuilds every Go package with.
+gover=$(go env GOVERSION)
+case "$gover" in
+    go1.27.[5-9]*|go1.27.[1-9][0-9]*|go1.2[89]*|go1.[3-9][0-9]*|go[2-9]*) ;;
+    *) echo "derper: needs go >= 1.27.5, found $gover" >&2; exit 1 ;;
+esac
+
+# The version stamps build_dist.sh would set; a build from a source
+# archive otherwise reports "1.106.7-ERR-BuildInfo".
+go build ${BUILD_JOBS:+-p $BUILD_JOBS} -mod=vendor -trimpath \
+  -ldflags "-s -w -X tailscale.com/version.longStamp=1.106.7-td2641f8fb -X tailscale.com/version.shortStamp=1.106.7 -X tailscale.com/version.gitCommitStamp=d2641f8fb86254fe12d145ff57e6846603ef0257" \
+  -o derper ./cmd/derper
+
+[ "$(./derper --version)" = 1.106.7-td2641f8fb ]
 """
-install = """install -Dm755 derper "$DESTDIR/bin/derper"
-llvm-strip --strip-all "$DESTDIR/bin/derper" 2>/dev/null || true"""
+install = """
+set -e
+install -Dm755 derper "$DESTDIR/bin/derper"
+llvm-strip --strip-all "$DESTDIR/bin/derper" 2>/dev/null || true
+"""
 
 [depends]
+# Static Go binary (CGO off): no shared libraries at run time.
 runtime = ["musl"]
 build = ["go"]

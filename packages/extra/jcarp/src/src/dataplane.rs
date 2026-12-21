@@ -1,8 +1,13 @@
 //! Linux ingress dataplane hooks for CARP load sharing.
 //!
 //! OpenBSD drops load-shared VIP traffic in the kernel with `carp_lsdrop()`.
-//! On jonerix we install equivalent nft/stormwall netdev ingress rules and
-//! refresh them whenever the local MASTER bitmask changes.
+//! The rules written here are meant to do the same through a netdev ingress
+//! chain, refreshed whenever the local MASTER bitmask changes.
+//!
+//! Not in use: `config.rs` refuses every balancing mode, so a daemon started
+//! from a configuration file never gets here. The rule has not been accepted
+//! by the firewall front end it is written for, and it has not been tested
+//! against traffic.
 
 use std::ffi::OsStr;
 use std::io;

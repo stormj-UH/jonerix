@@ -1,12 +1,21 @@
 [package]
 name = "libevent"
-version = "2.1.12-stable"
+version = "2.1.13-stable"
 license = "BSD-3-Clause"
 description = "Event notification library (prerequisite for tmux)"
 
+# 2.1.13-stable: security release. Fixes CVE-2026-63379, CVE-2026-63382,
+# CVE-2026-63385 and CVE-2026-63388 (evhttp), CVE-2026-63387 (evdns),
+# CVE-2026-63383 and CVE-2026-63384 (evtag/evrpc) and CVE-2026-63381
+# (evbuffer). The library name stays libevent-2.1.so.7, so tmux is not
+# rebuilt.
+#
+# Built with --disable-openssl: libevent_openssl is not built and nothing
+# here links libssl or libcrypto, so libressl is not a dependency.
+
 [source]
-url = "https://github.com/libevent/libevent/releases/download/release-2.1.12-stable/libevent-2.1.12-stable.tar.gz"
-sha256 = "92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb"
+url = "https://github.com/libevent/libevent/releases/download/release-2.1.13-stable/libevent-2.1.13-stable.tar.gz"
+sha256 = "f7e9383b8c0baa81b687e5b5eecc01beefaf1b19b64151d95ed61647fe7a315c"
 
 [build]
 system = "custom"
@@ -39,5 +48,5 @@ rm -rf $DESTDIR/share/man $DESTDIR/share/doc $DESTDIR/lib/pkgconfig
 """
 
 [depends]
-runtime = ["musl", "libressl"]
-build = ["clang", "make", "exproxide", "jonerix-headers", "libressl"]
+runtime = ["musl"]
+build = ["clang", "make", "exproxide", "jonerix-headers"]

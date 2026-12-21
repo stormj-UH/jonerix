@@ -1,10 +1,21 @@
 [package]
 name = "jcarp"
-version = "0.1.0-r1"
+version = "0.1.1"
 license = "BSD-2-Clause"
-description = "Rust OpenBSD-CARP-compatible failover daemon for jonerix"
+description = "CARP failover daemon in Rust: OpenBSD's advertisement format and election rules, one virtual host per daemon, no load balancing"
 
-# No [source] - local-only Rust port under $RECIPE_DIR/src.
+# No [source] - local-only Rust port under $RECIPE_DIR/src, a copy of the
+# jcarp repository at v0.1.1.
+#
+# 0.1.1: nodes hear each other over IPv4 (the interface joins 224.0.0.18;
+# 0.1.0 never did, so two nodes both became MASTER); the counter field is
+# OpenBSD's constant random cookie, not a clock value that had to rise; a
+# MASTER that is preempted keeps its macvlan/ipvlan child link; a link set
+# administratively down suppresses the node instead of ending the daemon;
+# the balancing modes are refused, since stormwall does not accept the
+# rule they need; the placeholder passphrase is refused, quoted or in any
+# letter case; link_mode=ipvlan-l2 keeps the interface MAC (0.1.0 tried to
+# set the virtual MAC there and exited with EOPNOTSUPP on becoming MASTER).
 
 [build]
 system = "custom"
@@ -32,12 +43,18 @@ llvm-strip --strip-all "$DESTDIR/bin/jcarp" 2>/dev/null || true
 EOF
 """
 
+# jcarp.conf holds the passphrase: it is created for root alone, and one
+# left world-readable by 0.1.0 is closed on upgrade.
 [hooks]
 post_install = """if [ ! -e /etc/jcarp/jcarp.conf ] && [ -f /etc/jcarp/jcarp.conf.default ]; then
-    install -Dm644 /etc/jcarp/jcarp.conf.default /etc/jcarp/jcarp.conf
+    install -Dm600 /etc/jcarp/jcarp.conf.default /etc/jcarp/jcarp.conf
+fi
+if [ -f /etc/jcarp/jcarp.conf ]; then
+    chmod 600 /etc/jcarp/jcarp.conf
 fi
 exit 0"""
 
+# stormwall is no longer needed: nothing runs nft now that balancing is refused.
 [depends]
-runtime = ["musl", "openrc", "stormwall"]
+runtime = ["musl", "openrc"]
 build = ["rust", "mksh"]

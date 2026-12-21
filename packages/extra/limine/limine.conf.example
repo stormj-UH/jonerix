@@ -1,7 +1,7 @@
 # Limine bootloader configuration for jonerix
-# Place this file on the EFI System Partition at:
-#   /boot/limine/limine.conf   (for UEFI: ESP:/boot/limine/limine.conf)
-#   /boot/limine/limine.conf   (for BIOS: on the root or boot partition)
+# Copy /share/limine/BOOTAA64.EFI to /EFI/BOOT/BOOTAA64.EFI on the EFI
+# System Partition and place this file on the same partition at:
+#   /boot/limine/limine.conf
 #
 # Full configuration reference:
 #   https://github.com/limine-bootloader/limine/blob/trunk/CONFIG.md
@@ -15,8 +15,7 @@ default_entry: 1
     protocol: linux
 
     # Path to the kernel image on the boot partition.
-    # boot() refers to the partition Limine was loaded from (the ESP or the
-    # partition containing limine-bios.sys for BIOS installs).
+    # boot() refers to the partition Limine was loaded from (the ESP).
     path: boot():/vmlinuz
 
     # Kernel command line.

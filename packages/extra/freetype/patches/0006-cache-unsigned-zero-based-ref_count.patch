@@ -1,0 +1,57 @@
+From c4a3c188e82bc5b457390a87630ac782316421a1 Mon Sep 17 00:00:00 2001
+From: Alexei Podtelezhnikov <apodtele@gmail.com>
+Date: Tue, 3 Nov 2026 18:07:31 -0500
+Subject: [PATCH] [cache] Use unsigned zero-based ref_count.
+
+* src/cache/ftccache.h (FTC_NodeRec): Change type of ref_count.
+* src/cache/ftcmanag.c (FTC_Manager_Compress, FTC_Manager_FlushN,
+FTC_Node_Unref): Updated for unsigned ref_count.
+
+Upstream commit: https://gitlab.freedesktop.org/freetype/freetype/-/commit/c4a3c188e82bc5b457390a87630ac782316421a1
+jonerix: not in a FreeType release yet (2.15.0 is the newest).
+Prerequisite of patch 0009 (cache node reference counts become
+unsigned).
+
+diff --git a/src/cache/ftccache.h b/src/cache/ftccache.h
+index 55ecf5e70..12cdbdf7c 100644
+--- a/src/cache/ftccache.h
++++ b/src/cache/ftccache.h
+@@ -61,7 +61,7 @@ FT_BEGIN_HEADER
+     FTC_Node        link;         /* used for hashing                    */
+     FT_Offset       hash;         /* used for hashing too                */
+     FT_UShort       cache_index;  /* index of cache the node belongs to  */
+-    FT_Short        ref_count;    /* reference count for this node       */
++    FT_UShort       ref_count;    /* reference count for this node       */
+ 
+   } FTC_NodeRec;
+ 
+diff --git a/src/cache/ftcmanag.c b/src/cache/ftcmanag.c
+index 4c1d85ab1..c7ca1b166 100644
+--- a/src/cache/ftcmanag.c
++++ b/src/cache/ftcmanag.c
+@@ -544,7 +544,7 @@
+       node = prev;
+       prev = FTC_NODE_PREV( node );
+ 
+-      if ( node->ref_count <= 0 )
++      if ( node->ref_count == 0 )
+         ftc_node_destroy( node, manager );
+ 
+     } while ( node != first && manager->cur_weight > manager->max_weight );
+@@ -626,7 +626,7 @@
+       prev = FTC_NODE_PREV( node );
+ 
+       /* don't touch locked nodes */
+-      if ( node->ref_count <= 0 )
++      if ( node->ref_count == 0 )
+       {
+         ftc_node_destroy( node, manager );
+         result++;
+@@ -668,6 +668,7 @@
+                   FTC_Manager  manager )
+   {
+     if ( node                                    &&
++         node->ref_count > 0                     &&
+          manager                                 &&
+          node->cache_index < manager->num_caches )
+       node->ref_count--;

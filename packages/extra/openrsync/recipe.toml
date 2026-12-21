@@ -1,8 +1,17 @@
 [package]
 name = "openrsync"
-version = "0.5.0-git20250127"
+version = "0.5.0-git20250127-r1"
 license = "ISC"
-description = "BSD-licensed clean-room implementation of rsync (drop-in replacement, protocol 27 compatible)"
+description = "BSD-licensed clean-room implementation of rsync (protocol 27; common options such as -a, -r, -v, -n, --delete, --exclude and -e; -z is accepted but ignored; no --partial, --progress or --checksum)"
+# r1: patches/0001 fixes CVE-2025-67901 (a peer's block set with length 0
+# made the receiver read past its mapping and crash) and the downloader's
+# other unchecked block accesses. patches/0002 rolls the fast hash over
+# signed bytes: on aarch64 the sender stopped matching blocks after the
+# first change and resent most of the file. Local patches: upstream has no
+# fix for either. The description no longer says "drop-in replacement": this
+# snapshot ignores -z and lacks --partial, --progress/-P, --checksum,
+# --hard-links and --stats, which upstream master gained with the Apple
+# merge.
 
 [source]
 # Tagged release VERSION_0_5_0 predates the oconfigure-based Linux/musl
@@ -30,4 +39,4 @@ find $DESTDIR/bin -type f -exec llvm-strip --strip-all {} \\; 2>/dev/null || tru
 
 [depends]
 runtime = ["musl"]
-build = ["clang", "libllvm"]
+build = ["clang", "libllvm", "make"]

@@ -5,35 +5,51 @@
 
 [package]
 name = "wlroots"
-version = "0.20.0-r1"
-# 0.20.0-r1: add the libudev-zero and libdisplay-info runtime deps
-# libwlroots actually links, and rebuild from main (the 0.20.0 on
-# tormenta is an unsigned local build).
+version = "0.20.3"
+# 0.20.3: fixes for client-triggerable crashes and over-reads in code
+# cage uses (virtual-keyboard keymap length 73107562, stale buffer after
+# a failed import 9873a891, output-management assert 0866c182, gles2
+# row alignment, drag-and-drop and DRM lease fixes; no CVE applies:
+# CVE-2026-121604 is in Xwayland, which is not built).  patches/0001-0004
+# backport master fixes not on the 0.20 branch: xdg_popup ancestor cycle
+# (c2d20149), reposition of an uninitialized popup (9a5df72b), NULL drag
+# source on touch up (0f48a9e4), keymap fd leak (4ce0bb2b, one hunk).
 license = "MIT"
-description = "Modular Wayland compositor library — DRM/KMS, libinput, EGL/Vulkan, xdg-shell, layer-shell, scene graph"
+description = "Modular Wayland compositor library — DRM/KMS, libinput, headless and nested-Wayland backends, GLES2 (EGL) and pixman renderers, xdg-shell, layer-shell, scene graph (no Vulkan, no Xwayland)"
 
 [source]
-url = "https://gitlab.freedesktop.org/wlroots/wlroots/-/releases/0.20.0/downloads/wlroots-0.20.0.tar.gz"
-sha256 = "33f52414e1b280839aeb70786f0ae2c9f54e27ad4873108d86270a2f89c4934b"
+url = "https://gitlab.freedesktop.org/wlroots/wlroots/-/releases/0.20.3/downloads/wlroots-0.20.3.tar.gz"
+sha256 = "461111b1642392c274d09b661147ed53e71e557c096ff63c9ff1ee1831b9fb62"
 
 [build]
 system = "custom"
 configure = """
 set -e
+# Refuse to build without the four patches in patches/.
+nopatch() { echo "wlroots: patches/$1 is not applied" >&2; exit 1; }
+grep -qF 'has_popup_ancestor(parent, surface)' types/xdg_shell/wlr_xdg_popup.c ||
+    nopatch 0001-xdg-shell-popup-own-ancestor.patch
+grep -qF 'if (!popup->base->initialized) {' types/xdg_shell/wlr_xdg_popup.c ||
+    nopatch 0002-xdg-shell-defer-reposition-uninitialized-popup.patch
+if grep -q '^[[:space:]]} else if (drag->source->impl->dnd_finish) {$' types/data_device/wlr_drag.c; then
+    nopatch 0003-drag-null-source-touch-up.patch
+fi
+[ "$(grep -c 'close(fd);' types/wlr_virtual_keyboard_v1.c)" -ge 3 ] ||
+    nopatch 0004-virtual-keyboard-close-keymap-fd-inert.patch
 # Same meson cc.has_type workaround.
 export CFLAGS="-Os -pipe -fstack-protector-strong -fPIE -D_FORTIFY_SOURCE=2"
 export LDFLAGS="-Wl,-z,relro,-z,now -pie --rtlib=compiler-rt --unwindlib=libunwind -fuse-ld=lld"
 
 # Backends:
-#   drm     — KMS/DRM direct rendering (Pi 5 native, headless Linux).
+#   drm     — KMS/DRM direct rendering (Pi 5 native).
 #   libinput — input events.
-#   wayland — nested compositor (run inside another Wayland session, useful
-#             for WSLg where the host is Weston).
+#   wayland, headless — always built by wlroots (nested compositor inside
+#             another Wayland session, e.g. WSLg; output-less testing).
 #   x11     — DISABLED (no X11 in jonerix).
 #   session — seatd-backed seat management.
 #
-# Renderers: gles2 + vulkan + pixman (CPU fallback).
-# Allocators: gbm (DRM) + shm.
+# Renderers: gles2, plus pixman (CPU fallback, always built); no vulkan.
+# Allocators: gbm (DRM) + shm (always built).
 # xwayland disabled (no Xwayland in jonerix).
 CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib STRIP=llvm-strip \
 meson setup build \
@@ -62,4 +78,8 @@ find "$DESTDIR/lib" -name 'libwlroots*.so*' -type f -exec llvm-strip --strip-unn
 # libwlroots links libdisplay-info (EDID parsing) and libudev.so.1
 # (libudev-zero) directly, on top of the EGL/GLES/GBM libraries from mesa.
 runtime = ["musl", "wayland", "wayland-protocols", "libxkbcommon", "libdrm", "libinput", "libudev-zero", "libdisplay-info", "pixman", "mesa", "seatd", "libcxx"]
-build = ["clang", "meson", "samurai", "pkgconf", "wayland", "wayland-protocols", "libxkbcommon", "libdrm", "libinput", "libudev-zero", "libevdev", "pixman", "mesa", "seatd", "libcxx", "jonerix-headers", "hwdata-stub", "libdisplay-info"]
+# Build order matters: mesa, pixman and seatd come from the repository,
+# and installing mesa also installs the repository's wayland, libdrm,
+# libudev-zero and libxkbcommon.  Listing them first lets the packages
+# after them replace those with the versions this release builds.
+build = ["clang", "meson", "samurai", "pkgconf", "mesa", "pixman", "seatd", "wayland", "wayland-protocols", "libxkbcommon", "libdrm", "libinput", "libudev-zero", "libevdev", "libcxx", "jonerix-headers", "hwdata-stub", "libdisplay-info"]

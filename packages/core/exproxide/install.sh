@@ -19,13 +19,13 @@
 #
 # Or with options:
 #
-#   sh install.sh --prefix /opt/exproxide --version 0.1.1-r0 --arch x86_64 --no-prompt
+#   sh install.sh --prefix /opt/exproxide --version 0.1.2 --arch x86_64 --no-prompt
 #
 # Strictly POSIX. Validated with: dash -n, mksh -n, shellcheck -s sh.
 
 set -eu
 
-DEFAULT_VERSION='0.1.1-r0'
+DEFAULT_VERSION='0.1.2'
 DEFAULT_PREFIX='/usr/local'
 RELEASE_BASE='https://github.com/stormj-UH/jonerix/releases/download/packages'
 
@@ -319,12 +319,16 @@ ETC_STAGED_DEFAULT=0
 info "installing bin/exproxide -> $PREFIX/bin/exproxide"
 install_file "$PAYLOAD_DIR/bin/exproxide" "$PREFIX/bin/exproxide"
 
-# 2. LICENSE -- always, if present.
-if [ -f "$PAYLOAD_DIR/LICENSE" ]; then
-    info "installing LICENSE -> $PREFIX/share/licenses/exproxide/LICENSE"
-    install_file "$PAYLOAD_DIR/LICENSE" "$PREFIX/share/licenses/exproxide/LICENSE"
-    INSTALLED_LICENSE=1
-fi
+# 2. LICENSE -- always, if present (share/licenses/exproxide/LICENSE in
+#    jonerix packages from 0.1.2 on; older payloads kept it at the top).
+for license_src in "$PAYLOAD_DIR/share/licenses/exproxide/LICENSE" "$PAYLOAD_DIR/LICENSE"; do
+    if [ -f "$license_src" ]; then
+        info "installing LICENSE -> $PREFIX/share/licenses/exproxide/LICENSE"
+        install_file "$license_src" "$PREFIX/share/licenses/exproxide/LICENSE"
+        INSTALLED_LICENSE=1
+        break
+    fi
+done
 
 # 3. Man pages -- always, if present.
 if [ -d "$PAYLOAD_DIR/share/man" ]; then

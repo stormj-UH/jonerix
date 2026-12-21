@@ -40,13 +40,15 @@
 #       that footgun.
 #
 #   WLR_RENDERER_ALLOW_SOFTWARE=1
-#       Permit the Pixman software renderer.  V3D acceleration is
-#       not yet fully verified on jonerix (the v3d driver loads but
-#       end-to-end EGL/GBM is still in bring-up); a hardware-only
-#       wlroots would refuse to start with "no usable EGL device".
-#       Pixman is ~10x slower but always works and renders cage's
-#       single-client output fine for terminal / dashboard kiosks.
-#       Drop this flag once V3D is verified end-to-end.
+#       Let wlroots' GLES2 renderer run on a software EGL device
+#       (Mesa llvmpipe).  V3D acceleration is not yet fully verified
+#       on jonerix (the v3d driver loads but end-to-end EGL/GBM is
+#       still in bring-up); without this flag wlroots refuses a
+#       software EGL device ("Software rendering detected").  It does
+#       not select the Pixman renderer: wlroots falls back to Pixman
+#       by itself only when the DRM device has no render node, and
+#       WLR_RENDERER=pixman forces it.  Drop this flag once V3D is
+#       verified end-to-end.
 #
 # Anything passed to this wrapper is forwarded verbatim to cage,
 # so the standard cage usage (`cage [-d] [-s] -- CMD [ARGS …]`) is

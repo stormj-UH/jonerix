@@ -1,8 +1,12 @@
 [package]
 name = "openrc"
-version = "0.54-r9"
+version = "0.54-r10"
 license = "BSD-2-Clause"
 description = "Dependency-based init system for Unix-like systems"
+
+# r10: patches/0003 backports upstream 8bc9158ad5 (0.63): libeinfo's
+# _eindent wrote one byte past its stack buffer when EINFO_INDENT was 40 or
+# more. No CVE; the variable comes from the caller's environment.
 
 # r8:
 #   - /etc/init.d/sysctl starts with #!/bin/openrc-run again. Since r5

@@ -7,79 +7,172 @@
 # brcmfmac-cyw on Pi 5 — silently fails with -ENOENT and the driver
 # aborts attach with "brcmf_attach failed".
 #
-# Point /proc/sys/kernel/modprobe at this script (via pi5-wifi init.d)
-# and kernel auto-loading works: we look up the module in
-# /lib/modules/$(uname -r)/modules.dep, xz-decompress the .ko.xz file,
-# and insmod it (recursively for dependencies).
+# init.d/pi5-wifi registers this script in /proc/sys/kernel/modprobe when
+# toybox has no modprobe applet. The kernel then runs it as root with a
+# name an unprivileged user can choose (a socket family, a crypto
+# algorithm, a filesystem type ...), so the name is treated as hostile:
 #
-# Usage mirrors kmod: `modprobe-shim [flags] <modname>`. Flags are
-# accepted and ignored. A dash in the module name is treated the same as
-# an underscore (standard modprobe convention).
-set -e
-KVER=$(uname -r)
-DEPFILE=/lib/modules/$KVER/modules.dep
-KDIR=/lib/modules/$KVER
+#   - only names made of ASCII letters, digits, '_' and '-' are accepted
+#     (at most 64 characters, not starting with '-'); anything else is
+#     refused with exit status 1. Aliases that contain other characters
+#     (crypto-cbc(aes), platform:foo ...)
+#     are therefore not resolved here;
+#   - the name is only ever compared as a fixed string;
+#   - the module is decompressed into a fresh directory under /run that
+#     only root can enter (mktemp -d: mode 0700, random name) and removed
+#     again afterwards. Nothing is written to /tmp.
+#
+# Lookup: /lib/modules/$(uname -r)/modules.alias (exact pattern matches
+# only, no wildcards), then modules.dep; dependencies are loaded first,
+# recursively. A dash in a module name equals an underscore. Module
+# parameters are not supported and are ignored.
+#
+# Usage: modprobe-shim [flags] [--] MODULE     (flags are ignored)
+# Exit:  0 loaded or already loaded; 1 refused, not found or load failed
+#
+# Part of jonerix-raspi5-fixups — 0BSD License
+set -u
 
-# Discard leading flags (e.g. `-q`, `--`).
-while [ "${1#-}" != "$1" ]; do shift; done
-mod=$1
-[ -z "$mod" ] && exit 0
-# Normalise: kernel canonicalises `-` → `_` in module names.
-modu=$(echo "$mod" | tr '-' '_')
+# Test hook: a directory that stands in for / (modules, /proc/modules, /run).
+root=${MODPROBE_SHIM_ROOT:-}
 
-# Already loaded? /proc/modules uses the underscore form.
-if grep -q "^${modu} " /proc/modules 2>/dev/null; then
-    exit 0
+mod=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --) shift; mod=${1:-}; break ;;
+        -*) shift ;;
+        *)  mod=$1; break ;;
+    esac
+done
+[ -n "$mod" ] || exit 0
+
+valid_name() {
+    case $1 in
+        ''|-*|*[!A-Za-z0-9_-]*) return 1 ;;
+    esac
+    [ ${#1} -le 64 ]
+}
+if ! valid_name "$mod"; then
+    echo "modprobe-shim: refused: module names may only contain A-Z a-z 0-9 _ -" >&2
+    exit 1
 fi
 
-# Alias resolution. The kernel's request_module() often passes a
-# subsystem alias rather than the literal module name. Examples:
-#     "nft-expr-numgen"     -> nft_numgen          (nftables expr)
-#     "nft-set-rbtree"      -> nft_set_rbtree      (nftables set type)
-#     "sch_hfsc"            -> sch_hfsc            (tc qdisc — already real)
-#     "nfnetlink-subsys-12" -> nf_tables           (nfnetlink subsystem)
-# modules.alias has lines of the form `alias <pattern> <real-module>`.
-# Resolve the first exact match and rewrite $mod / $modu so the rest
-# of the script proceeds as if the caller had named the real module.
-# Falls through with no change if no alias hits — many drivers are
-# requested by their literal name.
-ALIASFILE=/lib/modules/$KVER/modules.alias
-if [ -f "$ALIASFILE" ]; then
-    real=$(awk -v want="$mod" -v wantu="$modu" '
-        $1 == "alias" && ($2 == want || $2 == wantu) { print $3; exit }
-    ' "$ALIASFILE")
-    if [ -n "$real" ]; then
-        mod=$real
-        modu=$(echo "$mod" | tr '-' '_')
-        # Re-check loaded state after alias resolution — the real
-        # module may already be loaded under its canonical name.
-        grep -q "^${modu} " /proc/modules 2>/dev/null && exit 0
+# Dependency recursion guard (modules.dep has no cycles; a damaged one might).
+depth=${MODPROBE_SHIM_DEPTH:-0}
+case $depth in ''|*[!0-9]*) depth=0 ;; esac
+[ "$depth" -le 16 ] || exit 1
+MODPROBE_SHIM_DEPTH=$((depth + 1))
+export MODPROBE_SHIM_DEPTH
+
+kver=$(uname -r) || exit 1
+kdir=$root/lib/modules/$kver
+depfile=$kdir/modules.dep
+aliasfile=$kdir/modules.alias
+
+# The kernel's own name for a module uses underscores. Result in $u.
+under() {
+    u=$1
+    while :; do
+        case $u in
+            *-*) u=${u%%-*}_${u#*-} ;;
+            *)   break ;;
+        esac
+    done
+}
+
+loaded() {
+    [ -r "$root/proc/modules" ] || return 1
+    while read -r l_name l_rest; do
+        [ "$l_name" = "$1" ] && return 0
+    done < "$root/proc/modules"
+    return 1
+}
+
+under "$mod"; modu=$u
+loaded "$modu" && exit 0
+
+# Alias resolution. request_module() often passes a subsystem alias
+# ("nft-expr-numgen", "nfnetlink-subsys-12") rather than a module name.
+# modules.alias lines read `alias <pattern> <module>`; take the first
+# line whose pattern is exactly the requested name. grep -F only narrows
+# the file; the comparison itself is done field by field below.
+real=
+if [ -f "$aliasfile" ]; then
+    real=$(grep -F -e "alias $mod " -e "alias $modu " "$aliasfile" 2>/dev/null |
+        while read -r a_kw a_pat a_mod a_rest; do
+            [ "$a_kw" = alias ] || continue
+            if [ "$a_pat" = "$mod" ] || [ "$a_pat" = "$modu" ]; then
+                printf '%s\n' "$a_mod"
+                break
+            fi
+        done)
+fi
+if [ -n "$real" ]; then
+    valid_name "$real" || exit 1
+    mod=$real
+    under "$mod"; modu=$u
+    # The real module may already be loaded under its own name.
+    loaded "$modu" && exit 0
+fi
+
+# Find the module in modules.dep: `<path>/<name>.ko[.xz]: <dependency paths>`.
+# The file may spell the name with dashes or with underscores.
+[ -r "$depfile" ] || exit 1
+self=
+deps=
+while IFS= read -r line || [ -n "$line" ]; do
+    path=${line%%:*}
+    base=${path##*/}
+    case $base in
+        *.ko.xz) name=${base%.ko.xz} ;;
+        *.ko)    name=${base%.ko} ;;
+        *)       continue ;;
+    esac
+    under "$name"
+    if [ "$u" = "$modu" ]; then
+        self=$path
+        deps=${line#*:}
+        break
     fi
-fi
+done < "$depfile"
+[ -n "$self" ] || exit 1
+case $self in
+    /*|*..*) exit 1 ;;      # modules.dep paths are relative to $kdir
+esac
+[ -f "$kdir/$self" ] || exit 1
 
-# Find the .ko.xz entry. modules.dep uses paths ending in
-# /<name>.ko.xz — try both dash and underscore variants of the name.
-line=$(grep -E "/(${mod}|${modu})\.ko\.xz:" "$DEPFILE" | head -1) || exit 1
-self=$(echo "$line" | cut -d: -f1)
-deps=$(echo "$line" | cut -d: -f2)
-
-# Load dependencies first, RECURSIVELY. depmod emits modules.dep with
-# deps listed in "this-module-depends-on" order, NOT in load order.
-# For example, 8021q's line is "8021q: garp stp llc" — but garp
-# itself depends on stp+llc, so just insmod'ing them left-to-right
-# would try garp before its own deps and the kernel would spit
-# "Unknown symbol garp_*/stp_*/llc_*" on every boot.
-#
-# Recursing through $0 lets each dep walk its own sub-deps first,
-# so the load order on a fresh boot of `modprobe 8021q` ends up
-# as llc → stp → garp → 8021q.
+# Load dependencies first, RECURSIVELY. depmod lists what a module
+# depends on, not a load order: 8021q's line is "8021q: garp stp llc",
+# but garp itself needs stp and llc. Recursing lets each dependency
+# load its own dependencies first (llc, stp, garp, then 8021q).
 for d in $deps; do
-    dname=$(basename "$d" .ko.xz)
-    dnameu=$(echo "$dname" | tr '-' '_')
-    grep -q "^${dnameu} " /proc/modules 2>/dev/null && continue
-    "$0" "$dname" 2>/dev/null || true
+    dname=${d##*/}
+    dname=${dname%.xz}
+    dname=${dname%.ko}
+    under "$dname"
+    loaded "$u" && continue
+    "$0" -- "$dname" 2>/dev/null || true
 done
 
-# Load the target module.
-xz -dc "$KDIR/$self" > "/tmp/$mod.ko"
-exec insmod "/tmp/$mod.ko"
+case $self in
+    *.ko) exec insmod "$kdir/$self" ;;
+esac
+
+# Decompress where only root can reach: a private directory under /run.
+umask 077
+dir=$(mktemp -d "$root/run/modprobe-shim.XXXXXXXX") || {
+    echo "modprobe-shim: cannot create a private directory under /run" >&2
+    exit 1
+}
+trap 'rm -rf "$dir"' EXIT
+trap 'rm -rf "$dir"; trap - EXIT; exit 1' HUP INT TERM
+ko=$dir/$modu.ko
+if ! xz -dc "$kdir/$self" > "$ko"; then
+    echo "modprobe-shim: cannot decompress $self" >&2
+    exit 1
+fi
+insmod "$ko"
+rc=$?
+rm -rf "$dir"
+trap - EXIT
+exit $rc

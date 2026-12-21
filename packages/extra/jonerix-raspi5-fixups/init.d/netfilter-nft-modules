@@ -8,7 +8,7 @@
 # producing boot-time Unknown symbol noise. This service uses plain
 # modprobe in dependency order.
 #
-# Part of jonerix-raspi5-fixups - MIT License
+# Part of jonerix-raspi5-fixups - 0BSD License
 
 description="Load nftables dependency modules before tailscaled"
 

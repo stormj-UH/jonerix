@@ -1,27 +1,50 @@
 #!/usr/bin/env python3
-"""pi5-wake-on-power — ensure Pi 5 auto-powers-on after power loss.
+"""pi5-wake-on-power — show, and queue a change of, what a Raspberry
+Pi 5 does on poweroff and when power comes back.
 
-Reads/writes the bootloader EEPROM config via the VideoCore mailbox
-(/dev/vcio).  If the config is empty (defaults), the Pi 5 already
-powers on automatically (WAKE_ON_GPIO=1 is the default).
+The bootloader settings that decide this (Raspberry Pi documentation):
 
-If you need to explicitly set the values (e.g. someone changed them),
-this tool can write a config section into the EEPROM via the mailbox
-SET_BOOTLOADER_CONFIG tag, and also stage an EEPROM update image on
-/boot for the bootloader to apply on next reboot.
+  POWER_OFF_ON_HALT=0   (default) poweroff leaves the board in a
+                        low-power halt
+  POWER_OFF_ON_HALT=1   poweroff switches the PMIC outputs off (standby);
+                        the power button boots the board
+  WAIT_FOR_POWER_BUTTON=1 together with POWER_OFF_ON_HALT=1
+                        after the supply was removed the board waits for
+                        the power button instead of booting
+
+So a Pi 5 boots by itself when power returns unless both are 1.
+WAKE_ON_GPIO has no effect on a Pi 5.
+
+The running configuration is read through the VideoCore mailbox
+(/dev/vcio). It is never written that way: on Pi 5 firmware the mailbox
+"set" call reports success and changes nothing. `enable` and `disable`
+change one setting through pi5-netboot-config, which queues a
+bootloader update on the boot partition; it takes effect at the next
+boot if the bootloader accepts it. See `pi5-netboot-config --help` for
+what that tool checks.
+
+What they start from: when an update is queued already (by
+pi5-netboot-config enable or set, pi5-fw set, or an earlier run), they
+change that update, so the settings it queues are kept; only when
+nothing is queued do they start from the running configuration. Whether
+there is anything to do is judged on that same configuration.
 
 Usage:
-    pi5-wake-on-power              show current config
-    pi5-wake-on-power enable       write WAKE_ON_GPIO=1, POWER_OFF_ON_HALT=0
-    pi5-wake-on-power disable      write POWER_OFF_ON_HALT=1 (stay off after halt)
+    pi5-wake-on-power              show the running configuration, a
+                                   queued update, and what they mean
+    pi5-wake-on-power enable       queue POWER_OFF_ON_HALT=0
+    pi5-wake-on-power disable      queue POWER_OFF_ON_HALT=1
 
 Requires root for /dev/vcio access.
+Part of jonerix-raspi5-fixups — 0BSD License.
 """
 
 import fcntl
 import os
 import struct
+import subprocess
 import sys
+import tempfile
 
 # ── VideoCore mailbox ────────────────────────────────────────────────
 
@@ -29,8 +52,10 @@ VCIO_PATH = "/dev/vcio"
 IOCTL_MBOX = 0xC008_6400  # _IOWR(100, 0, char*)
 
 TAG_GET_CONFIG = 0x0003_0084
-TAG_SET_CONFIG = 0x0003_8084
 TAG_END = 0
+
+# The tool that queues bootloader updates.
+NETBOOT_CMD = ["/bin/pi5-netboot-config"]
 
 VAL_SIZE = 4096  # max config payload
 
@@ -64,8 +89,11 @@ def mbox_call(tag: int, data: bytes = b"") -> tuple[int, bytes]:
 # ── Config parsing ───────────────────────────────────────────────────
 
 def read_config() -> str:
-    """Read the bootloader config from EEPROM via mailbox."""
-    code, raw = mbox_call(TAG_GET_CONFIG)
+    """Read the running bootloader config via mailbox."""
+    try:
+        code, raw = mbox_call(TAG_GET_CONFIG)
+    except OSError as e:
+        die(f"cannot query the firmware through {VCIO_PATH}: {e}")
     if code != 0x8000_0000:
         die(f"mailbox error: 0x{code:08x}")
     # First 4 bytes are the config length
@@ -77,15 +105,6 @@ def read_config() -> str:
     return raw[4 : 4 + cfg_len].decode("ascii", errors="replace")
 
 
-def write_config(text: str) -> None:
-    """Write a config string to the EEPROM via mailbox."""
-    encoded = text.encode("ascii")
-    payload = struct.pack("<I", len(encoded)) + encoded
-    code, _ = mbox_call(TAG_SET_CONFIG, payload)
-    if code != 0x8000_0000:
-        die(f"mailbox SET error: 0x{code:08x}")
-
-
 def parse_config(text: str) -> dict[str, str]:
     """Parse KEY=VALUE lines from config text."""
     kv: dict[str, str] = {}
@@ -95,31 +114,6 @@ def parse_config(text: str) -> dict[str, str]:
             key, _, val = line.partition("=")
             kv[key.strip()] = val.strip()
     return kv
-
-
-def set_key(text: str, key: str, value: str) -> str:
-    """Set a key in the config text. Replace if exists, append if not."""
-    target = f"{key}={value}"
-    lines = text.splitlines() if text else []
-    found = False
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith(key) and stripped[len(key) :].lstrip().startswith("="):
-            lines[i] = target
-            found = True
-            break
-    if not found:
-        # Add under [all] section if present, else prepend
-        section_idx = None
-        for i, line in enumerate(lines):
-            if line.strip() == "[all]":
-                section_idx = i
-                break
-        if section_idx is not None:
-            lines.insert(section_idx + 1, target)
-        else:
-            lines = ["[all]", target] + lines
-    return "\n".join(lines) + "\n"
 
 
 # ── Main ─────────────────────────────────────────────────────────────
@@ -134,66 +128,163 @@ def check_root() -> None:
         die("must be root (need /dev/vcio access)")
 
 
+def verdict(kv: dict[str, str]) -> tuple[str, str, bool]:
+    """(POWER_OFF_ON_HALT, WAIT_FOR_POWER_BUTTON, boots by itself)."""
+    poh = kv.get("POWER_OFF_ON_HALT", "0")
+    wait = kv.get("WAIT_FOR_POWER_BUTTON", "0")
+    return poh, wait, not (poh == "1" and wait == "1")
+
+
+# Exit status of `pi5-netboot-config queued`
+QUEUED_OK, QUEUED_NONE, QUEUED_UNUSABLE = 0, 3, 4
+
+
+def read_queued(strict: bool = True) -> str | None:
+    """The bootconf.txt of the update queued on the boot partition, or
+    None when nothing usable is queued (an unusable file is replaced by
+    the next update pi5-netboot-config queues). When the boot partition
+    cannot be read: exit with an error, or with strict=False print why
+    and return None."""
+    cmd = list(NETBOOT_CMD) + ["queued"]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, errors="replace")
+    except OSError as e:
+        if strict:
+            die(f"cannot run {cmd[0]}: {e}")
+        print(f"queued update: cannot be read ({cmd[0]}: {e})")
+        return None
+    if r.returncode == QUEUED_OK:
+        return r.stdout
+    if r.returncode == QUEUED_NONE:
+        return None
+    detail = r.stderr.strip()
+    if r.returncode == QUEUED_UNUSABLE:
+        print(f"note: the queued update is not a usable image ({detail}); "
+              "pi5-netboot-config replaces it with the next change it queues")
+        return None
+    msg = (f"cannot read the queued update ({cmd[0]} queued exited with status "
+           f"{r.returncode}{': ' + detail if detail else ''})")
+    if strict:
+        die(msg)
+    print(f"queued update: {msg}")
+    return None
+
+
+def describe(kv: dict[str, str]) -> bool:
+    poh, wait, auto = verdict(kv)
+    print(f"  POWER_OFF_ON_HALT     = {poh}  "
+          + ("(poweroff: PMIC standby, outputs off)" if poh == "1"
+             else "(poweroff: low-power halt)"))
+    print(f"  WAIT_FOR_POWER_BUTTON = {wait}")
+    return auto
+
+
 def show() -> None:
     config_text = read_config()
     if not config_text:
-        print("EEPROM bootloader config: <empty — all factory defaults>")
-        print()
-        print("  WAKE_ON_GPIO     = 1  (default — auto-power-on: YES)")
-        print("  POWER_OFF_ON_HALT = 0  (default — stays restartable: YES)")
-        print()
-        print("auto-power-on after power loss: OK (defaults are correct)")
-        return
-
-    print("EEPROM bootloader config:")
-    print(config_text)
-    print()
-    kv = parse_config(config_text)
-    wake = kv.get("WAKE_ON_GPIO", "1")
-    poh = kv.get("POWER_OFF_ON_HALT", "0")
-    print(f"  WAKE_ON_GPIO      = {wake}  {'(OK)' if wake == '1' else '(NEEDS FIX)'}")
-    print(f"  POWER_OFF_ON_HALT = {poh}  {'(OK)' if poh == '0' else '(NEEDS FIX)'}")
-    if wake == "1" and poh == "0":
-        print("\nauto-power-on after power loss: OK")
+        print("bootloader config (via mailbox): <empty — bootloader defaults>")
     else:
-        print("\nauto-power-on: NEEDS FIX — run: sudo pi5-wake-on-power enable")
+        print("bootloader config (via mailbox):")
+        print(config_text)
+    print()
+    auto = describe(parse_config(config_text))
+    if auto:
+        print("\nboots by itself when power returns: yes")
+    else:
+        print("\nboots by itself when power returns: NO, it waits for the power "
+              "button — to change: sudo pi5-wake-on-power enable")
+    queued = read_queued(strict=False)
+    if queued is not None:
+        print("\nqueued update for the next boot (details: pi5-netboot-config show):")
+        auto = describe(parse_config(queued))
+        print("boots by itself when power returns once it is applied: "
+              + ("yes" if auto else "NO"))
+
+
+def starting_point() -> tuple[str, bool, str]:
+    """(configuration, queued?, where): the update already queued if
+    there is one, else the running configuration."""
+    running = read_config()
+    queued = read_queued()
+    if queued is not None:
+        return queued, True, "in the update already queued"
+    return running, False, "in the running configuration, and no update is queued"
+
+
+def queue(config_text: str | None, key: str, value: str) -> None:
+    """Have pi5-netboot-config queue one setting changed. config_text is
+    the running configuration when nothing is queued: it is passed with
+    --config. With None (an update is queued) or an empty running
+    configuration no --config is passed, and pi5-netboot-config starts
+    from the queued update or the image defaults."""
+    cmd = list(NETBOOT_CMD)
+    tmpdir = None
+    try:
+        if config_text is not None and config_text.strip():
+            tmpdir = tempfile.mkdtemp(prefix="pi5-wake-")
+            path = os.path.join(tmpdir, "bootconf.txt")
+            with open(path, "w") as f:
+                f.write(config_text if config_text.endswith("\n") else config_text + "\n")
+            cmd += ["--config", path]
+        cmd += ["set", f"{key}={value}"]
+        sys.stdout.flush()
+        try:
+            rc = subprocess.run(cmd).returncode
+        except OSError as e:
+            die(f"cannot run {cmd[0]}: {e}")
+    finally:
+        if tmpdir is not None:
+            try:
+                os.unlink(os.path.join(tmpdir, "bootconf.txt"))
+            except OSError:
+                pass
+            try:
+                os.rmdir(tmpdir)
+            except OSError:
+                pass
+    if rc != 0:
+        die(f"nothing was queued ({cmd[0]} exited with status {rc})")
 
 
 def enable() -> None:
-    config_text = read_config()
-    kv = parse_config(config_text)
-
-    wake = kv.get("WAKE_ON_GPIO", "1")
-    poh = kv.get("POWER_OFF_ON_HALT", "0")
-
-    if wake == "1" and poh == "0":
-        print("already configured for auto-power-on, nothing to do")
+    config_text, queued, where = starting_point()
+    poh, _wait, _auto = verdict(parse_config(config_text))
+    if poh == "0":
+        print(f"POWER_OFF_ON_HALT is 0 already {where} (the board boots by "
+              "itself when power returns); nothing to do")
         return
-
-    new = config_text
-    if wake != "1":
-        new = set_key(new, "WAKE_ON_GPIO", "1")
-        print("setting WAKE_ON_GPIO=1")
-    if poh != "0":
-        new = set_key(new, "POWER_OFF_ON_HALT", "0")
-        print("setting POWER_OFF_ON_HALT=0")
-
-    write_config(new)
-    print("config written via mailbox")
-    print("note: change takes effect after reboot")
+    print("queueing POWER_OFF_ON_HALT=0"
+          + (" in the update already queued" if queued else ""))
+    queue(None if queued else config_text, "POWER_OFF_ON_HALT", "0")
 
 
 def disable() -> None:
-    config_text = read_config()
-    new = set_key(config_text, "POWER_OFF_ON_HALT", "1")
-    print("setting POWER_OFF_ON_HALT=1")
-    write_config(new)
-    print("config written — system will stay off after halt/poweroff")
+    config_text, queued, where = starting_point()
+    poh, wait, _auto = verdict(parse_config(config_text))
+    if poh == "1":
+        print(f"POWER_OFF_ON_HALT is 1 already {where}; nothing to do")
+        return
+    print("queueing POWER_OFF_ON_HALT=1"
+          + (" in the update already queued" if queued else "")
+          + " (poweroff will switch the PMIC outputs off)")
+    queue(None if queued else config_text, "POWER_OFF_ON_HALT", "1")
+    if wait == "1":
+        print("note: WAIT_FOR_POWER_BUTTON=1 is set: with this change the board "
+              "will wait for the power button after a power loss")
+    else:
+        print("note: the board still boots by itself when power returns "
+              "(WAIT_FOR_POWER_BUTTON is not 1)")
 
 
 def main() -> None:
-    check_root()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "show"
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    if len(sys.argv) > 2:
+        die("one command only: show, enable or disable")
+    check_root()
     match cmd:
         case "show" | "status":
             show()
@@ -201,8 +292,6 @@ def main() -> None:
             enable()
         case "disable":
             disable()
-        case "-h" | "--help" | "help":
-            print(__doc__)
         case _:
             die(f"unknown command: {cmd}")
 

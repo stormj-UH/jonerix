@@ -12,10 +12,12 @@ behavior beyond unit tests while keeping dependencies explicit.
    - destination multicast `224.0.0.18`,
    - daemon runtime smoke can be run with `manage_vip=false`, `announce=false`,
      and `mac=interface` when the host should not mutate addresses or MACs.
-3. OpenBSD interoperability VM lab runbook for macOS arm64 host `m4ni`,
-   including failover and `balancing ip` checks.
-4. Reproducible load-filter checks through the normal unit test suite; generated
-   stormwall/nft rules are asserted without requiring root in CI.
+3. Two-node failover in network namespaces (`failover-test.sh`): election,
+   takeover, preemption, clean stop, a wrong passphrase, macvlan and ipvlan
+   child links, unicast peers, IPv6 and a link that goes down.
+4. OpenBSD interoperability VM lab runbook for macOS arm64 host `m4ni`.
+   Its `balancing ip` part was run against jcarp 0.1.0; later versions
+   refuse the balancing modes.
 
 ## Files
 
@@ -25,6 +27,8 @@ behavior beyond unit tests while keeping dependencies explicit.
   root-only packet capture/smoke test.
 - `daemon-smoke.sh`:
   root-only runtime loop smoke test with VIP/MAC mutation disabled.
+- `failover-test.sh`:
+  root-only two-node test on a veth pair, in namespaces of its own.
 - `jcarp-send-loop.sh`:
   repeated `send-once` sender for OpenBSD interop and failover tests.
 - `openbsd-interop-lab-m4ni.md`:
@@ -49,10 +53,11 @@ Additional for packet smoke:
 - `tcpdump`
 - `awk`, `mktemp`, `id`, `sleep`, `kill`
 
-Additional for load-balancing runtime checks:
+Additional for the failover test:
 
-- jonerix `nft`/stormwall
-- `CAP_NET_ADMIN` or root privileges
+- root privileges
+- `unshare`, and an `ip` that creates veth pairs, macvlan and ipvlan links
+  (iproute2)
 
 Additional for the `m4ni` VM probe:
 

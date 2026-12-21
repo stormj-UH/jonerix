@@ -1,0 +1,107 @@
+From 853964fcdbfd3b043c6561a3bf434ac4fe402c9f Mon Sep 17 00:00:00 2001
+From: IMZGforever <1269245-IMZGforever@users.noreply.gitlab.freedesktop.org>
+Date: Sun, 29 Nov 2026 23:08:50 -0600
+Subject: [PATCH] [cache] Do not wrap node reference counts.
+
+* src/cache/ftcbasic.c (FTC_ImageCache_Lookup,
+FTC_ImageCache_LookupScaler, FTC_SBitCache_Lookup,
+FTC_SBitCache_LookupScaler): Return an error and leave the count
+unchanged when `anode` is requested and the count is already
+`FT_USHORT_MAX`.
+* src/cache/ftcsbits.c (ftc_snode_compare): Lock the node only if it is
+not referenced yet.
+
+Otherwise the count wraps to zero, and the cache can free a node that is
+still referenced.
+
+Fixes #1418.
+
+Upstream commit: https://gitlab.freedesktop.org/freetype/freetype/-/commit/853964fcdbfd3b043c6561a3bf434ac4fe402c9f
+jonerix: not in a FreeType release yet (2.15.0 is the newest). Issue
+#1418: a wrapped cache node reference count let the cache free a node
+still in use (use-after-free).
+
+diff --git a/src/cache/ftcbasic.c b/src/cache/ftcbasic.c
+index 81c5ded47..8faf11a3e 100644
+--- a/src/cache/ftcbasic.c
++++ b/src/cache/ftcbasic.c
+@@ -331,6 +331,10 @@
+ #endif
+     if ( !error )
+     {
++      /* do not let the reference count wrap around */
++      if ( anode && node->ref_count == FT_USHORT_MAX )
++        return FT_THROW( Too_Many_References );
++
+       *aglyph = FTC_INODE( node )->glyph;
+ 
+       if ( anode )
+@@ -395,6 +399,10 @@
+                            error );
+     if ( !error )
+     {
++      /* do not let the reference count wrap around */
++      if ( anode && node->ref_count == FT_USHORT_MAX )
++        return FT_THROW( Too_Many_References );
++
+       *aglyph = FTC_INODE( node )->glyph;
+ 
+       if ( anode )
+@@ -513,6 +521,13 @@
+     if ( error )
+       goto Exit;
+ 
++    /* do not let the reference count wrap around */
++    if ( anode && node->ref_count == FT_USHORT_MAX )
++    {
++      error = FT_THROW( Too_Many_References );
++      goto Exit;
++    }
++
+     *ansbit = FTC_SNODE( node )->sbits +
+               ( gindex - FTC_GNODE( node )->gindex );
+ 
+@@ -581,6 +596,13 @@
+     if ( error )
+       goto Exit;
+ 
++    /* do not let the reference count wrap around */
++    if ( anode && node->ref_count == FT_USHORT_MAX )
++    {
++      error = FT_THROW( Too_Many_References );
++      goto Exit;
++    }
++
+     *ansbit = FTC_SNODE( node )->sbits +
+               ( gindex - FTC_GNODE( node )->gindex );
+ 
+diff --git a/src/cache/ftcsbits.c b/src/cache/ftcsbits.c
+index 7f6a9b1b4..fe57eebb3 100644
+--- a/src/cache/ftcsbits.c
++++ b/src/cache/ftcsbits.c
+@@ -387,10 +387,13 @@
+       {
+         FT_ULong  size;
+         FT_Error  error;
++        FT_Bool   unlocked = FT_BOOL( !ftcsnode->ref_count );
+ 
+ 
+-        ftcsnode->ref_count++;  /* lock node to prevent flushing */
+-                                /* in retry loop                 */
++        /* a referenced node is already locked */
++        if ( unlocked )
++          ftcsnode->ref_count++;  /* lock node to prevent flushing */
++                                  /* in retry loop                 */
+ 
+         FTC_CACHE_TRYLOOP( cache )
+         {
+@@ -398,7 +401,8 @@
+         }
+         FTC_CACHE_TRYLOOP_END( list_changed )
+ 
+-        ftcsnode->ref_count--;  /* unlock the node */
++        if ( unlocked )
++          ftcsnode->ref_count--;  /* unlock the node */
+ 
+         if ( error )
+           result = 0;

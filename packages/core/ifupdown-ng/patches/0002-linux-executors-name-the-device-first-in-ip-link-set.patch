@@ -1,0 +1,130 @@
+From: jonerix
+Subject: [PATCH] linux executors: name the device first in "ip link set"
+
+Write "ip link set dev IFACE up|down|alias|master ..." instead of
+"ip link set up dev IFACE", "ip link set master BOND MEMBER" and
+"ip link set IFACE master VRF". Both orders are valid iproute2 syntax,
+but jonerix's /bin/ip (jonerix-netutils 0.2.0) takes the word after
+"set" as the device: "ip link set up dev dummy0" fails with "Link not
+found", so ifup left every interface administratively down and ifdown
+stopped at the link executor. The atf tests follow the new order.
+
+Local jonerix patch, not an upstream commit (upstream 0.13.0 still uses
+the old order).
+
+diff -ruN a/executor-scripts/linux/bond b/executor-scripts/linux/bond
+--- a/executor-scripts/linux/bond
++++ b/executor-scripts/linux/bond
+@@ -41,9 +41,9 @@
+ 		# Add members to bundle
+ 		for member_iface in ${IF_BOND_MEMBERS}; do
+ 			# Work around the current execution order
+-			${MOCK} ip link set "${member_iface}" down
+-			${MOCK} ip link set master "${IFACE}" "${member_iface}"
+-			${MOCK} ip link set "${member_iface}" up
++			${MOCK} ip link set dev "${member_iface}" down
++			${MOCK} ip link set dev "${member_iface}" master "${IFACE}"
++			${MOCK} ip link set dev "${member_iface}" up
+ 		done
+ 		;;
+ 
+diff -ruN a/executor-scripts/linux/link b/executor-scripts/linux/link
+--- a/executor-scripts/linux/link
++++ b/executor-scripts/linux/link
+@@ -85,11 +85,11 @@
+ 	[ -n "$IF_MTU" ] && IF_LINK_OPTIONS="$IF_LINK_OPTIONS mtu $IF_MTU"
+ 	[ -n "$IF_HWADDRESS" ] && IF_LINK_OPTIONS="$IF_LINK_OPTIONS address $IF_HWADDRESS"
+ 
+-	${MOCK} ip link set up dev "${IFACE}" ${IF_LINK_OPTIONS}
++	${MOCK} ip link set dev "${IFACE}" up ${IF_LINK_OPTIONS}
+ 
+ 	# Set alias is configured
+ 	if [ "${IF_ALIAS}" ]; then
+-		${MOCK} ip link set alias "${IF_ALIAS}" dev "${IFACE}"
++		${MOCK} ip link set dev "${IFACE}" alias "${IF_ALIAS}"
+ 	fi
+ 	;;
+ down)
+@@ -98,7 +98,7 @@
+ 		exit 0
+ 	fi
+ 
+-	${MOCK} ip link set down dev "${IFACE}"
++	${MOCK} ip link set dev "${IFACE}" down
+ 	;;
+ destroy)
+ 	if [ "${IF_LINK_TYPE}" = "dummy" ] || [ "${IF_LINK_TYPE}" = "veth" ] || is_vlan; then
+diff -ruN a/executor-scripts/linux/vrf b/executor-scripts/linux/vrf
+--- a/executor-scripts/linux/vrf
++++ b/executor-scripts/linux/vrf
+@@ -6,7 +6,7 @@
+ }
+ 
+ handle_member() {
+-	${MOCK} /bin/ip link set $IFACE master $IF_VRF_MEMBER
++	${MOCK} /bin/ip link set dev $IFACE master $IF_VRF_MEMBER
+ }
+ 
+ [ -n "$VERBOSE" ] && set -x
+diff -ruN a/tests/linux/bond_test b/tests/linux/bond_test
+--- a/tests/linux/bond_test
++++ b/tests/linux/bond_test
+@@ -11,10 +11,10 @@
+ 	export IFACE=bond0 PHASE=create MOCK=echo IF_BOND_MODE=802.3ad IF_BOND_MEMBERS="eth0 eth1"
+ 	atf_check -s exit:0 \
+ 		-o match:'ip link add bond0 type bond mode 802.3ad' \
+-		-o match:'ip link set eth0 down' \
+-		-o match:'ip link set master bond0 eth0' \
+-		-o match:'ip link set eth0 up' \
+-		-o match:'ip link set master bond0 eth1' \
++		-o match:'ip link set dev eth0 down' \
++		-o match:'ip link set dev eth0 master bond0' \
++		-o match:'ip link set dev eth0 up' \
++		-o match:'ip link set dev eth1 master bond0' \
+ 		${EXECUTOR}
+ }
+ 
+diff -ruN a/tests/linux/link_test b/tests/linux/link_test
+--- a/tests/linux/link_test
++++ b/tests/linux/link_test
+@@ -18,25 +18,25 @@
+ 
+ up_body() {
+ 	export IFACE=lo PHASE=up MOCK=echo
+-	atf_check -s exit:0 -o match:'ip link set up dev lo' \
++	atf_check -s exit:0 -o match:'ip link set dev lo up' \
+ 		${EXECUTOR}
+ }
+ 
+ down_body() {
+ 	export IFACE=lo PHASE=down MOCK=echo
+-	atf_check -s exit:0 -o match:'ip link set down dev lo' \
++	atf_check -s exit:0 -o match:'ip link set dev lo down' \
+ 		${EXECUTOR}
+ }
+ 
+ mtu_body() {
+ 	export IFACE=eth0 PHASE=up MOCK=echo IF_MTU=1492
+-	atf_check -s exit:0 -o match:'ip link set up dev eth0 mtu 1492' \
++	atf_check -s exit:0 -o match:'ip link set dev eth0 up mtu 1492' \
+ 		${EXECUTOR}
+ }
+ 
+ hwaddress_body() {
+ 	export IFACE=eth0 PHASE=up MOCK=echo IF_HWADDRESS=12:34:56:78:90:ab
+-	atf_check -s exit:0 -o match:'ip link set up dev eth0 address 12:34:56:78:90:ab' \
++	atf_check -s exit:0 -o match:'ip link set dev eth0 up address 12:34:56:78:90:ab' \
+ 		${EXECUTOR}
+ }
+ 
+diff -ruN a/tests/linux/vrf_test b/tests/linux/vrf_test
+--- a/tests/linux/vrf_test
++++ b/tests/linux/vrf_test
+@@ -29,6 +29,6 @@
+ member_bringup_body() {
+ 	export MOCK=echo IFACE=eth0 PHASE=pre-up IF_VRF_MEMBER=vrf-red IF_VRF_TABLE=
+ 	atf_check -s exit:0 \
+-		-o match:'ip link set eth0 master vrf-red' \
++		-o match:'ip link set dev eth0 master vrf-red' \
+ 		${EXECUTOR}
+ }

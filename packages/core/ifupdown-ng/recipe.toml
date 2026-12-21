@@ -1,8 +1,15 @@
 [package]
 name = "ifupdown-ng"
-version = "0.12.1-r3"
+version = "0.12.1-r4"
 license = "ISC"
 description = "Next-generation network interface configuration tool"
+# r4: patches/0001 points the dhcp, wifi, vrf and bridge executors at /bin
+# (jonerix has no /sbin): "inet dhcp" stanzas used to fail with "could not
+# find a supported DHCP implementation". patches/0002 writes "ip link set
+# dev IFACE up|down|..." because jonerix-netutils' ip rejects "ip link set
+# up dev IFACE": ifup left links down and ifdown failed. 0.13.0 is not
+# taken: it needs libmnl, which is LGPL. jonerix-netutils is a runtime
+# dependency: it provides the /bin/ip (and /bin/brctl) every executor calls.
 
 [source]
 url = "https://github.com/ifupdown-ng/ifupdown-ng/archive/refs/tags/ifupdown-ng-0.12.1.tar.gz"
@@ -23,8 +30,12 @@ for link in $DESTDIR/bin/*; do
     case "$target" in /sbin/*) ln -sf "$(basename "$target")" "$link" ;; esac
 done
 find $DESTDIR/bin -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true
-find $DESTDIR/lib -name "*.so*" -type f -exec llvm-strip --strip-unneeded {} \; 2>/dev/null || true"""
+find $DESTDIR/lib -name "*.so*" -type f -exec llvm-strip --strip-unneeded {} \; 2>/dev/null || true
+if grep -n '/sbin/' "$DESTDIR"/libexec/ifupdown-ng/*; then
+    echo "ifupdown-ng: an executor still calls a program under /sbin" >&2
+    exit 1
+fi"""
 
 [depends]
-runtime = ["musl"]
+runtime = ["musl", "jonerix-netutils"]
 build = ["clang", "make", "jonerix-headers"]

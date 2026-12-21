@@ -1,0 +1,74 @@
+From 737949a86da80e7cb625e703f0abbad8bc99af9a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Dominik=20R=C3=B6ttsches?= <drott@chromium.org>
+Date: Fri, 18 Dec 2026 14:46:45 +0200
+Subject: [PATCH] [pcf] Guard integer properties.
+
+Fixes #1498.
+
+* src/pcf/pcfread.c (pcf_load_font): Check `!isString` for
+`POINT_SIZE`, `AVERAGE_WIDTH`, `PIXEL_SIZE`, `RESOLUTION_X`,
+and `RESOLUTION_Y` to avoid reading strings.
+
+Upstream commit: https://gitlab.freedesktop.org/freetype/freetype/-/commit/737949a86da80e7cb625e703f0abbad8bc99af9a
+jonerix: not in a FreeType release yet (2.15.0 is the newest). Issue
+#1498: pcf_load_font read string properties as integers.
+
+diff --git a/src/pcf/pcfread.c b/src/pcf/pcfread.c
+index 49d517163..e5734f00a 100644
+--- a/src/pcf/pcfread.c
++++ b/src/pcf/pcfread.c
+@@ -1497,7 +1497,8 @@ THE SOFTWARE.
+           point_size_prop    = pcf_find_property( face, "POINT_SIZE" );
+           average_width_prop = pcf_find_property( face, "AVERAGE_WIDTH" );
+ 
+-          if ( point_size_prop && average_width_prop )
++          if ( point_size_prop    && !point_size_prop->isString    &&
++               average_width_prop && !average_width_prop->isString )
+           {
+             if ( average_width_prop->value.l >= point_size_prop->value.l )
+             {
+@@ -1574,7 +1575,7 @@ THE SOFTWARE.
+                                               face->accel.fontDescent ) );
+ 
+         prop = pcf_find_property( face, "AVERAGE_WIDTH" );
+-        if ( prop )
++        if ( prop && !prop->isString )
+         {
+ #ifdef FT_DEBUG_LEVEL_TRACE
+           if ( prop->value.l < 0 )
+@@ -1596,7 +1597,7 @@ THE SOFTWARE.
+         }
+ 
+         prop = pcf_find_property( face, "POINT_SIZE" );
+-        if ( prop )
++        if ( prop && !prop->isString )
+         {
+ #ifdef FT_DEBUG_LEVEL_TRACE
+           if ( prop->value.l < 0 )
+@@ -1616,7 +1617,7 @@ THE SOFTWARE.
+         }
+ 
+         prop = pcf_find_property( face, "PIXEL_SIZE" );
+-        if ( prop )
++        if ( prop && !prop->isString )
+         {
+ #ifdef FT_DEBUG_LEVEL_TRACE
+           if ( prop->value.l < 0 )
+@@ -1633,7 +1634,7 @@ THE SOFTWARE.
+         }
+ 
+         prop = pcf_find_property( face, "RESOLUTION_X" );
+-        if ( prop )
++        if ( prop && !prop->isString )
+         {
+ #ifdef FT_DEBUG_LEVEL_TRACE
+           if ( prop->value.l < 0 )
+@@ -1650,7 +1651,7 @@ THE SOFTWARE.
+         }
+ 
+         prop = pcf_find_property( face, "RESOLUTION_Y" );
+-        if ( prop )
++        if ( prop && !prop->isString )
+         {
+ #ifdef FT_DEBUG_LEVEL_TRACE
+           if ( prop->value.l < 0 )

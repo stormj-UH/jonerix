@@ -11,15 +11,17 @@
 
 [package]
 name = "cage"
-version = "0.3.0-r1"
-# 0.3.0-r1: ship /bin/jonerix-cage-session (the 0.3.0 on tormenta is an
-# unsigned local build without it).
+version = "0.3.1"
+# 0.3.1: windows that request fullscreen at start-up now work, the
+# version string is right for tarball builds, and DEFAULT_XCURSOR is no
+# longer used as a theme name; no security fix (the wlroots fixes reach
+# cage through libwlroots-0.20.so).  Rebuilt against wayland 1.26.0.
 license = "MIT"
 description = "Minimal Wayland kiosk compositor — runs a single fullscreen client. Permissive top-to-bottom (no cairo / pango / LGPL deps)"
 
 [source]
-url = "https://github.com/cage-kiosk/cage/releases/download/v0.3.0/cage-0.3.0.tar.gz"
-sha256 = "cd2510f83bef3e08e660d99492ca7761b218ecb53ee01cdbbeee3d6aabc7734e"
+url = "https://github.com/cage-kiosk/cage/releases/download/v0.3.1/cage-0.3.1.tar.gz"
+sha256 = "edafc173b6f56a3e1564933e272a54aaa9fe158d330e6a415d57b44ab880fe2b"
 
 [build]
 system = "custom"
@@ -43,7 +45,8 @@ find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || t
 
 # /bin/jonerix-cage-session — POSIX-sh launcher wrapper that sets
 # XDG_RUNTIME_DIR, WLR_BACKENDS=drm,libinput and
-# WLR_RENDERER_ALLOW_SOFTWARE=1 before exec'ing cage.  See the
+# WLR_RENDERER_ALLOW_SOFTWARE=1 (GLES2 on a software EGL device) before
+# exec'ing cage.  See the
 # script header for the rationale behind each environment knob.
 # Lives in this package (rather than its own micro-package) because
 # the wrapper is small, references cage by absolute path, and any
@@ -60,4 +63,5 @@ install -Dm755 "$RECIPE_DIR/bin/jonerix-cage-session" \
 # doesn't directly link them.  See `pkgconf --print-requires-private
 # wlroots-0.20` for the full chain.
 runtime = ["musl", "wlroots", "wayland", "wayland-protocols", "libxkbcommon", "libinput", "pixman", "mesa", "libdrm", "libudev-zero", "seatd", "hwdata-stub", "libdisplay-info"]
-build = ["clang", "meson", "samurai", "pkgconf", "wlroots", "wayland", "wayland-protocols", "libxkbcommon", "libinput", "pixman", "mesa", "libdrm", "libudev-zero", "seatd", "hwdata-stub", "libdisplay-info", "jonerix-headers"]
+# mesa, pixman and seatd come first (see wlroots/recipe.toml).
+build = ["clang", "meson", "samurai", "pkgconf", "mesa", "pixman", "seatd", "wlroots", "wayland", "wayland-protocols", "libxkbcommon", "libinput", "libdrm", "libudev-zero", "hwdata-stub", "libdisplay-info", "jonerix-headers"]

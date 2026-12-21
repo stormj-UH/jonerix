@@ -1,25 +1,54 @@
 [package]
 name = "cni-plugins"
-version = "1.9.1"
+version = "1.10.0"
 license = "Apache-2.0"
-description = "CNI network plugins for container networking"
+description = "CNI network plugins for container networking: the 18 Linux plugins (bridge, ptp, macvlan, ipvlan, vlan, host-device, tap, dummy, loopback, host-local, static, dhcp, portmap, firewall, tuning, bandwidth, sbr, vrf) in /opt/cni/bin"
 
 [source]
-url = "https://github.com/containernetworking/plugins/archive/refs/tags/v1.9.1.tar.gz"
-sha256 = "34bd82d47e981940751619c9cc44c095bb90bfcaf8d71865cbb822c37690a764"
+# Canonical: github.com/containernetworking/plugins v1.10.0 (tag archive,
+# sha256 15a36f0a88e90704126d2d523a9704c4cab2439a4a19c9ac23961b31c2a311c6).
+# Upstream stopped shipping vendor/ with 1.10.0.  This tarball is that
+# archive plus the vendor/ directory `go mod vendor` writes for it (go.mod
+# and go.sum unchanged), so the build needs no network.
+url = "https://github.com/stormj-UH/jonerix/releases/download/source-cni-plugins-v1.10.0/cni-plugins-1.10.0.tar.gz"
+sha256 = "6e37f9cd89ba6184f3b655f317502089658f64ae0189aa0d34521ac0ec5717dc"
 
 [build]
 system = "custom"
-build = """mkdir -p $DESTDIR/opt/cni/bin
+build = """set -e
+export CGO_ENABLED=0
+export GOTOOLCHAIN=local
+export GOPROXY=off
+
+# The Go standard library is linked in: refuse a toolchain older than the
+# one 1.2.5 rebuilds every Go package with.
+gover=$(go env GOVERSION)
+case "$gover" in
+    go1.27.[5-9]*|go1.27.[1-9][0-9]*|go1.2[89]*|go1.[3-9][0-9]*|go[2-9]*) ;;
+    *) echo "cni-plugins: needs go >= 1.27.5, found $gover" >&2; exit 1 ;;
+esac
+
+# Every plugin directory is built and a plugin that does not compile
+# fails the build.  plugins/main/windows holds the Windows-only plugins.
+mkdir -p "$DESTDIR/opt/cni/bin"
 for d in plugins/main/* plugins/meta/* plugins/ipam/*; do
-  [ -d "$d" ] || continue
-  name=$(basename "$d")
-  CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags="-s -w" -o "$DESTDIR/opt/cni/bin/$name" "./$d" 2>/dev/null || true
-done"""
-install = """if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
-if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
-find $DESTDIR/opt/cni/bin -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true"""
+    [ -d "$d" ] || continue
+    name=${d##*/}
+    [ "$name" != windows ] || continue
+    go build -mod=vendor -trimpath -ldflags="-s -w -X github.com/containernetworking/plugins/pkg/utils/buildversion.BuildVersion=v1.10.0" -o "$DESTDIR/opt/cni/bin/$name" "./$d"
+done
+
+# The plugins nerdctl's default bridge network runs must be there and run.
+for p in bridge host-local loopback portmap firewall tuning; do
+    CNI_COMMAND=VERSION "$DESTDIR/opt/cni/bin/$p" </dev/null | grep -q '"supportedVersions"'
+done
+"""
+install = """set -e
+find "$DESTDIR/opt/cni/bin" -type f -exec llvm-strip --strip-all {} + 2>/dev/null || true
+"""
 
 [depends]
-runtime = ["musl"]
+# The tap plugin runs "ip tuntap add" and "ip link set" when the network
+# config leaves owner or group unset; toybox's ip has no tuntap object.
+runtime = ["musl", "jonerix-netutils"]
 build = ["go"]

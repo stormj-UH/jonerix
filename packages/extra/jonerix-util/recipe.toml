@@ -1,8 +1,8 @@
 [package]
 name = "jonerix-util"
-version = "0.1.1-r0"
-license = "0BSD"
-description = "Clean-room permissive-licensed replacement for parts of util-linux (lscpu, hwclock, ionice, nsenter, chsh). Security-audited with formal verification (Kani proofs, Miri safety tests). 2-3x faster than upstream util-linux."
+version = "0.1.2-r0"
+license = "MIT"
+description = "Clean-room MIT-licensed replacements for five util-linux commands (lscpu, hwclock, ionice, nsenter, chsh) with their common options; options they do not implement are refused with an error"
 # Claim toybox's multicall symlinks for hwclock, ionice, and nsenter,
 # and shadow's /bin/chsh symlink (which points at /bin/shadow-chsh).
 # Without `replaces`, jpkg refuses to clobber paths owned by another
@@ -11,7 +11,23 @@ description = "Clean-room permissive-licensed replacement for parts of util-linu
 # Requires jpkg >= 1.0.4.
 replaces = ["toybox", "shadow"]
 
-# No [source] — local-only build from $RECIPE_DIR/src.
+# No [source] - local-only build from $RECIPE_DIR/src, a copy of the
+# jonerix-util repository at v0.1.2.
+#
+# 0.1.2: nsenter enters every namespace it is asked for or runs nothing
+# (0.1.1 skipped a namespace it could not use and ran the program in the
+# caller's namespaces with exit 0); -a leaves a shared user namespace
+# alone. chsh rewrites /etc/passwd holding a record lock on
+# /etc/.pwd.lock (every chsh takes it; the kernel enforces it) and the
+# shadow tools' /etc/passwd.lock, renames the new file into place only
+# while that lock is still its own, keeps /etc/passwd-, accepts only the
+# login shells `chsh -l` lists, and ignores the JONERIX_* file overrides
+# when root acts for another user. ionice parses -c3 CMD and the other
+# documented forms; hwclock has -u, -l, --systz and the adjtime file;
+# lscpu parses its options and refuses those it lacks. The licence is MIT, as the
+# repository's LICENSE file says (0.1.1 was labelled 0BSD here). The
+# test suite runs in the build; the namespace tests are skipped there.
+# libcxx is a runtime dependency (see [depends]).
 
 [build]
 system = "custom"
@@ -21,9 +37,9 @@ export CARGO_HOME=/tmp/jonerix-util-cargo
 export CARGO_TARGET_DIR=/tmp/jonerix-util-target
 export RUSTFLAGS="-C strip=symbols -C target-feature=-crt-static"
 cd "$RECIPE_DIR/src"
-# No vendored crates — the whole crate is std + a handful of libc
-# extern "C" bindings. cargo still wants an --offline --frozen build.
+# No crates besides this one: std plus extern "C" declarations of libc.
 cargo build --release --offline --frozen
+JXUTIL_SKIP_NS=1 cargo test --offline --frozen
 """
 install = """
 set -e
@@ -33,6 +49,8 @@ mkdir -p "$DESTDIR/bin"
 for t in lscpu hwclock ionice nsenter chsh; do
     install -m 755 "$BIN/$t" "$DESTDIR/bin/$t"
 done
+install -Dm644 "$RECIPE_DIR/src/LICENSE" "$DESTDIR/share/licenses/jonerix-util/LICENSE"
+install -Dm644 "$RECIPE_DIR/src/README.md" "$DESTDIR/share/doc/jonerix-util/README.md"
 """
 
 [hooks]
@@ -41,25 +59,40 @@ done
 # symlinks before writing our files, so /bin/<tool> should be a
 # regular ELF after install. If any name is still a symlink,
 # something upstream (older jpkg without replaces support, or a
-# mid-upgrade race) didn't do its job — assert rather than leave
-# a silently-wrong install in place.
-post_install = """for t in hwclock ionice nsenter; do
-    if [ -L /bin/$t ] || ! [ -x /bin/$t ]; then
-        echo "jonerix-util post_install: /bin/$t is not a regular executable" >&2
+# mid-upgrade race) didn't do its job: fail rather than leave a
+# silently-wrong install in place. Checked under JPKG_ROOT when jpkg
+# installs into another root.
+post_install = """_root=${JPKG_ROOT:-}
+case "$_root" in /) _root= ;; esac
+for t in hwclock ionice nsenter; do
+    if [ -L "$_root/bin/$t" ] || ! [ -x "$_root/bin/$t" ]; then
+        echo "jonerix-util post_install: $_root/bin/$t is not a regular executable" >&2
         exit 1
     fi
 done
 true"""
 
-# post_remove hands the names back to toybox on uninstall. Each
-# line is independent so a partial restore is valid — only the
-# ones that are currently empty AND have toybox available get
-# a new symlink.
-post_remove = """[ ! -e /bin/hwclock ] && [ -x /bin/toybox ] && ln -sf toybox /bin/hwclock
-[ ! -e /bin/ionice ] && [ -x /bin/toybox ] && ln -sf toybox /bin/ionice
-[ ! -e /bin/nsenter ] && [ -x /bin/toybox ] && ln -sf toybox /bin/nsenter
+# post_remove hands hwclock and ionice back to toybox on uninstall, each
+# only if the name is free and toybox has that applet. toybox is built
+# without nsenter, so /bin/nsenter is not re-linked (a link to toybox
+# would only print "Unknown command").
+post_remove = """_root=${JPKG_ROOT:-}
+case "$_root" in /) _root= ;; esac
+for t in hwclock ionice; do
+    [ ! -e "$_root/bin/$t" ] && [ ! -L "$_root/bin/$t" ] || continue
+    [ -x "$_root/bin/toybox" ] || continue
+    for a in $("$_root/bin/toybox" 2>/dev/null); do
+        if [ "$a" = "$t" ]; then
+            ln -sf toybox "$_root/bin/$t"
+            break
+        fi
+    done
+done
 true"""
 
+# The binaries link musl and the LLVM unwinder dynamically: NEEDED
+# libc.so and libunwind.so.1, which libcxx provides (0.1.1 declared only
+# musl and did not start on a host without libcxx).
 [depends]
-runtime = ["musl"]
+runtime = ["musl", "libcxx"]
 build = ["clang", "rust"]

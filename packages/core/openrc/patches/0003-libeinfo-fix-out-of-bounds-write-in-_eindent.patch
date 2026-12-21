@@ -1,0 +1,36 @@
+From 8bc9158ad59d522fc92d3b3e95ee1427ce83ad95 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Ulrich=20M=C3=BCller?= <ulm@gentoo.org>
+Date: Sun, 25 May 2025 16:54:50 +0200
+Subject: [PATCH] libeinfo.c: Fix out-of-bounds array access in _eindent
+
+fprintf handles padding itself, so get rid of the array altogether.
+
+Upstream commit: https://github.com/OpenRC/openrc/commit/8bc9158ad59d522fc92d3b3e95ee1427ce83ad95 (first released in 0.63)
+jonerix: _eindent wrote one NUL byte past indent[INDENT_MAX] when EINFO_INDENT was 40 or more. Rebased to 0.54 (line offsets only).
+
+--- a/src/libeinfo/libeinfo.c
++++ b/src/libeinfo/libeinfo.c
+@@ -457,7 +457,6 @@
+ {
+ 	char *env = getenv("EINFO_INDENT");
+ 	int amount = 0;
+-	char indent[INDENT_MAX];
+ 
+ 	if (env) {
+ 		errno = 0;
+@@ -466,14 +465,9 @@
+ 			amount = 0;
+ 		else if (amount > INDENT_MAX)
+ 			amount = INDENT_MAX;
+-
+-		if (amount > 0)
+-			memset(indent, ' ', (size_t)amount);
+ 	}
+ 
+-	/* Terminate it */
+-	memset(indent + amount, 0, 1);
+-	return fprintf(stream, "%s", indent);
++	return fprintf(stream, "%*s", amount, "");
+ }
+ 
+ static const char *

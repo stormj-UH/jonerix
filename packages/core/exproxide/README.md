@@ -15,14 +15,14 @@ curl -fsSL https://raw.githubusercontent.com/stormj-UH/jonerix/main/packages/cor
 Or with options:
 
 ```sh
-sh install.sh --prefix /opt/exproxide --version 0.1.1-r0 --arch x86_64 --no-prompt
+sh install.sh --prefix /opt/exproxide --version 0.1.2 --arch x86_64 --no-prompt
 ```
 
 Flags:
 
 | Flag                       | Default       | Meaning                                                                 |
 |----------------------------|---------------|-------------------------------------------------------------------------|
-| `--version VER`            | `0.1.1-r0`    | Published `.jpkg` version to fetch                                       |
+| `--version VER`            | `0.1.2`       | Published `.jpkg` version to fetch                                       |
 | `--prefix DIR`             | `/usr/local`  | Install root                                                             |
 | `--arch ARCH`              | `uname -m`    | `aarch64` or `x86_64`                                                    |
 | `--make-default-expr`      | off           | Symlink `$PREFIX/bin/expr → exproxide` (or rename, depending on payload) |

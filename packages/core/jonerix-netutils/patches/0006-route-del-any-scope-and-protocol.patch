@@ -1,0 +1,41 @@
+route: "del" matches a route whatever its scope and protocol.
+
+The delete request carried scope link (universe only when "gw" was
+repeated) and protocol boot, and the kernel removes only a route that
+matches both.  "route del -net PREFIX" and "route del -host ADDR"
+therefore failed with "no such process" for a route added with a
+gateway, and "del" failed for routes other programs added (protocol
+kernel, static, dhcp).  RT_SCOPE_NOWHERE and RTPROT_UNSPEC are the
+kernel's wildcards for both fields.
+
+diff --git a/cmds/core/route/route_linux.go b/cmds/core/route/route_linux.go
+--- a/cmds/core/route/route_linux.go
++++ b/cmds/core/route/route_linux.go
+@@ -291,20 +291,27 @@ func add(o *opts, args []string) error {
+ 		return err
+ 	}
+ 	return netlink.RouteAdd(r)
+ }
+ 
+ func del(o *opts, args []string) error {
+ 	r, err := buildRouteRequest(o, "del", args)
+ 	if err != nil {
+ 		return err
+ 	}
++	// The kernel deletes only a route whose scope and protocol match the
++	// request.  Leave both open (RT_SCOPE_NOWHERE and RTPROT_UNSPEC are
++	// its wildcards) so that "del -net PREFIX" finds a route added with a
++	// gateway (scope universe) or by another program (proto static,
++	// kernel, dhcp).
++	r.Scope = netlink.SCOPE_NOWHERE
++	r.Protocol = unix.RTPROT_UNSPEC
+ 	return netlink.RouteDel(r)
+ }
+ 
+ func main() {
+ 	if len(os.Args) < 2 {
+ 		o, _ := parseFlags(nil)
+ 		if err := show(o); err != nil {
+ 			fmt.Fprintf(os.Stderr, "route: %v\n", err)
+ 			os.Exit(1)
+ 		}

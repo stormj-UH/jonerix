@@ -1,0 +1,31 @@
+From eac7152ec04f5a330f01ab9504514a03f873b35c Mon Sep 17 00:00:00 2001
+From: Roy Marples <roy@marples.name>
+Date: Wed, 5 Feb 2025 18:06:01 +0000
+Subject: [PATCH] DHCP: Fix crash when someone deletes our address
+
+Fixes #455
+
+Upstream commit: https://github.com/NetworkConfiguration/dhcpcd/commit/eac7152ec04f5a330f01ab9504514a03f873b35c
+jonerix: dhcpcd exited when another program deleted its IPv4 address (seen on tormenta with tailscale0). Rebased to 10.1.0 (line offsets only); the same change Debian trixie carries in 1:10.1.0-11+deb13u5.
+
+--- a/src/ipv4.c
++++ b/src/ipv4.c
+@@ -524,6 +524,7 @@
+ 	struct ipv4_state *state;
+ 	struct ipv4_addr *ap;
+ 
++	assert(addr != NULL);
+ 	logdebugx("%s: deleting IP address %s",
+ 	    addr->iface->name, addr->saddr);
+ 
+@@ -760,7 +761,9 @@
+ 		    (DHCPCD_EXITING | DHCPCD_PERSISTENT))
+ 		{
+ 			if (state->added) {
+-				ipv4_deladdr(state->addr, 0);
++				/* Someone might have deleted our address */
++				if (state->addr != NULL)
++					ipv4_deladdr(state->addr, 0);
+ 				rt_build(ifp->ctx, AF_INET);
+ 			}
+ 			script_runreason(ifp, state->reason);

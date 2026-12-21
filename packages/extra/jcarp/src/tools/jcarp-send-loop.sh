@@ -16,6 +16,8 @@ COUNT=${COUNT:-30}
 INTERVAL=${INTERVAL:-1}
 USE_SUDO=${JCARP_USE_SUDO:-1}
 
+# The file holds a passphrase: for the owner alone.
+umask 077
 cat >"$CONFIG" <<EOF
 interface=$INTERFACE
 vhid=$VHID

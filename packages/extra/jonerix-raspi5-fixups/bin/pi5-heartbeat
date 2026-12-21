@@ -16,7 +16,7 @@
 #
 # Run under supervise-daemon by /etc/init.d/pi5-heartbeat.
 #
-# Part of jonerix-raspi5-fixups — MIT License
+# Part of jonerix-raspi5-fixups — 0BSD License
 
 interval=${1:-60}
 dir=${2:-/var/log/reboot-trace}

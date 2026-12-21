@@ -223,14 +223,14 @@ Keep a per-run artifact directory with:
 
 ## Current Runtime Coverage
 
-- `jcarp run` now includes the protocol-112 receive loop, per-VHID replay
-  windows, IPv4/IPv6 VIP lifecycle, gratuitous ARP, unsolicited IPv6 NA, and
-  multi-`carpnode` election state.
-- `balancing=ip|ip-stealth|ip-unicast` updates the local MASTER bitmask and,
-  unless `load_filter=off`, installs a stormwall/nft netdev ingress filter that
-  mirrors OpenBSD `carp_lsdrop()` for IPv4 and IPv6 VIP traffic.
-- Linux still depends on the surrounding L2 network to deliver load-shared VIP
-  traffic to every node. Verify multicast/flooding behavior before diagnosing
-  CARP state.
+- The run above used `jcarp send-once` only: OpenBSD followed advertisements
+  jcarp sent. `jcarp run` receiving from an OpenBSD MASTER was not part of it.
+- `jcarp run` includes the protocol-112 receive loop, the IPv4/IPv6 VIP
+  lifecycle, gratuitous ARP and unsolicited IPv6 NA. Since 0.1.1 it joins
+  `224.0.0.18`, accepts OpenBSD's constant counter, and is checked between
+  two jcarp nodes by `tools/failover-test.sh`.
+- Since 0.1.1 `balancing=ip|ip-stealth|ip-unicast` and more than one
+  `carpnode` are refused, so the load-balancing section above applies to
+  0.1.0 as a sender only.
 - Host firewalling or hypervisor network mode can suppress CARP multicast;
   verify L2 multicast reachability before diagnosing protocol behavior.

@@ -17,13 +17,16 @@
 
 [package]
 name = "libevdev"
-version = "1.13.6"
+version = "1.13.7"
+# 1.13.7: devices reporting more than 256 multitouch slots are refused
+# and the internal slot bounds check is fixed (commits 96c70d46,
+# 75717d31; no CVE).  Soname unchanged.
 license = "MIT"
 description = "Wrapper library for the Linux evdev interface (libevdev, libevdev-uinput) — multi-touch slot tracking, key-repeat state, uinput device creation"
 
 [source]
-url = "https://www.freedesktop.org/software/libevdev/libevdev-1.13.6.tar.xz"
-sha256 = "73f215eccbd8233f414737ac06bca2687e67c44b97d2d7576091aa9718551110"
+url = "https://www.freedesktop.org/software/libevdev/libevdev-1.13.7.tar.xz"
+sha256 = "0caf824971108f15bb2ad356433bae198d7d3bf1e82d43f63626e069e060bfa6"
 
 [build]
 # Meson + samurai.
@@ -63,7 +66,7 @@ find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || t
 runtime = ["musl"]
 # Build:
 #   python3          — meson invokes python3 to generate the event-code
-#                      name tables from include/linux/input-event-codes.h.
-#   jonerix-headers  — input-event-codes.h itself lives in the Linux
-#                      UAPI headers package.
+#                      name tables from the copy of input-event-codes.h
+#                      that ships in the libevdev tarball.
+#   jonerix-headers  — other Linux UAPI headers the build includes.
 build = ["clang", "meson", "samurai", "pkgconf", "python3", "jonerix-headers"]

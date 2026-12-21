@@ -1,38 +1,68 @@
 #!/usr/bin/env python3
-"""pi5-netboot-config — point a Raspberry Pi 5's EEPROM bootloader at
-a TFTP server, or restore the factory boot order.
+"""pi5-netboot-config — queue a Raspberry Pi 5 bootloader configuration
+change: point the bootloader at a TFTP server, restore the default boot
+order, or set one bootloader option.
 
-jonerix doesn't ship rpi-eeprom-config (GPL, Debian-flavoured). We
-implement the same persistence mechanism it uses: drop a patched
-pieeprom.upd plus a sha256 pieeprom.sig on the FAT boot partition;
-the Pi 5 ROM-loaded bootloader detects them on the next boot, verifies
-the sha256, and flashes the new image into the SPI EEPROM.
+jonerix doesn't ship rpi-eeprom-config (GPL, Debian-flavoured). This
+tool stages an update the same way: it puts the new bootconf.txt into a
+complete bootloader image and writes that as pieeprom.upd, with its
+sha256 in pieeprom.sig, on the FAT boot partition. A bootloader with
+self-update enabled (ENABLE_SELF_UPDATE, on by default) finds the pair
+at the next boot and reflashes itself when the image differs from the
+EEPROM contents. No recovery.bin is written, so nothing happens if
+self-update is off or FREEZE_VERSION is set.
+
+What the tool guarantees, and what it cannot:
+
+  - The base image is a pinned release fetched from a commit-pinned URL;
+    every copy (installed, cached or just downloaded) is checked against
+    the pinned sha256 before use. --bin FILE supplies another image.
+  - It never builds an update from an image older than the bootloader
+    that is running (build time from the device tree). If either build
+    time cannot be read, it refuses.
+  - Only bootconf.txt and the padding behind it change; every other
+    section of the image stays byte for byte where it was.
+  - It cannot see whether the bootloader accepts the update. Boards
+    refuse an image whose manufacturing version is lower than their own.
+    After the reboot, `pi5-netboot-config show` prints the build time of
+    the bootloader that actually ran.
+  - It does not read the settings stored in the EEPROM. The queued
+    configuration starts from the file given with --config, else from
+    an update that is already queued, else from the image's default
+    bootconf.txt, and replaces what is in the EEPROM as a whole. With
+    --config, an update that is already queued is replaced and none of
+    its settings are kept (the tool says so). pi5-wake-on-power passes
+    --config only when nothing is queued.
 
 (An earlier version of this tool used the VideoCore mailbox SET tag
 0x00038087, but that's a silent no-op on retail Pi 5 firmware — the
 tag returns a "success" code but neither the runtime config nor the
-SPI EEPROM ever change. The .upd flow is the only mechanism that
-actually persists.)
+SPI EEPROM ever change.)
 
 Usage:
     sudo pi5-netboot-config enable 192.168.1.42
     sudo pi5-netboot-config disable
-    sudo pi5-netboot-config show
     sudo pi5-netboot-config set KEY=VALUE
+    sudo pi5-netboot-config show
+    sudo pi5-netboot-config queued
+    sudo pi5-netboot-config cancel
 
-Stdlib only (urllib, hashlib, struct, subprocess, os, sys). Pi 5 only.
-Part of jonerix-raspi5-fixups — MIT.
+Stdlib only. Pi 5 (BCM2712) only.
+Part of jonerix-raspi5-fixups — 0BSD License.
 """
 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -48,6 +78,11 @@ from pathlib import Path
 #   [20..24) reserved     (4 zero bytes)
 #   [24..)   content
 # Section parser advances by `8 + length`, then aligns up to 8.
+#
+# Two layouts are in the field. Up to mid-2026 bootconf.txt is the last
+# section and erased flash (0xff) follows it. Later images are
+# partitioned: bootconf.txt is followed by a padding section that runs
+# to the end of its slot, and more sections follow that.
 
 IMAGE_SIZE = 2 * 1024 * 1024
 ERASE_ALIGN_SIZE = 4096
@@ -61,31 +96,39 @@ FILENAME_LEN = 12
 FILE_HDR_LEN = 20  # 4(magic) + 4(length) + 12(filename); content begins at +24
 
 BOOTCONF_TXT = "bootconf.txt"
+# Largest bootconf.txt the bootloader tooling accepts.
+MAX_BOOTCONF = 4076
 
 # ── Source for base .bin ─────────────────────────────────────────────
-# Pinned to a known-good Raspberry Pi 5 stable release. The .bin is
-# Broadcom-licensed firmware (same boat as start4.elf / fixup4.dat,
-# already accepted at install time on jonerix-pi5).
-DEFAULT_BIN_NAME = "pieeprom-2026-04-14.bin"
-DEFAULT_BIN_URL = (
-    "https://raw.githubusercontent.com/raspberrypi/rpi-eeprom/master/"
-    "firmware-2712/latest/" + DEFAULT_BIN_NAME
+# The default release of the Pi 5 bootloader (manufacturing version 3),
+# taken from the commit that published it so the URL cannot move. The
+# .bin is Broadcom-licensed firmware (same boat as start4.elf /
+# fixup4.dat, already accepted at install time on jonerix-pi5).
+PIN_NAME = "pieeprom-2026-12-02.bin"
+PIN_COMMIT = "47a606a66c49b27ab0b2e0eeb94b83af7c2dfb0b"
+PIN_URL = (
+    "https://raw.githubusercontent.com/raspberrypi/rpi-eeprom/"
+    + PIN_COMMIT + "/firmware-2712/default/" + PIN_NAME
 )
-# sha256 of pieeprom-2026-04-14.bin pinned at integration time.
-# Empty string disables verification (override with --bin if you want
-# to bring your own image).
-DEFAULT_BIN_SHA256 = "2ad1e314f5425e0362765a34220f841d4548a4711c77d10cb3988cc82af14495"
+PIN_SHA256 = "fe6328c136ec79210c8f025b2889b3b924e0a04b1af6f427d7cf078295ca1adc"
 
 CACHE_DIR = Path("/var/cache/jonerix/pi5-eeprom")
 SEARCH_DIRS = [
+    Path("/lib/firmware/raspberrypi/bootloader-2712/default"),
     Path("/lib/firmware/raspberrypi/bootloader-2712/stable"),
     Path("/lib/firmware/raspberrypi/bootloader-2712/latest"),
-    CACHE_DIR,
 ]
+
+# The running bootloader describes itself here.
+DT_BOOTLOADER = Path("/proc/device-tree/chosen/bootloader")
 
 # ── Boot partition ───────────────────────────────────────────────────
 BOOT_MOUNTPOINTS = ["/boot/firmware", "/boot"]
 BOOT_DEV_HINTS   = ["/dev/mmcblk0p1", "/dev/disk/by-label/BOOT"]
+PROC_MOUNTS = "/proc/mounts"
+
+UPD_NAME = "pieeprom.upd"
+SIG_NAME = "pieeprom.sig"
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -93,8 +136,16 @@ def die(msg: str, code: int = 1) -> None:
     sys.exit(code)
 
 
+def note(msg: str) -> None:
+    sys.stderr.write(f"pi5-netboot-config: {msg}\n")
+
+
 def run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=check, capture_output=True, text=True)
+
+
+def utc(ts: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(ts))
 
 
 # ── Boot partition discovery and (un)mount ───────────────────────────
@@ -102,7 +153,7 @@ def run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
 def find_mounted_boot() -> Path | None:
     """Return mountpoint of the FAT boot partition, or None."""
     try:
-        with open("/proc/mounts") as f:
+        with open(PROC_MOUNTS) as f:
             for line in f:
                 parts = line.split()
                 if len(parts) < 3:
@@ -122,35 +173,51 @@ def find_boot_device() -> str:
     for hint in BOOT_DEV_HINTS:
         if os.path.exists(hint):
             return hint
-    die("can't find Pi 5 boot partition (looked for /dev/mmcblk0p1 etc)")
+    die("can't find Pi 5 boot partition (looked for /dev/mmcblk0p1 etc); "
+        "mount it and pass --boot DIR")
     return ""  # unreachable
 
 
 class BootMount:
-    """Context manager that ensures /dev/mmcblk0p1 is mounted somewhere
-    writable. If it was already mounted we use that mountpoint and
-    don't unmount on exit."""
+    """Context manager that ensures the boot partition is mounted
+    somewhere. If it was already mounted, or a directory was named with
+    --boot, that is used and nothing is unmounted on exit."""
 
-    def __init__(self) -> None:
+    def __init__(self, given: str | None = None, write: bool = True) -> None:
+        self.given = given
+        self.write = write
         self.mountpoint: Path | None = None
         self._we_mounted = False
         self._tmpdir: Path | None = None
 
     def __enter__(self) -> Path:
+        if self.given is not None:
+            p = Path(self.given)
+            if not p.is_dir():
+                die(f"--boot {self.given}: not a directory")
+            if self.write and not os.access(p, os.W_OK):
+                die(f"--boot {self.given}: not writable")
+            self.mountpoint = p
+            return p
         existing = find_mounted_boot()
         if existing is not None:
-            # Make sure it's writable
-            if not os.access(existing, os.W_OK):
+            if self.write and not os.access(existing, os.W_OK):
                 die(f"boot partition mounted read-only at {existing}; "
                     f"remount rw or unmount before running this tool")
             self.mountpoint = existing
             return existing
         dev = find_boot_device()
         self._tmpdir = Path(tempfile.mkdtemp(prefix="pi5-boot-"))
+        opts = "rw" if self.write else "ro"
         try:
-            run(["mount", "-t", "vfat", "-o", "rw", dev, str(self._tmpdir)])
-        except subprocess.CalledProcessError as e:
-            die(f"mount {dev}: {(e.stderr or e.stdout or '').strip()}")
+            run(["mount", "-t", "vfat", "-o", opts, dev, str(self._tmpdir)])
+        except (subprocess.CalledProcessError, OSError) as e:
+            try:
+                self._tmpdir.rmdir()
+            except OSError:
+                pass
+            detail = getattr(e, "stderr", None) or getattr(e, "stdout", None) or str(e)
+            die(f"mount {dev}: {str(detail).strip()}")
         self._we_mounted = True
         self.mountpoint = self._tmpdir
         return self._tmpdir
@@ -166,63 +233,11 @@ class BootMount:
                     pass
 
 
-# ── Base .bin acquisition ────────────────────────────────────────────
-
-def find_local_base_bin() -> Path | None:
-    for d in SEARCH_DIRS:
-        if not d.is_dir():
-            continue
-        # Prefer a file matching DEFAULT_BIN_NAME, else newest pieeprom-*.bin
-        exact = d / DEFAULT_BIN_NAME
-        if exact.is_file():
-            return exact
-        cands = sorted(d.glob("pieeprom-*.bin"))
-        if cands:
-            return cands[-1]
-    return None
-
-
-def fetch_base_bin() -> Path:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    target = CACHE_DIR / DEFAULT_BIN_NAME
-    if target.is_file() and target.stat().st_size == IMAGE_SIZE:
-        return target
-    sys.stderr.write(f"pi5-netboot-config: downloading {DEFAULT_BIN_URL}\n")
-    tmp = target.with_suffix(target.suffix + ".tmp")
-    try:
-        with urllib.request.urlopen(DEFAULT_BIN_URL, timeout=60) as r, \
-             open(tmp, "wb") as out:
-            shutil.copyfileobj(r, out)
-    except Exception as e:
-        die(f"download {DEFAULT_BIN_URL}: {e}")
-    if tmp.stat().st_size != IMAGE_SIZE:
-        tmp.unlink(missing_ok=True)
-        die(f"downloaded image has wrong size {tmp.stat().st_size}, "
-            f"expected {IMAGE_SIZE}")
-    if DEFAULT_BIN_SHA256 and not DEFAULT_BIN_SHA256.startswith("__"):
-        h = hashlib.sha256(tmp.read_bytes()).hexdigest()
-        if h != DEFAULT_BIN_SHA256:
-            tmp.unlink(missing_ok=True)
-            die(f"downloaded image sha256 mismatch:\n  got      {h}\n  expected {DEFAULT_BIN_SHA256}")
-    tmp.rename(target)
-    return target
-
-
-def resolve_base_bin(override: str | None) -> Path:
-    if override:
-        p = Path(override)
-        if not p.is_file():
-            die(f"--bin {override}: not a file")
-        if p.stat().st_size != IMAGE_SIZE:
-            die(f"--bin {override}: size {p.stat().st_size}, expected {IMAGE_SIZE}")
-        return p
-    local = find_local_base_bin()
-    if local is not None:
-        return local
-    return fetch_base_bin()
-
-
 # ── EEPROM image parsing / patching ──────────────────────────────────
+
+class ImageError(Exception):
+    pass
+
 
 class Section:
     __slots__ = ("magic", "offset", "length", "filename")
@@ -233,19 +248,28 @@ class Section:
         self.length = length
         self.filename = filename
 
+    @property
+    def end(self) -> int:
+        """Offset of the next section (8-byte aligned)."""
+        return (self.offset + 8 + self.length + 7) & ~7
+
 
 def parse_image(data: bytes) -> list[Section]:
     sections: list[Section] = []
     off = 0
     n = len(data)
-    while off < n:
+    while off + 8 <= n:
         magic, length = struct.unpack_from(">II", data, off)
         if magic == 0 or magic == 0xFFFFFFFF:
             break
         if (magic & MAGIC_MASK) != MAGIC:
-            die(f"image corrupt at offset 0x{off:x}: magic 0x{magic:08x}")
+            raise ImageError(f"image corrupt at offset 0x{off:x}: magic 0x{magic:08x}")
+        if off + 8 + length > n:
+            raise ImageError(f"image corrupt at offset 0x{off:x}: section runs past the end")
         fname = ""
         if magic == FILE_MAGIC:
+            if length < FILENAME_LEN + 4:
+                raise ImageError(f"image corrupt at offset 0x{off:x}: short file section")
             fname = bytes(data[off + 8:off + 8 + FILENAME_LEN]).split(b"\x00", 1)[0].decode("ascii", "replace")
         sections.append(Section(magic, off, length, fname))
         off += 8 + length
@@ -266,70 +290,274 @@ def read_file_content(data: bytes, sec: Section) -> bytes:
     return bytes(data[sec.offset + 24:sec.offset + 24 + content_len])
 
 
+def read_bootconf(data: bytes) -> str:
+    """bootconf.txt of an image; raises ImageError if there is none."""
+    if len(data) != IMAGE_SIZE:
+        raise ImageError(f"image is {len(data)} bytes, expected {IMAGE_SIZE}")
+    bsec = find_file_section(parse_image(data), BOOTCONF_TXT)
+    if bsec is None:
+        raise ImageError("image has no bootconf.txt section")
+    return read_file_content(data, bsec).decode("ascii", "replace")
+
+
+def image_build_timestamp(data: bytes) -> int | None:
+    """Build time (Unix seconds) the bootloader code in an image carries,
+    or None when it has none or more than one. bootconf.txt is skipped so
+    that a setting cannot pose as the build time."""
+    skip = (0, 0)
+    try:
+        bsec = find_file_section(parse_image(data), BOOTCONF_TXT)
+    except ImageError:
+        return None
+    if bsec is not None:
+        skip = (bsec.offset, bsec.end)
+    found = set()
+    for m in re.finditer(rb"BUILD_TIMESTAMP=([0-9]{9,10})(?![0-9])", data):
+        if skip[0] <= m.start() < skip[1]:
+            continue
+        found.add(int(m.group(1)))
+    if len(found) != 1:
+        return None
+    return found.pop()
+
+
+def image_mfg_version(data: bytes) -> int | None:
+    """Manufacturing version an image declares (None: it declares none)."""
+    found = {int(m.group(1)) for m in re.finditer(rb"MFG_VER: ([0-9]{1,3})\x00", data)}
+    if len(found) != 1:
+        return None
+    return found.pop()
+
+
+def running_build_timestamp() -> int | None:
+    """Build time of the bootloader that booted this system."""
+    try:
+        raw = (DT_BOOTLOADER / "build-timestamp").read_bytes()
+    except OSError:
+        return None
+    if len(raw) != 4:
+        return None
+    ts = struct.unpack(">I", raw)[0]
+    return ts or None
+
+
+def require_not_older(data: bytes, label: str) -> int:
+    """Refuse an image that would take the bootloader back in time.
+    Returns the image's build time."""
+    running = running_build_timestamp()
+    if running is None:
+        die(f"cannot read the running bootloader's build time from "
+            f"{DT_BOOTLOADER}/build-timestamp, so it cannot be shown that "
+            f"{label} is not a downgrade; nothing was written")
+    built = image_build_timestamp(data)
+    if built is None:
+        die(f"{label} carries no single BUILD_TIMESTAMP, so it cannot be "
+            f"shown that it is not a downgrade; nothing was written")
+    if built < running:
+        die(f"{label} was built {utc(built)}, the running bootloader "
+            f"{utc(running)}: refusing to stage a downgrade; nothing was "
+            f"written.\n  Pass a bootloader image at least as new as the "
+            f"running one with --bin FILE (a pieeprom-*.bin for BCM2712 "
+            f"from the firmware-2712 directory of raspberrypi/rpi-eeprom).")
+    return built
+
+
 def patch_bootconf(image: bytes, new_text: bytes) -> bytes:
     """Return a new 2 MiB image with bootconf.txt replaced by new_text.
 
-    Writes the new content into the existing bootconf.txt section,
-    updates the section length, pads tail to 8-byte boundary with 0xff,
-    and fills any remaining bytes up to the section's end-of-region
-    with 0xff. By convention bootconf.txt is the last file section so
-    we don't need to insert a padding section after it."""
+    The section keeps its offset. What follows it decides the rest:
+      - a padding section: it is rebuilt right behind the new
+        bootconf.txt and ends where the old padding ended, so every
+        later section keeps its place;
+      - nothing (bootconf.txt is the last section): the tail of the old
+        content is erased to 0xff; growth is allowed into erased flash
+        short of the last 4 KiB;
+      - any other section: refused unless the size class is unchanged.
+    """
     if len(image) != IMAGE_SIZE:
-        die(f"base image is {len(image)} bytes, expected {IMAGE_SIZE}")
+        raise ImageError(f"base image is {len(image)} bytes, expected {IMAGE_SIZE}")
+    if len(new_text) > MAX_BOOTCONF:
+        raise ImageError(f"new bootconf.txt is {len(new_text)} bytes; "
+                         f"the maximum is {MAX_BOOTCONF}")
     sections = parse_image(image)
     bsec = find_file_section(sections, BOOTCONF_TXT)
     if bsec is None:
-        die("base image has no bootconf.txt section — wrong .bin?")
-
-    # The next section after bootconf.txt (or end-of-non-scratch) bounds
-    # how big we can go.
+        raise ImageError("base image has no bootconf.txt section — wrong .bin?")
     idx = sections.index(bsec)
-    # Find the next non-padding section. If none, we're bounded by the
-    # last 4 KiB scratch area.
-    next_off = IMAGE_SIZE - ERASE_ALIGN_SIZE
-    for follow in sections[idx + 1:]:
-        if follow.magic != PAD_MAGIC:
-            next_off = follow.offset
-            break
+    follow = sections[idx + 1] if idx + 1 < len(sections) else None
 
-    new_section_payload_len = FILENAME_LEN + 4 + len(new_text)
-    update_total = 8 + new_section_payload_len  # incl. 8-byte header
-    if bsec.offset + update_total > next_off:
-        die(f"new bootconf.txt ({len(new_text)} bytes) doesn't fit "
-            f"(have {next_off - bsec.offset - 8 - FILENAME_LEN - 4} bytes)")
+    new_len = FILENAME_LEN + 4 + len(new_text)
+    content_off = bsec.offset + 24
+    content_end = content_off + len(new_text)
+    new_end = (content_end + 7) & ~7
+    old_end = bsec.end
 
     out = bytearray(image)
-    # Update the length field
-    struct.pack_into(">I", out, bsec.offset + 4, new_section_payload_len)
-    # Zero the 4-byte reserved gap (defensive — already zero in factory)
-    struct.pack_into(">I", out, bsec.offset + 20, 0)
-    # Write new content
-    content_off = bsec.offset + 24
-    out[content_off:content_off + len(new_text)] = new_text
-    # Pad tail with 0xff up to next_off
-    pad_start = content_off + len(new_text)
-    # 8-byte align
-    while pad_start % 8 != 0:
-        out[pad_start] = 0xFF
-        pad_start += 1
-    # Fill remainder of the bootconf region with 0xff (last section
-    # convention — no padding-section insertion needed)
-    for i in range(pad_start, next_off):
-        out[i] = 0xFF
+    if follow is not None and follow.magic == PAD_MAGIC:
+        region_end = follow.end
+        if new_end != region_end and new_end + 8 > region_end:
+            raise ImageError(f"new bootconf.txt ({len(new_text)} bytes) does not fit "
+                             f"in the space before offset 0x{region_end:x}")
+        erase_to = region_end
+    elif follow is None:
+        limit = IMAGE_SIZE - ERASE_ALIGN_SIZE
+        if new_end > limit:
+            raise ImageError(f"new bootconf.txt ({len(new_text)} bytes) does not fit")
+        if new_end > old_end and bytes(image[old_end:new_end]).strip(b"\xff"):
+            raise ImageError("the flash behind bootconf.txt is not erased; "
+                             "this image layout is not supported")
+        region_end = None
+        erase_to = max(old_end, new_end)
+    else:
+        if new_end != old_end:
+            raise ImageError("bootconf.txt is followed by a section that is not "
+                             "padding; this image layout is not supported")
+        region_end = None
+        erase_to = old_end
 
-    # Sanity: re-parse and verify
-    new_sections = parse_image(bytes(out))
+    struct.pack_into(">I", out, bsec.offset + 4, new_len)
+    struct.pack_into(">I", out, bsec.offset + 20, 0)
+    out[content_off:content_end] = new_text
+    out[content_end:erase_to] = b"\xff" * (erase_to - content_end)
+    if region_end is not None and new_end != region_end:
+        struct.pack_into(">II", out, new_end, PAD_MAGIC, region_end - new_end - 8)
+
+    # Read the result back: the new text is there and nothing else moved.
+    result = bytes(out)
+    if len(result) != IMAGE_SIZE:
+        raise ImageError("internal: patched image changed size")
+    new_sections = parse_image(result)
     new_bsec = find_file_section(new_sections, BOOTCONF_TXT)
-    if new_bsec is None:
-        die("internal: patched image lost bootconf.txt section")
-    got = read_file_content(bytes(out), new_bsec)
-    if got != new_text:
-        die(f"internal: patched bootconf.txt readback mismatch "
-            f"({len(got)} vs {len(new_text)})")
-    return bytes(out)
+    if new_bsec is None or read_file_content(result, new_bsec) != new_text:
+        raise ImageError("internal: patched bootconf.txt does not read back")
+    if result[:bsec.offset] != image[:bsec.offset] or result[erase_to:] != image[erase_to:]:
+        raise ImageError("internal: patch touched bytes outside bootconf.txt")
+
+    def others(secs: list[Section]) -> list[tuple[int, int, int, str]]:
+        return [(s.magic, s.offset, s.length, s.filename) for s in secs
+                if not (bsec.offset <= s.offset < erase_to)]
+    if others(new_sections) != others(sections):
+        raise ImageError("internal: patch moved other sections")
+    return result
+
+
+# ── Base .bin acquisition ────────────────────────────────────────────
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 16), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def is_pinned_image(path: Path) -> bool:
+    try:
+        return (path.is_file() and path.stat().st_size == IMAGE_SIZE
+                and sha256_file(path) == PIN_SHA256)
+    except OSError:
+        return False
+
+
+def find_local_base_bin() -> Path | None:
+    """An installed or cached copy of the pinned image. A file with the
+    right name and the wrong content is never used."""
+    for d in SEARCH_DIRS + [CACHE_DIR]:
+        cand = d / PIN_NAME
+        if not cand.is_file():
+            continue
+        if is_pinned_image(cand):
+            return cand
+        note(f"ignoring {cand}: its sha256 is not that of the pinned image")
+    return None
+
+
+def fetch_base_bin() -> Path:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        die(f"cannot create {CACHE_DIR}: {e}")
+    target = CACHE_DIR / PIN_NAME
+    note(f"downloading {PIN_URL}")
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    try:
+        with urllib.request.urlopen(PIN_URL, timeout=60) as r, \
+             open(tmp, "wb") as out:
+            shutil.copyfileobj(r, out)
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        die(f"download {PIN_URL}: {e}\n  The download needs the network and a "
+            f"CA bundle (package ca-certificates). Alternatively fetch the "
+            f"file elsewhere and pass it with --bin FILE; its sha256 must be\n"
+            f"  {PIN_SHA256}")
+    size = tmp.stat().st_size
+    got = sha256_file(tmp)
+    if size != IMAGE_SIZE or got != PIN_SHA256:
+        tmp.unlink(missing_ok=True)
+        die(f"downloaded image does not match the pin ({size} bytes):\n"
+            f"  got      {got}\n  expected {PIN_SHA256}")
+    os.replace(tmp, target)
+    return target
+
+
+def resolve_base_bin(override: str | None) -> Path:
+    if override:
+        p = Path(override)
+        if not p.is_file():
+            die(f"--bin {override}: not a file")
+        if p.stat().st_size != IMAGE_SIZE:
+            die(f"--bin {override}: size {p.stat().st_size}, expected {IMAGE_SIZE}")
+        digest = sha256_file(p)
+        if digest == PIN_SHA256:
+            note(f"--bin {override}: this is the pinned image {PIN_NAME}")
+        else:
+            note(f"--bin {override}: not the pinned image; used on your "
+                 f"authority (sha256 {digest})")
+        return p
+    local = find_local_base_bin()
+    if local is not None:
+        return local
+    return fetch_base_bin()
 
 
 # ── bootconf.txt manipulation ────────────────────────────────────────
+
+KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
+
+
+def check_kv(key: str, value: str) -> None:
+    if not KEY_RE.match(key):
+        die(f"bad setting name {key!r} (letters, digits and '_' only)")
+    if not value or not all(0x20 <= ord(c) < 0x7F for c in value):
+        die(f"bad value for {key}: printable ASCII on one line is required")
+
+
+SECTION_RE = re.compile(r"\[[^\[\]]+\]\Z")
+
+
+def read_config_file(path: str) -> str:
+    """A complete bootconf.txt supplied with --config, checked line by
+    line: blank, #comment, [section] or KEY=VALUE."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as e:
+        die(f"--config {path}: {e}")
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        die(f"--config {path}: not plain ASCII")
+    if not text.strip():
+        die(f"--config {path}: empty")
+    for n, line in enumerate(text.split("\n"), 1):
+        s = line.strip()
+        if not s or s.startswith("#") or SECTION_RE.match(s):
+            continue
+        key, eq, value = s.partition("=")
+        if (not eq or not KEY_RE.match(key.strip())
+                or not all(0x20 <= ord(c) < 0x7F for c in line)):
+            die(f"--config {path}: line {n} is not a bootloader setting")
+    return text if text.endswith("\n") else text + "\n"
+
 
 def set_kv(text: str, key: str, value: str) -> str:
     lines = text.splitlines() if text else []
@@ -353,48 +581,6 @@ def remove_kv(text: str, key: str) -> str:
     return ("\n".join(out) + "\n") if out else ""
 
 
-# ── Pending update read ──────────────────────────────────────────────
-
-def read_pending(boot: Path) -> str | None:
-    upd = boot / "pieeprom.upd"
-    if not upd.is_file():
-        return None
-    data = upd.read_bytes()
-    if len(data) != IMAGE_SIZE:
-        return f"(pieeprom.upd present but wrong size {len(data)})"
-    sections = parse_image(data)
-    bsec = find_file_section(sections, BOOTCONF_TXT)
-    if bsec is None:
-        return "(pieeprom.upd present but no bootconf.txt — corrupt?)"
-    return read_file_content(data, bsec).decode("ascii", "replace")
-
-
-# ── Image write to boot partition ────────────────────────────────────
-
-def write_pieeprom_upd(boot: Path, image: bytes) -> tuple[Path, Path]:
-    upd = boot / "pieeprom.upd"
-    sig = boot / "pieeprom.sig"
-    upd_tmp = upd.with_suffix(upd.suffix + ".tmp")
-    sig_tmp = sig.with_suffix(sig.suffix + ".tmp")
-    upd_tmp.write_bytes(image)
-    sig_tmp.write_text(hashlib.sha256(image).hexdigest() + "\n")
-    os.replace(upd_tmp, upd)
-    os.replace(sig_tmp, sig)
-    # Best-effort flush; FAT doesn't need fsyncfs but doesn't hurt
-    try:
-        fd = os.open(str(boot), os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
-    subprocess.run(["sync"], check=False)
-    return upd, sig
-
-
-# ── High-level operations ────────────────────────────────────────────
-
 def build_target_config(current: str, kvs: list[tuple[str, str | None]]) -> str:
     """Apply a series of (key, value) edits. value=None means remove."""
     text = current
@@ -406,109 +592,312 @@ def build_target_config(current: str, kvs: list[tuple[str, str | None]]) -> str:
     return text
 
 
-def apply_config(boot: Path, base_bin: Path, kvs: list[tuple[str, str | None]]) -> str:
-    """Patch base_bin with kvs applied to its bootconf.txt; write
-    pieeprom.upd / pieeprom.sig to boot. Return the resulting
-    bootconf.txt text."""
+# ── Queued update on the boot partition ──────────────────────────────
+
+def read_pending(boot: Path) -> tuple[bytes | None, str | None]:
+    """(image, problem): the queued pieeprom.upd, or why it is unusable.
+    (None, None) means there is none."""
+    upd = boot / UPD_NAME
+    if not upd.is_file():
+        return None, None
+    data = upd.read_bytes()
+    try:
+        read_bootconf(data)
+    except ImageError as e:
+        return None, f"{upd} is not a usable bootloader image ({e})"
+    return data, None
+
+
+def sig_matches(boot: Path, image: bytes) -> bool:
+    try:
+        first = (boot / SIG_NAME).read_text(errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return False
+    return first == hashlib.sha256(image).hexdigest()
+
+
+def write_pieeprom_upd(boot: Path, image: bytes) -> tuple[Path, Path]:
+    """Write the pair. pieeprom.sig holds the sha256 of the image on the
+    first line and `ts: <unix time>` on the second."""
+    upd = boot / UPD_NAME
+    sig = boot / SIG_NAME
+    upd_tmp = boot / "pieeprom.tmp"
+    sig_tmp = boot / "piesig.tmp"
+    try:
+        # Without its .sig a half-written .upd is never applied.
+        sig.unlink(missing_ok=True)
+        upd_tmp.write_bytes(image)
+        os.replace(upd_tmp, upd)
+        sig_tmp.write_text(hashlib.sha256(image).hexdigest() + "\n"
+                           + f"ts: {int(time.time())}\n")
+        os.replace(sig_tmp, sig)
+    except OSError as e:
+        for leftover in (upd_tmp, sig_tmp):
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                pass
+        die(f"writing the update to {boot}: {e}")
+    try:
+        fd = os.open(str(boot), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    try:
+        subprocess.run(["sync"], check=False)
+    except OSError:
+        pass
+    if upd.read_bytes() != image or not sig_matches(boot, image):
+        die(f"read-back of {upd} / {sig} failed; run `pi5-netboot-config cancel`")
+    return upd, sig
+
+
+# ── High-level operations ────────────────────────────────────────────
+
+def apply_config(boot: Path, base_bin: Path, kvs: list[tuple[str, str | None]],
+                 config_file: str | None = None) -> str:
+    """Queue base_bin with kvs applied to the starting configuration.
+    Returns the resulting bootconf.txt text."""
     base = base_bin.read_bytes()
-    sections = parse_image(base)
-    bsec = find_file_section(sections, BOOTCONF_TXT)
-    if bsec is None:
-        die(f"base image {base_bin} has no bootconf.txt")
-    current = read_file_content(base, bsec).decode("ascii", "replace")
+    if len(base) != IMAGE_SIZE:
+        die(f"{base_bin}: size {len(base)}, expected {IMAGE_SIZE}")
+    try:
+        default_conf = read_bootconf(base)
+    except ImageError as e:
+        die(f"{base_bin}: {e}")
+    built = require_not_older(base, str(base_bin))
+
+    pending, problem = read_pending(boot)
+    if problem:
+        note(f"{problem}; it will be replaced")
+    if config_file is not None:
+        current = read_config_file(config_file)
+        origin = f"the file {config_file}"
+        if pending is not None:
+            note(f"the update already queued in {boot / UPD_NAME} is replaced; "
+                 f"none of its settings are kept (--config)")
+    elif pending is not None:
+        current = read_bootconf(pending)
+        origin = f"the update already queued in {boot / UPD_NAME}"
+    else:
+        current = default_conf
+        origin = f"the default configuration of {base_bin.name}"
+
     new_text = build_target_config(current, kvs)
-    new_image = patch_bootconf(base, new_text.encode("ascii"))
+    try:
+        new_image = patch_bootconf(base, new_text.encode("ascii"))
+    except (ImageError, UnicodeEncodeError) as e:
+        die(f"{base_bin}: {e}; nothing was written")
     upd, sig = write_pieeprom_upd(boot, new_image)
-    sys.stdout.write(f"wrote {upd} ({len(new_image)} bytes)\n"
-                     f"wrote {sig}\n")
+    mfg = image_mfg_version(base)
+    sys.stdout.write(
+        f"wrote {upd} ({len(new_image)} bytes)\n"
+        f"wrote {sig}\n"
+        f"bootloader image: {base_bin.name}, built {utc(built)}, "
+        f"manufacturing version {mfg if mfg is not None else 'not declared'}\n"
+        f"configuration started from {origin}; settings stored in the\n"
+        f"EEPROM are not read and will be replaced by the text below.\n")
     return new_text
+
+
+def queued_footer() -> str:
+    return (
+        "\nThe bootloader applies this at the next boot if self-update is\n"
+        "enabled and it accepts the image (a board refuses an image whose\n"
+        "manufacturing version is lower than its own). After the reboot,\n"
+        "`pi5-netboot-config show` prints the build time of the bootloader\n"
+        "that ran. `pi5-netboot-config cancel` withdraws the update.\n")
 
 
 # ── Subcommands ──────────────────────────────────────────────────────
 
 USAGE = """\
-usage: pi5-netboot-config <command> [args]
+usage: pi5-netboot-config [--bin FILE] [--boot DIR] [--config FILE]
+                          <command> [args]
 
-  show                          Print the queued (pending) bootconf.txt
-                                from /boot/firmware/pieeprom.upd, if any.
-                                The currently-flashed config can't be
-                                read on jonerix (no rpi-eeprom-update).
+  show                          Print the running bootloader's build
+                                time and the update queued on the boot
+                                partition, if any. The configuration
+                                stored in the EEPROM is not read.
   enable <server-ip> [prefix]   Queue a TFTP-boot config. BOOT_ORDER is
-                                set to 0xf124 (USB → NETWORK → SD →
-                                restart) and TFTP_IP / TFTP_PREFIX are
-                                set. Prefix defaults to '2' (look in
-                                serial subdir, then root).
-  disable                       Queue a config that restores BOOT_ORDER
-                                to the Pi 5 factory default 0xf461
-                                (SD → NVME → USB → restart) and removes
-                                TFTP_IP / TFTP_PREFIX.
-  set KEY=VALUE                 Queue an arbitrary KEY=VALUE edit.
+                                set to 0xf124 (USB, then network, then
+                                SD, then restart) and TFTP_IP /
+                                TFTP_PREFIX are set. Prefix: 0 serial
+                                number directory, 1 TFTP_PREFIX_STR,
+                                2 MAC address directory (default 2).
+  disable                       Queue a config with BOOT_ORDER 0xf461
+                                (SD, then NVMe, then USB, then restart)
+                                and without TFTP_IP / TFTP_PREFIX.
+  set KEY=VALUE                 Queue one KEY=VALUE edit.
+  queued                        Print the bootconf.txt of the queued
+                                update. Exit 0 when one is queued, 3
+                                when none is, 4 when the queued file is
+                                not a usable image.
+  cancel                        Remove a queued update.
 
-Options (before the subcommand):
-  --bin <path>                  Use a specific pieeprom-2712 .bin as
-                                the base image, instead of the local
-                                cache or the github fallback.
+Options (before the command):
+  --bin FILE    Use this BCM2712 pieeprom image instead of the pinned
+                one (""" + PIN_NAME + """). It is not checked against
+                a known hash; its sha256 is printed.
+  --boot DIR    Use DIR as the mounted boot partition instead of
+                looking for it.
+  --config FILE Start enable, disable or set from the bootconf.txt in
+                FILE (for example the running configuration) instead of
+                a queued update or the image default. An update that is
+                already queued is replaced: none of its settings are
+                kept.
 
-This writes /boot/firmware/pieeprom.upd plus its sha256 in pieeprom.sig.
-The Pi 5 bootloader picks them up on next reboot, verifies the sha256,
-and flashes the SPI EEPROM. If the verification fails the bootloader
-falls back to the previous EEPROM, so a bad write won't brick.
+enable, disable and set write pieeprom.upd and pieeprom.sig (sha256 and
+time stamp) to the boot partition. A bootloader with self-update enabled
+applies them at the next boot; no recovery.bin is written. The queued
+configuration starts from --config FILE, else from an update that is
+already queued, else from the image's default bootconf.txt: settings
+stored in the EEPROM are not read and are replaced as a whole.
+pi5-wake-on-power changes an update that is already queued and passes
+the running configuration with --config only when none is.
+
+The tool refuses to queue an image older than the running bootloader,
+and refuses when either build time cannot be determined. The pinned
+image is downloaded once to /var/cache/jonerix/pi5-eeprom and every copy
+is checked against its sha256 before use.
 """
 
 
-def cmd_show(_args: list[str], _bin: str | None) -> int:
-    with BootMount() as boot:
-        pending = read_pending(boot)
-    if pending is None:
-        sys.stdout.write("no pending pieeprom.upd on boot partition\n")
-        sys.stdout.write("(currently-flashed EEPROM config is not "
-                         "readable from jonerix userland)\n")
-        return 0
-    sys.stdout.write("pending pieeprom.upd bootconf.txt:\n")
-    sys.stdout.write(pending if pending.endswith("\n") else pending + "\n")
+# --config FILE, set by parse_argv
+CONFIG_FILE: str | None = None
+
+
+def cmd_show(args: list[str], _bin: str | None, boot_dir: str | None) -> int:
+    if args:
+        die("show takes no arguments", 2)
+    running = running_build_timestamp()
+    if running is None:
+        sys.stdout.write(f"running bootloader: build time not readable "
+                         f"({DT_BOOTLOADER}/build-timestamp)\n")
+    else:
+        sys.stdout.write(f"running bootloader: built {utc(running)} ({running})\n")
+    sys.stdout.write("EEPROM configuration: not read by this tool\n")
+    with BootMount(boot_dir, write=False) as boot:
+        pending, problem = read_pending(boot)
+        if problem:
+            sys.stdout.write(f"queued update: {problem}\n")
+            return 1
+        if pending is None:
+            sys.stdout.write("queued update: none\n")
+            return 0
+        built = image_build_timestamp(pending)
+        mfg = image_mfg_version(pending)
+        sys.stdout.write(f"queued update: {boot / UPD_NAME}\n")
+        sys.stdout.write("  image built: "
+                         + (f"{utc(built)} ({built})" if built is not None else "unknown") + "\n")
+        sys.stdout.write("  manufacturing version: "
+                         + (str(mfg) if mfg is not None else "not declared") + "\n")
+        sys.stdout.write("  pieeprom.sig: "
+                         + ("matches" if sig_matches(boot, pending)
+                            else "MISSING OR WRONG (the bootloader will ignore the update)") + "\n")
+        if running is not None and built is not None:
+            if built < running:
+                sys.stdout.write("  WARNING: older than the running bootloader; "
+                                 "remove it with `pi5-netboot-config cancel`\n")
+            elif built == running:
+                sys.stdout.write("  same build as the running bootloader "
+                                 "(applied already, or only the configuration differs)\n")
+        sys.stdout.write("  bootconf.txt:\n")
+        text = read_bootconf(pending)
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
     return 0
 
 
-def cmd_enable(args: list[str], bin_override: str | None) -> int:
-    if not args:
-        die("enable requires <server-ip>")
-    server = args[0]
+def cmd_enable(args: list[str], bin_override: str | None, boot_dir: str | None) -> int:
+    if not args or len(args) > 2:
+        die("enable requires <server-ip> [prefix]", 2)
+    try:
+        server = str(ipaddress.IPv4Address(args[0]))
+    except ValueError:
+        die(f"enable: {args[0]!r} is not an IPv4 address", 2)
     prefix = args[1] if len(args) > 1 else "2"
+    if prefix not in ("0", "1", "2"):
+        die("enable: prefix must be 0, 1 or 2", 2)
     base_bin = resolve_base_bin(bin_override)
-    with BootMount() as boot:
+    with BootMount(boot_dir) as boot:
         new_text = apply_config(boot, base_bin, [
             ("BOOT_ORDER", "0xf124"),
             ("TFTP_IP", server),
             ("TFTP_PREFIX", prefix),
-        ])
+        ], CONFIG_FILE)
     sys.stdout.write("\nqueued bootconf.txt:\n")
     sys.stdout.write(new_text)
-    sys.stdout.write(f"\nReboot to net-boot from {server}.\n")
+    sys.stdout.write(queued_footer())
     return 0
 
 
-def cmd_disable(_args: list[str], bin_override: str | None) -> int:
+def cmd_disable(args: list[str], bin_override: str | None, boot_dir: str | None) -> int:
+    if args:
+        die("disable takes no arguments", 2)
     base_bin = resolve_base_bin(bin_override)
-    with BootMount() as boot:
+    with BootMount(boot_dir) as boot:
         new_text = apply_config(boot, base_bin, [
             ("BOOT_ORDER", "0xf461"),
             ("TFTP_IP", None),
             ("TFTP_PREFIX", None),
-        ])
+        ], CONFIG_FILE)
     sys.stdout.write("\nqueued bootconf.txt:\n")
     sys.stdout.write(new_text)
+    sys.stdout.write(queued_footer())
     return 0
 
 
-def cmd_set(args: list[str], bin_override: str | None) -> int:
-    if not args or "=" not in args[0]:
-        die("set requires KEY=VALUE")
+def cmd_set(args: list[str], bin_override: str | None, boot_dir: str | None) -> int:
+    if len(args) != 1 or "=" not in args[0]:
+        die("set requires exactly one KEY=VALUE", 2)
     key, _, value = args[0].partition("=")
+    key, value = key.strip(), value.strip()
+    check_kv(key, value)
     base_bin = resolve_base_bin(bin_override)
-    with BootMount() as boot:
-        new_text = apply_config(boot, base_bin, [(key.strip(), value.strip())])
+    with BootMount(boot_dir) as boot:
+        new_text = apply_config(boot, base_bin, [(key, value)], CONFIG_FILE)
     sys.stdout.write("\nqueued bootconf.txt:\n")
     sys.stdout.write(new_text)
+    sys.stdout.write(queued_footer())
+    return 0
+
+
+def cmd_queued(args: list[str], _bin: str | None, boot_dir: str | None) -> int:
+    """The bootconf.txt of the queued update on stdout: exit 0; 3 when
+    nothing is queued; 4 when the queued file is not a usable image."""
+    if args:
+        die("queued takes no arguments", 2)
+    with BootMount(boot_dir, write=False) as boot:
+        pending, problem = read_pending(boot)
+    if problem:
+        note(problem)
+        return 4
+    if pending is None:
+        return 3
+    text = read_bootconf(pending)
+    sys.stdout.write(text if not text or text.endswith("\n") else text + "\n")
+    return 0
+
+
+def cmd_cancel(args: list[str], _bin: str | None, boot_dir: str | None) -> int:
+    if args:
+        die("cancel takes no arguments", 2)
+    removed = False
+    with BootMount(boot_dir) as boot:
+        for name in (SIG_NAME, UPD_NAME):
+            p = boot / name
+            if p.is_file():
+                try:
+                    p.unlink()
+                except OSError as e:
+                    die(f"cannot remove {p}: {e}")
+                sys.stdout.write(f"removed {p}\n")
+                removed = True
+    if not removed:
+        sys.stdout.write("no queued update\n")
     return 0
 
 
@@ -517,47 +906,69 @@ COMMANDS = {
     "enable":  cmd_enable,
     "disable": cmd_disable,
     "set":     cmd_set,
+    "queued":  cmd_queued,
+    "cancel":  cmd_cancel,
 }
 
 
-def parse_argv(argv: list[str]) -> tuple[str, list[str], str | None]:
-    """Tiny argv parser: --bin <path> may appear before the subcommand."""
+def parse_argv(argv: list[str]) -> tuple[str, list[str], str | None, str | None]:
+    """Tiny argv parser: options may appear before the subcommand."""
+    global CONFIG_FILE
+    CONFIG_FILE = None
     bin_override: str | None = None
+    boot_dir: str | None = None
     i = 1
     while i < len(argv) and argv[i].startswith("-"):
         a = argv[i]
-        if a in ("-h", "--help", "help"):
+        if a in ("-h", "--help"):
             sys.stdout.write(USAGE)
             sys.exit(0)
-        if a == "--bin":
+        if a in ("--bin", "--boot", "--config"):
             if i + 1 >= len(argv):
-                die("--bin requires a path")
-            bin_override = argv[i + 1]
+                die(f"{a} requires an argument", 2)
+            if a == "--bin":
+                bin_override = argv[i + 1]
+            elif a == "--boot":
+                boot_dir = argv[i + 1]
+            else:
+                CONFIG_FILE = argv[i + 1]
             i += 2
             continue
         if a.startswith("--bin="):
             bin_override = a[len("--bin="):]
             i += 1
             continue
-        die(f"unknown option: {a}")
+        if a.startswith("--boot="):
+            boot_dir = a[len("--boot="):]
+            i += 1
+            continue
+        if a.startswith("--config="):
+            CONFIG_FILE = a[len("--config="):]
+            i += 1
+            continue
+        die(f"unknown option: {a}", 2)
     if i >= len(argv):
-        sys.stdout.write(USAGE)
+        sys.stderr.write(USAGE)
         sys.exit(2)
-    return argv[i], argv[i + 1:], bin_override
+    return argv[i], argv[i + 1:], bin_override, boot_dir
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 2:
+    cmd, args, bin_override, boot_dir = parse_argv(argv)
+    if cmd == "help":
         sys.stdout.write(USAGE)
-        return 2
-    cmd, args, bin_override = parse_argv(argv)
+        return 0
     handler = COMMANDS.get(cmd)
     if not handler:
-        sys.stdout.write(USAGE)
+        sys.stderr.write(USAGE)
         die(f"unknown command: {cmd}", 2)
-    if cmd != "show" and os.geteuid() != 0:
+    if cmd not in ("show", "queued") and boot_dir is None and os.geteuid() != 0:
         die("must run as root for write commands")
-    return handler(args, bin_override)
+    try:
+        return handler(args, bin_override, boot_dir)
+    except ImageError as e:
+        die(str(e))
+    return 1
 
 
 if __name__ == "__main__":

@@ -2,14 +2,14 @@
 
 use std::cmp;
 use std::io;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::config::{CarpNodeConfig, Config};
 use crate::dataplane::LoadFilter;
 use crate::iface::InterfaceRuntime;
 use crate::io::{
-    default_peer, default_peer6, AdvertisementTransport, AdvertisementTransport6, RawCarpSocket,
-    RawCarpSocket6, ReceivedAdvertisement, ReceivedAdvertisement6, CARP_TTL,
+    default_peer, default_peer6, replay_cookie, AdvertisementTransport, AdvertisementTransport6,
+    RawCarpSocket, RawCarpSocket6, ReceivedAdvertisement, ReceivedAdvertisement6, CARP_TTL,
 };
 use crate::proto::{carp_hmac_sha1_mixed, verify_digest, CarpHeader, HmacMode};
 use crate::state::{advertisement_interval, CarpState, Decision, LocalNode, RemoteAdvertisement};
@@ -24,7 +24,10 @@ where
     let effective_interface = runtime.name().to_string();
     let sockets = (|| -> io::Result<(Option<RawCarpSocket>, Option<RawCarpSocket6>)> {
         let socket4 = if !cfg.vips.is_empty() || cfg.peer.is_some() {
-            Some(RawCarpSocket::open_v4_for_interface(&effective_interface)?)
+            Some(RawCarpSocket::open_v4_for_interface(
+                &effective_interface,
+                default_peer(cfg.peer),
+            )?)
         } else {
             None
         };
@@ -70,8 +73,7 @@ pub struct CarpDaemon {
 
 struct NodeRuntime {
     node: LocalNode,
-    replay: ReplayWindow,
-    last_sent_counter: Option<[u8; 8]>,
+    cookie: Option<[u8; 8]>,
     next_advertisement: Option<Instant>,
     master_down: Option<Instant>,
 }
@@ -108,6 +110,7 @@ impl CarpDaemon {
         F: Fn() -> bool,
     {
         for node in &mut self.nodes {
+            node.cookie = Some(replay_cookie()?);
             node.node.start();
             node.master_down = Some(Instant::now() + node.node.master_down_timeout());
         }
@@ -287,7 +290,17 @@ impl CarpDaemon {
         if packet.ttl != CARP_TTL as u8 {
             return None;
         }
-        if packet.destination != default_peer(self.cfg.peer) {
+        // With a group as peer, what was sent to that group; with a unicast
+        // peer, what was sent to this node itself (the kernel delivers
+        // nothing else that is not multicast). OpenBSD compares only whether
+        // both are multicast.
+        let peer = default_peer(self.cfg.peer);
+        let for_us = if peer.is_multicast() {
+            packet.destination == peer
+        } else {
+            !packet.destination.is_multicast()
+        };
+        if !for_us {
             return None;
         }
         self.accept_payload(packet.payload)
@@ -297,7 +310,13 @@ impl CarpDaemon {
         if packet.hop_limit != CARP_TTL as u8 {
             return None;
         }
-        if packet.destination != default_peer6(self.cfg.peer6) {
+        let peer = default_peer6(self.cfg.peer6);
+        let for_us = if peer.is_multicast() {
+            packet.destination == peer
+        } else {
+            !packet.destination.is_multicast()
+        };
+        if !for_us {
             return None;
         }
         self.accept_payload(packet.payload)
@@ -318,16 +337,19 @@ impl CarpDaemon {
             .nodes
             .iter()
             .position(|node| node.node.vhid == header.vhid)?;
-        if self.nodes[idx]
-            .last_sent_counter
-            .is_some_and(|counter| counter == header.counter)
-        {
-            return None;
-        }
         if !self.verify_hmac(&header) {
             return None;
         }
-        if !self.nodes[idx].replay.accept(header.counter) {
+        // The counter field is not a sequence number. OpenBSD sends one
+        // random value per virtual host in every advertisement and uses it
+        // on input only to know its own advertisement when the network hands
+        // it back (carp_proto_input_c: "replay or network loop detected").
+        // Any other authentic advertisement counts, whatever its counter:
+        // CARP does not protect against the replay of a recorded one.
+        if self.nodes[idx]
+            .cookie
+            .is_some_and(|cookie| cookie == header.counter)
+        {
             return None;
         }
         Some((idx, header))
@@ -400,7 +422,10 @@ impl CarpDaemon {
             .iter()
             .all(|node| node.node.state != CarpState::Master)
         {
-            runtime.cleanup(&self.cfg);
+            // Give up the addresses and the virtual MAC, and keep the link:
+            // in a child link mode the daemon listens on a link of its own
+            // making, which is removed only when the daemon ends.
+            runtime.enter_backup(&self.cfg)?;
             self.runtime_active = false;
         }
         self.sync_load_filter(load_filter)
@@ -412,17 +437,8 @@ impl CarpDaemon {
         socket4: Option<&RawCarpSocket>,
         socket6: Option<&RawCarpSocket6>,
     ) -> io::Result<()> {
-        let counter = replay_counter();
-        let vhid = self.nodes[idx].node.vhid;
         let advskew = self.nodes[idx].node.advskew;
-        let packet = build_advertisement_packet(
-            &self.cfg,
-            vhid,
-            self.cfg.advbase,
-            advskew,
-            self.effective_demote(),
-            counter,
-        );
+        let packet = self.advertisement(idx, self.cfg.advbase, advskew)?;
         if let Some(socket) = socket4 {
             match socket.send_advertisement(default_peer(self.cfg.peer), &packet) {
                 Ok(_) => self.record_send_success(),
@@ -436,8 +452,34 @@ impl CarpDaemon {
                 Err(_) => self.record_send_error(),
             }
         }
-        self.nodes[idx].last_sent_counter = Some(counter);
         Ok(())
+    }
+
+    /// The advertisement of node `idx` as it goes on the wire. Its counter
+    /// field carries the node's cookie, drawn on first use and then kept, as
+    /// OpenBSD's carp_prepare_ad() does.
+    fn advertisement(
+        &mut self,
+        idx: usize,
+        advbase: u8,
+        advskew: u8,
+    ) -> io::Result<[u8; crate::proto::CARP_HEADER_LEN]> {
+        let cookie = match self.nodes[idx].cookie {
+            Some(cookie) => cookie,
+            None => {
+                let cookie = replay_cookie()?;
+                self.nodes[idx].cookie = Some(cookie);
+                cookie
+            }
+        };
+        Ok(build_advertisement_packet(
+            &self.cfg,
+            self.nodes[idx].node.vhid,
+            advbase,
+            advskew,
+            self.effective_demote(),
+            cookie,
+        ))
     }
 
     fn send_bow_out_advertisements(
@@ -449,22 +491,13 @@ impl CarpDaemon {
             if self.nodes[idx].node.state != CarpState::Master {
                 continue;
             }
-            let counter = replay_counter();
-            let packet = build_advertisement_packet(
-                &self.cfg,
-                self.nodes[idx].node.vhid,
-                255,
-                255,
-                self.effective_demote(),
-                counter,
-            );
+            let packet = self.advertisement(idx, 255, 255)?;
             if let Some(socket) = socket4 {
                 let _ = socket.send_advertisement(default_peer(self.cfg.peer), &packet);
             }
             if let Some(socket) = socket6 {
                 let _ = socket.send_advertisement6(default_peer6(self.cfg.peer6), &packet);
             }
-            self.nodes[idx].last_sent_counter = Some(counter);
         }
         Ok(())
     }
@@ -613,26 +646,10 @@ impl NodeRuntime {
                 cfg.demote,
                 cfg.preempt,
             ),
-            replay: ReplayWindow::default(),
-            last_sent_counter: None,
+            cookie: None,
             next_advertisement: None,
             master_down: None,
         }
-    }
-}
-
-#[derive(Default)]
-struct ReplayWindow {
-    highest: Option<[u8; 8]>,
-}
-
-impl ReplayWindow {
-    fn accept(&mut self, counter: [u8; 8]) -> bool {
-        if self.highest.is_some_and(|highest| counter <= highest) {
-            return false;
-        }
-        self.highest = Some(counter);
-        true
     }
 }
 
@@ -647,14 +664,6 @@ fn cap_poll_interval(timeout: Duration) -> Duration {
     timeout.min(Duration::from_millis(250))
 }
 
-fn replay_counter() -> [u8; 8] {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    nanos.to_be_bytes()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,13 +672,107 @@ mod tests {
     use crate::proto::{passphrase_to_key, CARP_HEADER_LEN};
     use std::net::Ipv4Addr;
 
+    // An advertisement captured from OpenBSD 7.8: vhid 42, advskew 100,
+    // passphrase "interop-pass", address 10.0.253.42.
+    const OPENBSD_ADVERTISEMENT: [u8; CARP_HEADER_LEN] = [
+        0x21, 0x2a, 0x64, 0x07, 0x00, 0x01, 0xd2, 0x1b, 0x98, 0xbb, 0xdb, 0x7d, 0xa8, 0xdd, 0xc1,
+        0x19, 0x2c, 0xd5, 0x67, 0xa8, 0xf4, 0x3f, 0x54, 0xfe, 0x6c, 0x2a, 0xa1, 0x7c, 0xeb, 0x57,
+        0xd3, 0x20, 0xef, 0xaf, 0x30, 0xf5,
+    ];
+
+    fn received(payload: &[u8]) -> ReceivedAdvertisement {
+        ReceivedAdvertisement {
+            source: Ipv4Addr::new(10, 0, 253, 43),
+            destination: CARP_IPV4_MULTICAST,
+            ttl: CARP_TTL as u8,
+            payload: payload.to_vec(),
+        }
+    }
+
     #[test]
-    fn replay_window_rejects_duplicate_and_older_counters() {
-        let mut replay = ReplayWindow::default();
-        assert!(replay.accept([0, 0, 0, 0, 0, 0, 0, 2]));
-        assert!(!replay.accept([0, 0, 0, 0, 0, 0, 0, 2]));
-        assert!(!replay.accept([0, 0, 0, 0, 0, 0, 0, 1]));
-        assert!(replay.accept([0, 0, 0, 0, 0, 0, 0, 3]));
+    fn every_advertisement_of_an_openbsd_master_is_accepted() {
+        // OpenBSD puts the same value in the counter field of every
+        // advertisement of a virtual host, so a backup has to accept the
+        // same counter again and again to keep following its master.
+        let mut daemon = CarpDaemon::new(test_config());
+        for round in 0..5 {
+            let accepted = daemon.accept_packet(received(&OPENBSD_ADVERTISEMENT));
+            let (idx, header) = accepted.unwrap_or_else(|| panic!("round {round} refused"));
+            assert_eq!(idx, 0);
+            assert_eq!(header.advskew, 100);
+        }
+    }
+
+    #[test]
+    fn a_master_with_a_lower_counter_is_followed() {
+        // The next master, or the same one after a restart, starts from a
+        // value of its own that may well be lower.
+        let mut daemon = CarpDaemon::new(test_config());
+        let high = [0xff, 0, 0, 0, 0, 0, 0, 9];
+        let low = [0, 0, 0, 0, 0, 0, 0, 3];
+        assert!(daemon
+            .accept_packet(received_packet(42, 100, high, CARP_TTL as u8))
+            .is_some());
+        assert!(daemon
+            .accept_packet(received_packet(42, 100, low, CARP_TTL as u8))
+            .is_some());
+        assert!(daemon
+            .accept_packet(received_packet(42, 100, high, CARP_TTL as u8))
+            .is_some());
+    }
+
+    #[test]
+    fn own_advertisement_coming_back_is_dropped() {
+        let mut daemon = CarpDaemon::new(test_config());
+        let sent = daemon.advertisement(0, 1, 50).unwrap();
+        let cookie = CarpHeader::parse(&sent).unwrap().counter;
+
+        assert!(daemon.accept_packet(received(&sent)).is_none());
+        // The same fields from a node with another cookie are a peer's.
+        let mut other = cookie;
+        other[7] ^= 1;
+        assert!(daemon
+            .accept_packet(received_packet(42, 50, other, CARP_TTL as u8))
+            .is_some());
+    }
+
+    #[test]
+    fn cookie_is_random_nonzero_and_kept_for_every_advertisement() {
+        let mut daemon = CarpDaemon::new(test_config());
+        let first = CarpHeader::parse(&daemon.advertisement(0, 1, 50).unwrap()).unwrap();
+        let second = CarpHeader::parse(&daemon.advertisement(0, 1, 50).unwrap()).unwrap();
+        let bow_out = CarpHeader::parse(&daemon.advertisement(0, 255, 255).unwrap()).unwrap();
+        assert_ne!(first.counter, [0; 8]);
+        assert_eq!(first.counter, second.counter);
+        assert_eq!(first.counter, bow_out.counter);
+        assert_eq!(bow_out.advbase, 255);
+
+        // The digest covers the cookie.
+        let expected = carp_hmac_sha1_mixed(
+            &daemon.cfg.key,
+            42,
+            &daemon.cfg.vips,
+            &[],
+            &first.counter,
+            HmacMode::NoV6LinkLocal,
+        );
+        assert_eq!(first.digest, expected);
+
+        // Another instance, as after a restart, has another cookie.
+        let mut restarted = CarpDaemon::new(test_config());
+        let again = CarpHeader::parse(&restarted.advertisement(0, 1, 50).unwrap()).unwrap();
+        assert_ne!(again.counter, first.counter);
+
+        // Each virtual host has its own.
+        let mut cfg = test_config();
+        cfg.nodes.push(CarpNodeConfig {
+            vhid: 43,
+            advskew: 0,
+        });
+        let mut two = CarpDaemon::new(cfg);
+        let a = CarpHeader::parse(&two.advertisement(0, 1, 50).unwrap()).unwrap();
+        let b = CarpHeader::parse(&two.advertisement(1, 1, 0).unwrap()).unwrap();
+        assert_ne!(a.counter, b.counter);
     }
 
     #[test]
@@ -683,11 +786,21 @@ mod tests {
     }
 
     #[test]
-    fn packet_acceptance_enforces_ttl_auth_vhid_and_replay() {
+    fn packet_acceptance_enforces_ttl_auth_and_vhid() {
         let mut daemon = CarpDaemon::new(test_config());
         let packet = received_packet(42, 100, [0, 0, 0, 0, 0, 0, 0, 1], CARP_TTL as u8);
         assert!(daemon.accept_packet(packet.clone()).is_some());
-        assert!(daemon.accept_packet(packet).is_none());
+
+        // One changed bit of the digest, with the checksum made right again.
+        let mut header = CarpHeader::parse(&packet.payload).unwrap();
+        header.digest[0] ^= 1;
+        let forged = header.with_computed_checksum().encode();
+        assert!(daemon.accept_packet(received(&forged)).is_none());
+        // One changed bit of the counter, which the digest covers.
+        let mut header = CarpHeader::parse(&packet.payload).unwrap();
+        header.counter[7] ^= 1;
+        let forged = header.with_computed_checksum().encode();
+        assert!(daemon.accept_packet(received(&forged)).is_none());
 
         assert!(daemon
             .accept_packet(received_packet(42, 100, [0, 0, 0, 0, 0, 0, 0, 2], 1))
@@ -700,6 +813,49 @@ mod tests {
                 CARP_TTL as u8
             ))
             .is_none());
+    }
+
+    #[test]
+    fn unicast_peer_mode_takes_what_is_addressed_to_this_node() {
+        // With peer=ADDRESS each node sends to the other's address, so what
+        // arrives is addressed to this node, not to the configured peer.
+        let mut cfg = test_config();
+        cfg.peer = Some(Ipv4Addr::new(10, 0, 253, 43));
+        let mut daemon = CarpDaemon::new(cfg);
+        let mut packet = received_packet(42, 100, [0, 0, 0, 0, 0, 0, 0, 1], CARP_TTL as u8);
+        packet.destination = Ipv4Addr::new(10, 0, 253, 41);
+        assert!(daemon.accept_packet(packet.clone()).is_some());
+        // As in OpenBSD, a multicast advertisement is not for a virtual host
+        // with a unicast peer, nor a unicast one for one with a group.
+        packet.destination = CARP_IPV4_MULTICAST;
+        assert!(daemon.accept_packet(packet.clone()).is_none());
+
+        let mut daemon = CarpDaemon::new(test_config());
+        assert!(daemon.accept_packet(packet.clone()).is_some());
+        packet.destination = Ipv4Addr::new(10, 0, 253, 41);
+        assert!(daemon.accept_packet(packet).is_none());
+    }
+
+    #[test]
+    fn unicast_peer6_mode_takes_what_is_addressed_to_this_node() {
+        let mut cfg = test_config();
+        cfg.peer6 = Some("fe80::43".parse().unwrap());
+        let mut daemon = CarpDaemon::new(cfg);
+        let payload = received_packet(42, 100, [0, 0, 0, 0, 0, 0, 0, 1], CARP_TTL as u8).payload;
+        let mut packet = ReceivedAdvertisement6 {
+            source: "fe80::43".parse().unwrap(),
+            destination: "fe80::41".parse().unwrap(),
+            hop_limit: CARP_TTL as u8,
+            payload,
+        };
+        assert!(daemon.accept_packet6(packet.clone()).is_some());
+        packet.destination = crate::io::CARP_IPV6_MULTICAST;
+        assert!(daemon.accept_packet6(packet.clone()).is_none());
+
+        let mut daemon = CarpDaemon::new(test_config());
+        assert!(daemon.accept_packet6(packet.clone()).is_some());
+        packet.destination = "fe80::41".parse().unwrap();
+        assert!(daemon.accept_packet6(packet).is_none());
     }
 
     #[test]

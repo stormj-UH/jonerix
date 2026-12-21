@@ -1,26 +1,23 @@
 #!/bin/openrc-run
-# ntp-bootstrap — set system clock via HTTP Date header before ntpd.
+# ntp-bootstrap — move a clock that is behind the package's build date
+# forward before ntpd and the TLS-using daemons start.
 #
-# Why: openntpd refuses to jump the clock by decades at cold boot
-# on RTC-less hardware (Raspberry Pi 5 etc.) — its default max-
-# adjustment threshold is much smaller than the 1970→today gap.
-# The old `ntpd -s` force-set mode was removed upstream. Meanwhile
-# tailscaled, dropbear, and any TLS-using daemon fail because certs
-# are "not yet valid" when clock is 1970.
+# Why: openntpd refuses to jump the clock by years at cold boot on a
+# host whose RTC is missing or flat, and tailscaled, dropbear and every
+# other TLS user fail while certificates are "not yet valid".
 #
-# This service runs /bin/ntp-set-http (HTTP Date header, no TLS)
-# BEFORE ntpd and tailscaled, getting the clock close enough that
-# those daemons' TLS works. ntpd then takes over for proper sync.
+# This service runs /bin/ntp-set-http BEFORE ntpd and tailscaled: from
+# the RTC, else from two agreeing HTTP Date headers of different
+# operators, else to the build date. ntpd then takes over.
 #
-# Idempotent: running with an already-correct clock is a no-op
-# (HTTP Date has 1-sec resolution, worst case ntpd smooths the tiny
-# offset).
+# A clock at or after the build date is left alone, so with a working
+# RTC (or a second start) the service does nothing; the clock is never
+# moved backwards.
 #
-# Exits 0 even if HTTP probe fails — failing boot here is worse
-# than starting with a wrong clock (which ntpd will eventually
-# correct via its slew behavior).
+# Exits 0 even when the clock could not be set: failing the boot here
+# is worse than starting with a wrong clock.
 
-description="Bootstrap system clock via HTTP Date header (for RTC-less hosts)"
+description="Move a clock that is behind the build date forward (RTC, HTTP Date headers)"
 
 depend() {
     need net
@@ -28,7 +25,7 @@ depend() {
 }
 
 start() {
-    ebegin "Bootstrapping clock via HTTP Date header"
+    ebegin "Checking the clock against the build date"
     /bin/ntp-set-http || true
     eend 0
 }

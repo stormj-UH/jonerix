@@ -14,13 +14,16 @@
 
 [package]
 name = "wayland"
-version = "1.25.0"
+version = "1.26.0"
+# 1.26.0: fixes a use-after-free / double destroy in for_each_helper
+# (commit e647f630, no CVE) and wayland-scanner's wl_message.types for
+# untyped new_id arguments.  Sonames unchanged.
 license = "MIT"
 description = "Core Wayland display-server protocol library (libwayland-client, libwayland-server, libwayland-cursor, libwayland-egl) + wayland-scanner code generator"
 
 [source]
-url = "https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.25.0/downloads/wayland-1.25.0.tar.xz"
-sha256 = "c065f040afdff3177680600f249727e41a1afc22fccf27222f15f5306faa1f03"
+url = "https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.26.0/downloads/wayland-1.26.0.tar.xz"
+sha256 = "64176eaa46e4969903e286f8e5ef8331affc17fdf03ac9b58381d2b23162b7a3"
 
 [build]
 # Meson + samurai, matching the rest of the freedesktop stack.
@@ -73,9 +76,8 @@ find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || t
 [depends]
 # Runtime:
 #   musl      — libc
-#   expat     — libwayland-server uses expat to parse protocol XML
-#               at runtime (wl_display::add_protocol_logger and the
-#               scanner's runtime fallback paths).
+#   expat     — wayland-scanner parses the protocol XML with expat
+#               (the libraries themselves do not link it).
 #   libffi    — libwayland-client/server use libffi for the dynamic
 #               request/event dispatch (the whole wire protocol is
 #               function pointers resolved at run time).

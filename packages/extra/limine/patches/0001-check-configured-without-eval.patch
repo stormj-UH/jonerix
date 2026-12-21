@@ -1,0 +1,34 @@
+jonerix: check the configured target toolchain without $(eval) in $(foreach)
+
+Not from upstream. jmake (1.2.8) runs the $(error) of an untaken ifneq
+branch when the block is $(eval)ed inside $(foreach), so every build
+stopped with "CC_FOR_TARGET differs from its configured value" although
+the values match. The same four checks as plain conditionals behave the
+same under GNU make and jmake. Drop this patch when jmake is fixed.
+
+--- a/GNUmakefile.in
++++ b/GNUmakefile.in
+@@ -110,12 +110,18 @@
+ override CONFIGURED_CFLAGS_FOR_TARGET := @CFLAGS_FOR_TARGET@
+ override CONFIGURED_LDFLAGS_FOR_TARGET := @LDFLAGS_FOR_TARGET@
+ 
+-override define CHECK_CONFIGURED
+-ifneq ($$($(1)),$$(CONFIGURED_$(1)))
+-    $$(error $(1) differs from its configured value, re-run configure with the new value instead)
++ifneq ($(CC_FOR_TARGET),$(CONFIGURED_CC_FOR_TARGET))
++    $(error CC_FOR_TARGET differs from its configured value, re-run configure with the new value instead)
+ endif
+-endef
+-$(foreach v,$(patsubst CONFIGURED_%,%,$(filter CONFIGURED_%,$(.VARIABLES))),$(eval $(call CHECK_CONFIGURED,$(v))))
++ifneq ($(LD_FOR_TARGET),$(CONFIGURED_LD_FOR_TARGET))
++    $(error LD_FOR_TARGET differs from its configured value, re-run configure with the new value instead)
++endif
++ifneq ($(CFLAGS_FOR_TARGET),$(CONFIGURED_CFLAGS_FOR_TARGET))
++    $(error CFLAGS_FOR_TARGET differs from its configured value, re-run configure with the new value instead)
++endif
++ifneq ($(LDFLAGS_FOR_TARGET),$(CONFIGURED_LDFLAGS_FOR_TARGET))
++    $(error LDFLAGS_FOR_TARGET differs from its configured value, re-run configure with the new value instead)
++endif
+ 
+ override BIOS_CFLAGS := @BIOS_CFLAGS@
+ export BIOS_CFLAGS

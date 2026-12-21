@@ -1,8 +1,10 @@
 [package]
 name = "bsdtar"
-version = "3.8.6-r7"
+version = "3.8.11"
 license = "Apache-2.0"
 description = "Compatibility package providing /bin/tar via libarchive bsdtar"
+# The version follows the libarchive package whose bsdtar this wraps; the
+# package itself has no source.
 # bsdtar is the system /bin/tar provider (via libarchive). Toybox's tar
 # applet is a minimal fallback. Claim /bin/tar away from it so jpkg
 # verify stays clean. Requires jpkg >= 1.0.4.

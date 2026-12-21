@@ -1,0 +1,45 @@
+#!/bin/openrc-run
+# tailscale-up -- ensure the tailscale tunnel is up once tailscaled is
+# running.  Example from jonerix-tailscale-update: copy it to
+# /etc/init.d/tailscale-up.
+#
+# Stopping this service leaves the tunnel as it is.  OpenRC stops it
+# whenever tailscaled is restarted without --nodeps (and at shutdown).  A
+# stop() that ran `tailscale down` made tailscaled keep "down"
+# (WantRunning=false) in its state, so it came back with the tunnel down
+# and a host reached over the tailnet was cut off.  To take the tunnel
+# down on purpose, run `tailscale down` yourself.
+#
+# start() is the original one: it runs `tailscale up` with no arguments.
+#
+# Designed to run in the `default` runlevel after `tailscaled` has
+# started in `boot`. Waits for the control socket to appear before
+# issuing the command so we don't race tailscaled startup.
+
+description="Bring the tailscale tunnel up after tailscaled starts"
+command="/bin/true"
+
+depend() {
+    need tailscaled
+    after net
+    keyword -jail -prefix -vserver
+}
+
+start_pre() {
+    i=0
+    while [ $i -lt 15 ] && [ ! -S /run/tailscale/tailscaled.sock ]; do
+        sleep 1
+        i=$((i+1))
+    done
+}
+
+start() {
+    ebegin "Bringing tailscale tunnel up"
+    /bin/tailscale up 2>&1
+    eend $?
+}
+
+stop() {
+    ebegin "Leaving the tailscale tunnel as it is (tailscale down takes it down)"
+    eend 0
+}

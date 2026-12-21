@@ -1,15 +1,18 @@
 [package]
 name = "libyaml"
-version = "0.2.5"
+version = "0.2.7"
 license = "MIT"
 description = "YAML 1.1 parser and emitter library"
 
 [source]
-url = "https://pyyaml.org/download/libyaml/yaml-0.2.5.tar.gz"
-sha256 = "c642ae9b75fee120b2d96c712538bd2cf283228d2337df2cf2988e3c02678ef4"
+url = "https://github.com/yaml/libyaml/releases/download/0.2.7/yaml-0.2.7.tar.gz"
+sha256 = "0c39256b8be0fc689f5c7bfdea1bc9f3fb1fd648468fd3cc6fd375e09ffb6f13"
 
 [build]
 system = "custom"
+# 0.2.6 limits collection nesting depth (CVE-2026-44842); 0.2.7 corrects
+# the libtool version of that release. The soname stays libyaml-0.so.2.
+# Upstream publishes this release on GitHub only.
 configure = """CC=clang \
 CFLAGS="-O2 -fPIC" \
 LDFLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=libunwind" \

@@ -1,21 +1,28 @@
 [package]
 name = "tmux"
-version = "3.6a-r1"
+version = "3.8a"
 license = "ISC"
 description = "Terminal multiplexer"
+# 3.8a: the 3.7 and 3.8 hardening without CVE ids (OSC 52 reply decoding
+# heap overwrite, unsanitised pane/window/session/buffer names reaching the
+# outer terminal, read-only client checks, MSG_COMMAND argument limit,
+# format limits, quoting of names in command templates) and the 3.8a crash
+# fixes. CVE-2026-11623 is in the sixel code, which is not built.
 
 [source]
-url = "https://github.com/tmux/tmux/releases/download/3.6a/tmux-3.6a.tar.gz"
-sha256 = "b6d8d9c76585db8ef5fa00d4931902fa4b8cbe8166f528f44fc403961a3f3759"
+url = "https://github.com/tmux/tmux/releases/download/3.8a/tmux-3.8a.tar.gz"
+sha256 = "fabf29af2d69e2760f3d07aed912f281907290a25ec4459e31e4b8cff154d0c9"
 
 [build]
 system = "custom"
 build = """set -e
 ulimit -n 65536
 
-# jonerix ships libncursesw only; tmux configure looks for libncurses
-ln -sf libncursesw.so.6 /lib/libncurses.so
-ln -sf libncursesw.so.6 /lib/libncurses.so.6
+# When pkg-config cannot answer, configure finds setupterm in libncursesw
+# and then also links -lncurses. jonerix ships libncursesw only: answer
+# that name from a directory inside the build tree, not from /lib.
+mkdir -p jonerix-lib
+ln -sf /lib/libncursesw.so jonerix-lib/libncurses.so
 
 GREP=/bin/grep EGREP="/bin/grep -E" FGREP="/bin/grep -F" \
   ./configure \
@@ -25,7 +32,7 @@ GREP=/bin/grep EGREP="/bin/grep -E" FGREP="/bin/grep -F" \
     --disable-utf8proc \
     CC=clang \
     CFLAGS="-O2 -fomit-frame-pointer --rtlib=compiler-rt --unwindlib=libunwind -I/include -I/include/ncursesw" \
-    LDFLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=libunwind -Wl,--disable-new-dtags -L/lib"
+    LDFLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=libunwind -Wl,--disable-new-dtags -L$PWD/jonerix-lib -L/lib"
 
 make -j$(nproc)
 """
@@ -34,6 +41,7 @@ make DESTDIR=$DESTDIR install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
 rm -rf "$DESTDIR/share/doc" "$DESTDIR/share/man"
+[ -x "$DESTDIR/bin/tmux" ]
 find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true
 """
 

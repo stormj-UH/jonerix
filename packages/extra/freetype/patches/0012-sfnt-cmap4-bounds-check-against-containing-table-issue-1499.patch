@@ -1,0 +1,114 @@
+From 28c9638df3886c45ef9ff59c2d2179d627c0301d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Behdad=20Esfahbod=20=28=D8=A8=D9=87=D8=AF=D8=A7=D8=AF=20?=
+ =?UTF-8?q?=D8=A7=D8=B3=D9=81=D9=87=D8=A8=D8=AF=29?= <behdad@behdad.org>
+Date: Mon, 14 Dec 2026 15:33:03 -0500
+Subject: [PATCH] [sfnt] Use the containing table's limit for format 4 bounds
+ checks.
+
+Since 'DMAP' support, format 4 subtables can live in a buffer other than
+`face->cmap_table`, but the runtime check for the sloppy last segment
+still used the 'cmap' table end, allowing an out-of-bounds read.
+
+Fixes #1499.
+
+* src/sfnt/ttcmap.h (TT_CMapRec): New field `limit`.
+* src/sfnt/ttcmap.c (tt_cmap4_set_range, tt_cmap4_next,
+  tt_cmap4_char_map_linear, tt_cmap4_char_map_binary): Use it.
+  (tt_face_add_dmap): New argument `limit`.
+  (tt_face_build_cmaps_from_table): Set `limit`.
+
+Upstream commit: https://gitlab.freedesktop.org/freetype/freetype/-/commit/28c9638df3886c45ef9ff59c2d2179d627c0301d
+jonerix: not in a FreeType release yet (2.15.0 is the newest). Issue
+#1499: a DMAP-provided format 4 cmap subtable was bounds-checked against
+the wrong table, a heap out-of-bounds read (code new in 2.15.0).
+
+diff --git a/src/sfnt/ttcmap.c b/src/sfnt/ttcmap.c
+index 6fae7041b..dc439a52c 100644
+--- a/src/sfnt/ttcmap.c
++++ b/src/sfnt/ttcmap.c
+@@ -768,8 +768,7 @@
+            cmap->cur_start == 0xFFFFU        &&
+            cmap->cur_end   == 0xFFFFU        )
+       {
+-        TT_Face   face  = (TT_Face)FT_CMAP_FACE( cmap );
+-        FT_Byte*  limit = face->cmap_table + face->cmap_size;
++        FT_Byte*  limit = cmap->cmap.limit;
+ 
+ 
+         if ( offset && p + offset + 2 > limit )
+@@ -802,7 +801,7 @@
+   tt_cmap4_next( TT_CMap4  cmap )
+   {
+     TT_Face   face  = (TT_Face)FT_CMAP_FACE( cmap );
+-    FT_Byte*  limit = face->cmap_table + face->cmap_size;
++    FT_Byte*  limit = cmap->cmap.limit;
+ 
+     FT_UInt  charcode;
+ 
+@@ -1107,7 +1106,7 @@
+                             FT_Bool     next )
+   {
+     TT_Face   face  = (TT_Face)FT_CMAP_FACE( cmap );
+-    FT_Byte*  limit = face->cmap_table + face->cmap_size;
++    FT_Byte*  limit = cmap->limit;
+ 
+ 
+     FT_UInt    num_segs2, start, end, offset;
+@@ -1236,7 +1235,7 @@
+                             FT_Bool     next )
+   {
+     TT_Face   face  = (TT_Face)FT_CMAP_FACE( cmap );
+-    FT_Byte*  limit = face->cmap_table + face->cmap_size;
++    FT_Byte*  limit = cmap->limit;
+ 
+     FT_UInt   num_segs2, start, end, offset;
+     FT_Int    delta;
+@@ -3911,6 +3910,7 @@
+   tt_face_add_dmap( TT_Face        face,
+                     FT_CMap_Class  clazz,
+                     FT_Pointer     init_data,
++                    FT_Byte*       limit,
+                     FT_CharMap     charmap,
+                     FT_Int         flags )
+   {
+@@ -3924,6 +3924,7 @@
+     if ( error )
+       return error;
+ 
++    ((TT_CMap)cmap)->limit = limit;
+     ((TT_CMap)cmap)->flags = flags;
+ 
+     if ( FT_QRENEW_ARRAY( face->dmap_charmaps, count, count + 1 ) )
+@@ -4429,7 +4430,7 @@
+ 
+               if ( is_dmap )
+                 new_error = tt_face_add_dmap( face, (FT_CMap_Class)clazz,
+-                                              cmap, &charmap,
++                                              cmap, limit, &charmap,
+                                               (FT_Int)error );
+               else
+                 new_error = FT_CMap_New( (FT_CMap_Class)clazz,
+@@ -4437,8 +4438,9 @@
+ 
+               if ( !new_error && !is_dmap )
+               {
+-                /* it is simpler to directly set `flags' than adding */
+-                /* a parameter to FT_CMap_New                        */
++                /* it is simpler to directly set `flags' and `limit' */
++                /* than adding parameters to FT_CMap_New             */
++                ((TT_CMap)ttcmap)->limit = limit;
+                 ((TT_CMap)ttcmap)->flags = (FT_Int)error;
+               }
+ 
+diff --git a/src/sfnt/ttcmap.h b/src/sfnt/ttcmap.h
+index 4b8cbb319..922282c16 100644
+--- a/src/sfnt/ttcmap.h
++++ b/src/sfnt/ttcmap.h
+@@ -34,6 +34,7 @@ FT_BEGIN_HEADER
+   {
+     FT_CMapRec     cmap;
+     FT_Byte*       data;        /* pointer to in-memory cmap table */
++    FT_Byte*       limit;       /* end of the containing table     */
+     FT_Int         flags;       /* for format 4 only               */
+     FT_CMap_Class  cmap_class;  /* class before applying 'DMAP'    */
+     FT_CMap        dmap;        /* overriding 'DMAP' subtable      */

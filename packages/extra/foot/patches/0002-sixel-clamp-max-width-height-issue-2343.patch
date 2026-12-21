@@ -1,0 +1,63 @@
+From 92187d2e4e1980b31ff2aa174d7f917d0945e175 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20Ekl=C3=B6f?= <daniel@ekloef.se>
+Date: Fri, 22 May 2026 11:18:15 +0200
+Subject: [PATCH] sixel: clamp max width/height in 'CSI ? 2 ; 3 ; W ; H S'
+
+This ensures the user cannot raise the maximum sixel size, where
+width*height cannot be represented as an integer.
+
+Note, we should consider moving all sixel width/height variables from
+int to size_t. But, since it doesn't make any sense with overly large
+sixel images, clamping the max width/height is enough. Add a
+static_assert() that checks SIXEL_MAX_WIDTH * SIXEL_MAX_HEIGHT doesn't
+overflow.
+
+Closes #2343
+
+Upstream commit: https://codeberg.org/dnkl/foot/commit/92187d2e4e1980b31ff2aa174d7f917d0945e175
+jonerix: branch sixel-heap-buffer-overflow, pull request
+https://codeberg.org/dnkl/foot/pulls/2355 (open, not merged yet). Issue
+2343: 'CSI ? 2 ; 3 ; W ; H S' set an unbounded sixel size, and
+width*height overflowed into a heap buffer overflow. The packaged
+foot.ini also turns sixel off (patch 0005). CHANGELOG.md hunk left out.
+
+diff --git a/sixel.c b/sixel.c
+index 187f1348..1db6336d 100644
+--- a/sixel.c
++++ b/sixel.c
+@@ -2207,9 +2207,11 @@ sixel_geometry_reset(struct terminal *term)
+ void
+ sixel_geometry_set(struct terminal *term, unsigned width, unsigned height)
+ {
+-    LOG_DBG("sixel geometry set to %ux%u", width, height);
+-    term->sixel.max_width = width;
+-    term->sixel.max_height = height;
++    const unsigned new_width = min(width, SIXEL_MAX_WIDTH);
++    const unsigned new_height = min(height, SIXEL_MAX_HEIGHT);
++    LOG_DBG("sixel geometry set to %ux%u", new_width, new_height);
++    term->sixel.max_width = new_width;
++    term->sixel.max_height = new_height;
+     sixel_geometry_report_current(term);
+ }
+ 
+diff --git a/sixel.h b/sixel.h
+index ab8a5050..5c18da1c 100644
+--- a/sixel.h
++++ b/sixel.h
+@@ -2,10 +2,14 @@
+ 
+ #include "terminal.h"
+ 
+-#define SIXEL_MAX_COLORS 1024u
+-#define SIXEL_MAX_WIDTH 10000u
++#define SIXEL_MAX_COLORS  1024u
++#define SIXEL_MAX_WIDTH  10000u
+ #define SIXEL_MAX_HEIGHT 10000u
+ 
++static_assert(SIXEL_MAX_WIDTH * SIXEL_MAX_HEIGHT ==
++              (size_t)SIXEL_MAX_WIDTH * SIXEL_MAX_HEIGHT,
++              "sixel max size triggers integer overflow");
++
+ typedef void (*sixel_put)(struct terminal *term, uint8_t c);
+ 
+ void sixel_fini(struct terminal *term);

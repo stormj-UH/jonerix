@@ -22,8 +22,10 @@ const SOCK_CLOEXEC: c_int = 0o2000000;
 const SOL_IP: c_int = 0;
 const SOL_IPV6: c_int = 41;
 const IP_TTL: c_int = 2;
+const IP_MULTICAST_IF: c_int = 32;
 const IP_MULTICAST_TTL: c_int = 33;
 const IP_MULTICAST_LOOP: c_int = 34;
+const IP_ADD_MEMBERSHIP: c_int = 35;
 const IPV6_UNICAST_HOPS: c_int = 16;
 const IPV6_MULTICAST_IF: c_int = 17;
 const IPV6_MULTICAST_HOPS: c_int = 18;
@@ -56,6 +58,14 @@ pub struct ReceivedAdvertisement6 {
 #[repr(C)]
 struct InAddr {
     s_addr: u32,
+}
+
+/// `struct ip_mreqn`: a multicast group on the interface of that index.
+#[repr(C)]
+struct IpMreqn {
+    imr_multiaddr: InAddr,
+    imr_address: InAddr,
+    imr_ifindex: c_int,
 }
 
 #[repr(C)]
@@ -172,8 +182,16 @@ impl RawCarpSocket {
         Self::open_v4_bound(None)
     }
 
-    pub fn open_v4_for_interface(interface: &str) -> io::Result<Self> {
-        Self::open_v4_bound(Some(interface))
+    /// A socket on `interface` for advertisements exchanged with `peer`.
+    /// When `peer` is a multicast group the interface joins it: the kernel
+    /// hands a raw socket only the multicast packets of groups joined on the
+    /// interface they arrive on.
+    pub fn open_v4_for_interface(interface: &str, peer: Ipv4Addr) -> io::Result<Self> {
+        let socket = Self::open_v4_bound(Some(interface))?;
+        if peer.is_multicast() {
+            join_carp_multicast(socket.fd, peer, interface_index(interface)?)?;
+        }
+        Ok(socket)
     }
 
     fn open_v4_bound(interface: Option<&str>) -> io::Result<Self> {
@@ -181,13 +199,10 @@ impl RawCarpSocket {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        if let Err(err) = configure_carp_socket(fd, interface) {
-            unsafe {
-                close(fd);
-            }
-            return Err(err);
-        }
-        Ok(Self { fd })
+        // From here on the descriptor is closed when the value is dropped.
+        let socket = Self { fd };
+        configure_carp_socket(fd, interface)?;
+        Ok(socket)
     }
 
     pub fn recv_advertisement_timeout(
@@ -350,6 +365,31 @@ fn disable_multicast_loop(fd: RawFd) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn join_carp_multicast(fd: RawFd, group: Ipv4Addr, ifindex: u32) -> io::Result<()> {
+    let request = IpMreqn {
+        imr_multiaddr: InAddr {
+            s_addr: u32::from_ne_bytes(group.octets()),
+        },
+        imr_address: InAddr { s_addr: 0 },
+        imr_ifindex: ifindex as c_int,
+    };
+    for option_name in [IP_MULTICAST_IF, IP_ADD_MEMBERSHIP] {
+        let rc = unsafe {
+            setsockopt(
+                fd,
+                SOL_IP,
+                option_name,
+                (&request as *const IpMreqn).cast(),
+                std::mem::size_of::<IpMreqn>() as u32,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 fn set_carp6_hops(fd: RawFd) -> io::Result<()> {
@@ -634,6 +674,24 @@ impl AdvertisementTransport6 for RawCarpSocket6 {
             Ok(sent as usize)
         }
     }
+}
+
+/// A fresh value for the counter field of a node's advertisements: eight
+/// random bytes, never all zero. OpenBSD calls it the replay cookie.
+pub fn replay_cookie() -> io::Result<[u8; 8]> {
+    use std::io::Read;
+
+    let mut source = std::fs::File::open("/dev/urandom").map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("/dev/urandom, needed for the advertisement cookie: {err}"),
+        )
+    })?;
+    let mut cookie = [0u8; 8];
+    while cookie == [0u8; 8] {
+        source.read_exact(&mut cookie)?;
+    }
+    Ok(cookie)
 }
 
 pub fn virtual_mac(vhid: u8) -> [u8; 6] {

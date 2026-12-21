@@ -1,0 +1,34 @@
+Upstream bzip2 commit 4d3533d71c26968fd113cc8d50e6f0c48475b7a9, unmodified
+(https://sourceware.org/git/?p=bzip2.git;a=commit;h=4d3533d71c26968fd113cc8d50e6f0c48475b7a9).
+
+From 4d3533d71c26968fd113cc8d50e6f0c48475b7a9 Mon Sep 17 00:00:00 2001
+From: Mark Wielaard <mark@klomp.org>
+Date: Thu, 28 May 2026 19:01:41 +0200
+Subject: [PATCH] bzip2recover: Fix getc EOF errno handling
+
+Posix getc requires setting errno on read error. But it isn't required
+to clear errno when reporting EOF. So explicitly set errno to zero
+before calling getc to make sure we see the difference between a read
+error and a regular EOF.
+---
+ bzip2recover.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/bzip2recover.c b/bzip2recover.c
+index 4de1b6f..69fc86e 100644
+--- a/bzip2recover.c
++++ b/bzip2recover.c
+@@ -202,7 +202,9 @@ static Int32 bsGetBit ( BitStream* bs )
+       bs->buffLive --;
+       return ( ((bs->buffer) >> (bs->buffLive)) & 0x1 );
+    } else {
+-      Int32 retVal = getc ( bs->handle );
++      Int32 retVal;
++      errno = 0;
++      retVal = getc ( bs->handle );
+       if ( retVal == EOF ) {
+          if (errno != 0) readError();
+          return 2;
+-- 
+2.43.7
+

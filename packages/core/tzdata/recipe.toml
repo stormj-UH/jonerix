@@ -1,6 +1,6 @@
 [package]
 name = "tzdata"
-version = "2026a"
+version = "2026f"
 license = "Public-Domain"
 description = "IANA time zone database (zoneinfo data plus zic/zdump tools)"
 
@@ -14,9 +14,21 @@ description = "IANA time zone database (zoneinfo data plus zic/zdump tools)"
 # multi-line variable assignment (SET_TIMESTAMP_N = sh -c '\) that jmake
 # (jonerix's Make) does not parse. The two programs we need (zic, zdump)
 # are tiny and self-contained, so we compile them directly with clang.
+#
+# 2026f: code and data move together. zic 2026b-2026d fix buffer and integer
+# overflows on hostile zone source and the handling of oversized TZif
+# files, and zic up to 2026a writes non-conforming slim TZif for the new
+# Canadian rules. Data: British Columbia (-07), Alberta and the Northwest
+# Territories (-06) and Manitoba (-05) no longer fall back on 2026-11-01,
+# Cuba stays on -04 until 2027-11-07, Morocco is on +00 from 2026-09-20.
+# Both tarballs were checked against upstream's PGP signatures (key
+# 7E3792A9D8ACF7D633BC1588ED97E90E62AA7E34). A new release changes
+# version, the tzcode url and sha256, TZDATA_SHA, the tzdata file name
+# (twice) and the VERSION fallback below; scripts/check-vendored-sources.sh
+# pins the tzdata tarball too.
 [source]
-url = "https://data.iana.org/time-zones/releases/tzcode2026a.tar.gz"
-sha256 = "f80a17a2eddd2b54041f9c98d75b0aa8038b016d7c5de72892a146d9938740e1"
+url = "https://data.iana.org/time-zones/releases/tzcode2026f.tar.gz"
+sha256 = "5a18da01393679ef2559214dc687563f7f3d05691f6f58b7fbc0166f3e796cd6"
 
 [build]
 system = "custom"
@@ -43,9 +55,9 @@ find_vendored_file() {
 }
 
 # Verify the vendored tzdata source, then extract it alongside tzcode.
-TZDATA_SHA="77b541725937bb53bd92bd484c0b43bec8545e2d3431ee01f04ef8f2203ba2b7"
-TZDATA_SRC=$(find_vendored_file tzdata2026a.tar.gz) || {
-    echo "tzdata: missing vendored tzdata2026a.tar.gz" >&2
+TZDATA_SHA="01b4a91cec5167ed48c11e8ab78f2048cead78ce94b0cafcad0ae8c5a3044d3d"
+TZDATA_SRC=$(find_vendored_file tzdata2026f.tar.gz) || {
+    echo "tzdata: missing vendored tzdata2026f.tar.gz" >&2
     exit 1
 }
 cp "$TZDATA_SRC" /tmp/tzdata.tar.gz
@@ -57,7 +69,7 @@ rm -f /tmp/tzdata.tar.gz
 # invoking make. Format matches what the upstream Makefile produces: version
 # identifiers as `static char const` arrays; TZDIR/TZDEFAULT as #define.
 # Heredocs (not printf) because the TOML->sh escape dance was eating \n.
-VERSION=$(cat version 2>/dev/null || echo 2026a)
+VERSION=$(cat version 2>/dev/null || echo 2026f)
 cat > version.h <<VHEOF
 static char const PKGVERSION[]="(tz) ";
 static char const TZVERSION[]="$VERSION";

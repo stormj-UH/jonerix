@@ -1,0 +1,28 @@
+Backport of upstream libdrm commit 005c0f54d8d59bbd0e9ecf9ba185d32ba5e7857e
+(mesa/drm main, 2026-07-10, not in any release), "xf86drmMode: avoid
+double-free of connector arrays on hot-plug retry".
+
+_drmModeGetConnector() frees its arrays and retries when a hotplug raises
+a count between the two GETCONNECTOR ioctls, but left the freed pointers
+set; if a count then comes back as zero, the stale pointer is freed again
+in err_allocs.  NULL each pointer after freeing it.  No CVE.
+
+diff --git a/xf86drmMode.c b/xf86drmMode.c
+index a4873a0fa..950b98434 100644
+--- a/xf86drmMode.c
++++ b/xf86drmMode.c
+@@ -559,10 +559,14 @@ retry:
+ 	    counts.count_modes < conn.count_modes ||
+ 	    counts.count_encoders < conn.count_encoders) {
+ 		drmFree(U642VOID(conn.props_ptr));
++		conn.props_ptr = 0;
+ 		drmFree(U642VOID(conn.prop_values_ptr));
++		conn.prop_values_ptr = 0;
+ 		if (U642VOID(conn.modes_ptr) != &stack_mode)
+ 			drmFree(U642VOID(conn.modes_ptr));
++		conn.modes_ptr = 0;
+ 		drmFree(U642VOID(conn.encoders_ptr));
++		conn.encoders_ptr = 0;
+ 
+ 		goto retry;
+ 	}

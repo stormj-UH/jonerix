@@ -1,7 +1,7 @@
 .\" Copyright (c) 2026 Jon-Erik G. Storm, Inc., a California Corporation,
 .\" doing business as LAVA GOAT SOFTWARE. All rights reserved.
 .\" SPDX-License-Identifier: MIT
-.Dd September 25, 2026
+.Dd December 18, 2026
 .Dt GETENT 1
 .Os
 .Sh NAME
@@ -32,9 +32,19 @@ and DNS, services from
 .Pa /etc/services ,
 and protocols from the table built into musl.
 .Pp
-The output formats and exit statuses match the
+The options and exit statuses are those the manual of the
 .Nm
-of glibc, so scripts written for it keep working.
+of glibc documents, and the databases are those of its list that musl
+can serve, so scripts written for it keep working.
+Each entry is printed on one line, in the layout of the file it
+would come from:
+.Xr passwd 5 ,
+.Xr group 5 ,
+.Xr shadow 5 ,
+.Xr hosts 5 ,
+.Xr services 5
+and
+.Xr protocols 5 .
 .Pp
 The databases are:
 .Bl -tag -width initgroups
@@ -49,15 +59,25 @@ Only root can read them.
 The group IDs a user belongs to, including the primary group.
 A key is required.
 .It Cm hosts
-Addresses of a host name, IPv6 first and then IPv4, or the name of an
-address.
+For a host name, its IPv6 addresses if it has any and otherwise its
+IPv4 addresses, each followed by the canonical name and, when it
+differs, the name asked for.
+For an IPv4 or IPv6 address, as
+.Xr inet_pton 3
+judges the key, the name recorded for it in
+.Pa /etc/hosts
+or in the DNS.
 Without a key, the entries of
 .Pa /etc/hosts .
 .It Cm ahosts , ahostsv4 , ahostsv6
 The results of
 .Xr getaddrinfo 3
-for a host name, one line per address and socket type, for any address
-family, IPv4 only, or IPv6 with IPv4-mapped addresses.
+for a host name, one line per address and socket type
+.Pq STREAM and DGRAM ,
+for any address family, IPv4 only, or IPv6 with IPv4-mapped addresses.
+The canonical name is on the first line.
+Without a key, the entries of
+.Pa /etc/hosts .
 .It Cm services
 Network services, by name or port number, optionally followed by
 .No / Ns Ar protocol ,
@@ -65,9 +85,19 @@ for example
 .Ql ssh
 or
 .Ql 53/udp .
+The first matching entry of
+.Pa /etc/services
+is printed.
 .It Cm protocols
 IP protocols, by name or number.
 .El
+.Pp
+The other databases of the glibc manual,
+.Cm aliases , ethers , gshadow , netgroup , networks
+and
+.Cm rpc ,
+are not supported, because musl has no lookup for them.
+Asking for one prints a message that says so and exits with status 1.
 .Pp
 The options are:
 .Bl -tag -width Ds
@@ -76,8 +106,10 @@ Accepted for compatibility with glibc and ignored.
 .It Fl s Ar service , Fl -service Ns = Ns Ar service
 Accepted for compatibility with glibc and ignored, since musl has
 only one source for each database.
-.It Fl h , Fl -help
+.It Fl h , Fl \&? , Fl -help
 Print a usage message and the list of databases.
+.It Fl -usage
+Print the one-line synopsis.
 .It Fl V , Fl -version
 Print the version.
 .El
@@ -90,12 +122,39 @@ as with glibc.
 An argument of
 .Fl -
 ends the options, so every argument after it is a key.
+.Ss Names from the DNS
+The name in the answer to a DNS query is chosen by the server that
+answers it and may contain any byte.
+.Nm
+prints a name it got from the resolver only if it consists of ASCII
+letters, digits,
+.Ql - ,
+.Ql _
+and
+.Ql \&.
+and does not begin with
+.Ql -
+or
+.Ql \&. ,
+so that a hostile server cannot put shell metacharacters, a forged
+line or terminal escape sequences into the output.
+For an address whose recorded name fails this test, nothing is printed
+on standard output, a message goes to standard error, and the key
+counts as not found.
+For a host name whose canonical name fails it, the name asked for is
+printed in its place.
+The test also applies to a name found for an address in
+.Pa /etc/hosts ;
+listing
+.Pa /etc/hosts
+without a key prints the file's entries as they are.
 .Sh EXIT STATUS
 .Bl -tag -width Ds -compact
 .It 0
 Every key was found, or the database was listed.
 .It 1
-An argument is missing, or the database or an option is unknown.
+An argument is missing, an option is unknown, or the database is
+unknown or not supported.
 .It 2
 At least one key was not found.
 .It 3
@@ -116,4 +175,6 @@ Resolve a name the way programs do:
 .Xr group 5 ,
 .Xr hosts 5 ,
 .Xr passwd 5 ,
-.Xr services 5
+.Xr protocols 5 ,
+.Xr services 5 ,
+.Xr shadow 5

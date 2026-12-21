@@ -14,7 +14,7 @@
 #   [ext4]           per-filesystem errors_count from /sys/fs/ext4.
 # The directory keeps the newest $keep boot and shutdown traces.
 #
-# Part of jonerix-raspi5-fixups — MIT License
+# Part of jonerix-raspi5-fixups — 0BSD License
 
 name="boot-trace"
 description="Capture early jonerix boot diagnostics"

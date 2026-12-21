@@ -1,0 +1,43 @@
+Partial revert of upstream mesa commit bebd167d7455 ("glsl: Fixes warning:
+deprecated directive: '%pure-parser', '%error-verbose'", merge request
+37289, first released in 25.3.0) for the three grammars jonerix builds.
+
+jonerix generates mesa's parsers with byacc (bison is GPL). byacc 20241231
+accepts "%define api.pure" but stops with "unexpected value" on
+"%define parse.error verbose"; it accepts the older spelling
+"%error-verbose", which sets the same verbose-error mode. The freedreno
+grammars the same commit changed are not built and are left alone.
+
+--- a/src/compiler/glsl/glcpp/glcpp-parse.y
++++ b/src/compiler/glsl/glcpp/glcpp-parse.y
+@@ -177,7 +177,7 @@
+ %}
+ 
+ %define api.pure
+-%define parse.error verbose
++%error-verbose
+ 
+ %locations
+ %initial-action {
+--- a/src/compiler/glsl/glsl_parser.yy
++++ b/src/compiler/glsl/glsl_parser.yy
+@@ -84,7 +84,7 @@
+ %expect 0
+ 
+ %define api.pure
+-%define parse.error verbose
++%error-verbose
+ 
+ %locations
+ %initial-action {
+--- a/src/mesa/program/program_parse.y
++++ b/src/mesa/program/program_parse.y
+@@ -132,7 +132,7 @@
+ %locations
+ %lex-param   { struct asm_parser_state *state }
+ %parse-param { struct asm_parser_state *state }
+-%define parse.error verbose
++%error-verbose
+ 
+ %union {
+    struct asm_instruction *inst;

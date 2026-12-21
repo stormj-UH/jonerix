@@ -193,24 +193,16 @@ pub fn carp_hmac_sha1_mixed(
     counter: &[u8; 8],
     mode: HmacMode,
 ) -> [u8; CARP_DIGEST_LEN] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..CARP_KEY_LEN {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-
-    let mut inner =
-        Vec::with_capacity(64 + 3 + ipv4_vips.len() * 4 + ipv6_vips.len() * 16 + counter.len());
-    inner.extend_from_slice(&ipad);
-    inner.push(CARP_VERSION);
-    inner.push(CARP_ADVERTISEMENT);
-    inner.push(vhid);
+    let mut message =
+        Vec::with_capacity(3 + ipv4_vips.len() * 4 + ipv6_vips.len() * 16 + counter.len());
+    message.push(CARP_VERSION);
+    message.push(CARP_ADVERTISEMENT);
+    message.push(vhid);
 
     let mut sorted4 = ipv4_vips.to_vec();
     sorted4.sort_by_key(|addr| u32::from(*addr));
     for addr in sorted4 {
-        inner.extend_from_slice(&addr.octets());
+        message.extend_from_slice(&addr.octets());
     }
 
     let mut sorted6 = Vec::with_capacity(ipv6_vips.len());
@@ -221,14 +213,31 @@ pub fn carp_hmac_sha1_mixed(
     }
     sorted6.sort_by_key(|addr| addr.octets());
     for addr in sorted6 {
-        inner.extend_from_slice(&addr.octets());
+        message.extend_from_slice(&addr.octets());
     }
 
-    inner.extend_from_slice(counter);
+    message.extend_from_slice(counter);
+    hmac_sha1(key, &message)
+}
+
+const SHA1_BLOCK_LEN: usize = 64;
+
+/// HMAC-SHA1 as RFC 2104 defines it.
+pub fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; CARP_DIGEST_LEN] {
+    let mut block = [0u8; SHA1_BLOCK_LEN];
+    if key.len() > SHA1_BLOCK_LEN {
+        block[..CARP_DIGEST_LEN].copy_from_slice(&sha1(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Vec::with_capacity(SHA1_BLOCK_LEN + message.len());
+    inner.extend(block.iter().map(|byte| byte ^ 0x36));
+    inner.extend_from_slice(message);
     let inner_digest = sha1(&inner);
 
-    let mut outer = Vec::with_capacity(64 + CARP_DIGEST_LEN);
-    outer.extend_from_slice(&opad);
+    let mut outer = Vec::with_capacity(SHA1_BLOCK_LEN + CARP_DIGEST_LEN);
+    outer.extend(block.iter().map(|byte| byte ^ 0x5c));
     outer.extend_from_slice(&inner_digest);
     sha1(&outer)
 }
@@ -362,6 +371,109 @@ mod tests {
         assert_eq!(
             hex(&sha1(b"abc")),
             "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+    }
+
+    #[test]
+    fn sha1_vectors_across_block_boundaries() {
+        // FIPS 180 examples: the empty message, a two-block message, and a
+        // million letters.
+        assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            hex(&sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        assert_eq!(
+            hex(&sha1(&vec![b'a'; 1_000_000])),
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+        );
+        // Lengths on both sides of where the padding spills into a further
+        // block.
+        for (len, want) in [
+            (55, "c1c8bbdc22796e28c0e15163d20899b65621d65a"),
+            (56, "c2db330f6083854c99d4b5bfb6e8f29f201be699"),
+            (63, "03f09f5b158a7a8cdad920bddc29b81c18a551f5"),
+            (64, "0098ba824b5c16427bd7a1122a5a442a25ec644d"),
+            (65, "11655326c708d70319be2610e8a57d9a5b959d3b"),
+            (119, "ee971065aaa017e0632a8ca6c77bb3bf8b1dfc56"),
+            (120, "f34c1488385346a55709ba056ddd08280dd4c6d6"),
+        ] {
+            assert_eq!(hex(&sha1(&vec![b'a'; len])), want, "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn hmac_sha1_rfc2202_vectors() {
+        let cases: [(&[u8], &[u8], &str); 7] = [
+            (
+                &[0x0b; 20],
+                b"Hi There",
+                "b617318655057264e28bc0b6fb378c8ef146be00",
+            ),
+            (
+                b"Jefe",
+                b"what do ya want for nothing?",
+                "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79",
+            ),
+            (
+                &[0xaa; 20],
+                &[0xdd; 50],
+                "125d7342b9ac11cd91a39af48aa17b4f63f175d3",
+            ),
+            (
+                &[
+                    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+                    0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+                ],
+                &[0xcd; 50],
+                "4c9007f4026250c6bc8414f9bf50c86c2d7235da",
+            ),
+            (
+                &[0x0c; 20],
+                b"Test With Truncation",
+                "4c1a03424b55e07fe7f27be1d58bb9324a9a5a04",
+            ),
+            (
+                &[0xaa; 80],
+                b"Test Using Larger Than Block-Size Key - Hash Key First",
+                "aa4ae5e15272d00e95705637ce8a3b55ed402112",
+            ),
+            (
+                &[0xaa; 80],
+                b"Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data",
+                "e8e99d0f45237d786d6bbaa7965c7808bbff1a91",
+            ),
+        ];
+        for (number, (key, message, want)) in cases.iter().enumerate() {
+            assert_eq!(
+                hex(&hmac_sha1(key, message)),
+                *want,
+                "RFC 2202 test case {}",
+                number + 1
+            );
+        }
+    }
+
+    #[test]
+    fn carp_digest_is_hmac_sha1_of_the_advertisement_fields() {
+        let key = passphrase_to_key("interop-pass");
+        let counter = [0x98, 0xbb, 0xdb, 0x7d, 0xa8, 0xdd, 0xc1, 0x19];
+        let mut message = vec![CARP_VERSION, CARP_ADVERTISEMENT, 42];
+        message.extend_from_slice(&[10, 0, 253, 42]);
+        message.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        message.extend_from_slice(&counter);
+        assert_eq!(
+            carp_hmac_sha1_mixed(
+                &key,
+                42,
+                &[Ipv4Addr::new(10, 0, 253, 42)],
+                &["2001:db8::1".parse().unwrap()],
+                &counter,
+                HmacMode::NoV6LinkLocal,
+            ),
+            hmac_sha1(&key, &message)
         );
     }
 

@@ -1,0 +1,20 @@
+jonerix has a single /lib and no lib64 directory, and jpkg refuses to
+package any file that names one. pcre2-config 10.50 lists the Linux system
+library directories in a case statement to decide whether --libs needs a
+-L option; the two lib64 alternatives are dropped from that list. Local
+change, not sent upstream: it is specific to the jonerix file layout.
+
+--- a/pcre2-config.in
++++ b/pcre2-config.in
+@@ -40,9 +40,9 @@
+ libS=
+ case "@libdir@" in
+   # system locations on Linux, no -L needed
+-  /usr/lib|/usr/lib32|/usr/lib64|/usr/lib/*-gnu*)
++  /usr/lib|/usr/lib32|/usr/lib/*-gnu*)
+   ;;
+-  /lib|/lib32|/lib64|/lib/*-gnu*)
++  /lib|/lib32|/lib/*-gnu*)
+   ;;
+   # system locations on AIX and Solaris, no -L needed
+   /usr/lib/64|/usr/lib/amd*|/usr/lib/sparc*|/usr/lib/ppc*)

@@ -1,9 +1,10 @@
 # wayland-protocols — XML protocol definitions on top of core wayland.
-# Data-only package: every file installed is either an .xml protocol
-# definition or a pkg-config .pc descriptor.  No code, no shared libs,
-# no binaries.  Compositors and clients consume these XMLs via
-# wayland-scanner (shipped by the `wayland` package) at *their* build
-# time to generate C bindings.
+# No shared libs, no binaries: the package installs the .xml protocol
+# definitions, the enum headers wayland-scanner generates from them
+# (include/wayland-protocols/*-enum.h) and a pkg-config .pc descriptor.
+# Compositors and clients consume these XMLs via wayland-scanner
+# (shipped by the `wayland` package) at *their* build time to generate
+# C bindings.
 #
 # Examples of what lives here: xdg-shell (the toplevel window protocol
 # everyone uses), xdg-decoration, viewporter, presentation-time,
@@ -14,20 +15,21 @@
 
 [package]
 name = "wayland-protocols"
-version = "1.48"
+version = "1.50"
+# 1.50: no security content; Mesa 26.3 needs wayland-protocols >= 1.49.
 license = "MIT"
-description = "Wayland protocol extensions (xdg-shell, xdg-decoration, viewporter, presentation-time, etc.) — data-only XML + .pc files"
+description = "Wayland protocol extensions (xdg-shell, xdg-decoration, viewporter, presentation-time, etc.) — protocol XML, generated enum headers and .pc file"
 
 [source]
-url = "https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.48/downloads/wayland-protocols-1.48.tar.xz"
-sha256 = "398036ac0eb6484982ddbde7ff86848d753231f9cdeeae983f06b52946625aa1"
+url = "https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz"
+sha256 = "4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5"
 
 [build]
-# Meson + samurai.  No compiler is actually invoked — the install step
-# just copies XML files and writes the .pc file — but meson is the
-# upstream-sanctioned build system, and using it gives us a consistent
-# pkg-config location (/lib/pkgconfig/wayland-protocols.pc) that
-# matches every other distro.
+# Meson + samurai.  No compiler is actually invoked — meson copies the
+# XML files, runs wayland-scanner for the enum headers and writes the
+# .pc file — but meson is the upstream-sanctioned build system, and
+# using it gives us a consistent pkg-config location
+# (/lib/pkgconfig/wayland-protocols.pc) that matches every other distro.
 #
 # Build matrix:
 #   tests        disabled — would require wayland-scanner runs against
@@ -55,7 +57,13 @@ install = """set -e
 DESTDIR=$DESTDIR samu -C build install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
-# No binaries or shared libraries to strip — payload is pure data.
+# No binaries or shared libraries to strip.
+# Without wayland-scanner, meson silently skips the enum headers that
+# wlroots and tinywl include; refuse to package a build without them.
+if [ ! -f "$DESTDIR/include/wayland-protocols/xdg-shell-enum.h" ]; then
+    echo "wayland-protocols: enum headers missing (wayland-scanner not found)" >&2
+    exit 1
+fi
 """
 
 [depends]
@@ -64,6 +72,6 @@ if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm 
 # We don't even need wayland at runtime — the .xml files are inert.
 runtime = []
 # Build deps:
-#   wayland   — provides wayland-scanner, which meson uses to validate
-#               protocol XMLs at configure time.
+#   wayland   — provides wayland-scanner, which generates the enum
+#               headers (without it they are silently left out).
 build = ["clang", "meson", "samurai", "pkgconf", "wayland"]

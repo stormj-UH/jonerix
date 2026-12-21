@@ -1,20 +1,24 @@
 [package]
 name = "zsh"
-version = "5.9-r16"
+version = "5.9.3"
 license = "MIT"
 description = "Z shell — feature-rich interactive shell"
-# r16: /etc/zshrc maps the BSD habit `ps aux` onto toybox's POSIX ps.
+# 5.9.3: upstream security releases 5.9.1 and 5.9.3 (memory corruption in
+# case conversion, heredoc and .zwc loading, TRAPEXIT, the line editor and
+# prompt expansion; no CVE ids). /etc/zshrc maps the BSD habit `ps aux`
+# onto toybox's POSIX ps.
 # Upstream `make install` stages /bin/sh -> zsh. Strip that path from the
 # package payload so mksh remains the system /bin/sh provider and zsh stays
 # an interactive/login shell package.
 
 [source]
-url = "https://www.zsh.org/pub/zsh-5.9.tar.xz"
-sha256 = "9b8d1ecedd5b5e81fbf1918e876752a7dd948e05c1a0dba10ab863842d45acd5"
+# zsh.org/pub keeps only the newest release; SourceForge keeps every one.
+url = "https://downloads.sourceforge.net/project/zsh/zsh/5.9.3/zsh-5.9.3.tar.xz"
+sha256 = "460a07591097aab196da8befad6941e9495bd8412d1470e2fc3fac6b74d40c26"
 
 [build]
 system = "autoconf"
-configure = "CFLAGS=\"-O2 -fomit-frame-pointer\" ./configure --prefix=/ --bindir=/bin --mandir=/share/man --infodir=/share/info --with-tcsetpgrp --enable-multibyte --enable-unicode9 --disable-gdbm --disable-dynamic --without-tcl CC=clang"
+configure = "CFLAGS=\"-O2 -fomit-frame-pointer\" ./configure --prefix=/ --bindir=/bin --mandir=/share/man --infodir=/share/info --enable-multibyte --enable-unicode9 --disable-gdbm --disable-dynamic CC=clang"
 # zsh's build is two-phase: Src/mkmakemod.sh generates Src/Makemod (a
 # Makefile fragment containing the `modules.stamp` rule). Src/Makefile
 # `include`s Makemod — so on the FIRST make invocation, the rule isn't

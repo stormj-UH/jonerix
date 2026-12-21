@@ -1,13 +1,17 @@
 [package]
 name = "jonerix-ntp-http-bootstrap"
-version = "1.0.1-r1"
+version = "1.0.2"
 license = "0BSD"
-description = "HTTP Date-header clock bootstrap for RTC-less hosts (ships ntp-set-http + ntp-bootstrap OpenRC service)"
-# Split out from jonerix-boot-helpers 2026-04-20. On a Pi 5 (or any
-# board with a working coin-cell backed RTC) this package is a
-# no-op; the installer checks /sys/class/rtc/rtc0/battery_voltage
-# before adding it to the default set. Keep it standalone so
-# RTC-equipped systems don't carry unused bootstrap logic.
+description = "Boot-time clock bootstrap: a clock before the package's build date is moved forward from the RTC, from two agreeing HTTP Date headers of different operators, or to the build date; never backwards (ships ntp-set-http + ntp-bootstrap OpenRC service)"
+# Split out from jonerix-boot-helpers 2026-04-20. With a working RTC
+# the kernel has set the clock past the build date at boot and the
+# service does nothing.
+# 1.0.2: the fixed 2026-04-01 fallback, applied even to a correct clock
+#   (a backwards step), is replaced by the build date stamped in by the
+#   build; a clock at or after it is left alone. An HTTP answer is used
+#   only when two operators agree within 60 s and neither is before the
+#   floor. The RTC is read from sysfs (no hwclock or awk), and the clock
+#   is set with date -u -s @SECONDS. Hooks honour another root.
 
 # No [source] — local-only build using $RECIPE_DIR contents.
 
@@ -16,25 +20,59 @@ system = "custom"
 build = """
 set -e
 cd "$RECIPE_DIR"
-install -Dm755 bin/ntp-set-http       $DESTDIR/bin/ntp-set-http
+# The floor: the UTC date of this build (or of SOURCE_DATE_EPOCH). It
+# must not be before this release was prepared; a wrong build clock
+# would move every offline host's clock to the wrong date.
+if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+    floor=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%d)
+else
+    floor=$(date -u +%Y-%m-%d)
+fi
+case $floor in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+    *) echo "ntp-http-bootstrap: bad build date '$floor'" >&2; exit 1 ;;
+esac
+if [ "$(echo "$floor" | tr -d -)" -lt 20261218 ]; then
+    echo "ntp-http-bootstrap: build clock says $floor, before 2026-12-18" >&2
+    exit 1
+fi
+mkdir -p "$DESTDIR/bin"
+sed "s/@BUILD_FLOOR@/$floor/" bin/ntp-set-http > "$DESTDIR/bin/ntp-set-http"
+chmod 755 "$DESTDIR/bin/ntp-set-http"
+grep -qx "FLOOR=$floor" "$DESTDIR/bin/ntp-set-http"
 install -Dm755 init.d/ntp-bootstrap   $DESTDIR/etc/init.d/ntp-bootstrap
 # Syntax-check before packaging.
-sh   -n $DESTDIR/bin/ntp-set-http
+mksh -n $DESTDIR/bin/ntp-set-http
 mksh -n $DESTDIR/etc/init.d/ntp-bootstrap
+[ "$($DESTDIR/bin/ntp-set-http --floor)" = "$floor" ]
+# Tests: a stub date keeps a fake clock (the real one is never set);
+# canned headers, then real curl against HTTP servers on 127.0.0.1.
+python3 -B tests/t-ntp-set-http.py
 """
 install = ""
 
 [hooks]
 # Register ntp-bootstrap in default so OpenRC can order it before ntpd
-# in the same runlevel once networking is up.
-post_install = """if [ -d /etc/runlevels/default ]; then
-    ln -sf /etc/init.d/ntp-bootstrap /etc/runlevels/default/ntp-bootstrap
+# in the same runlevel once networking is up. _r is the target root as
+# a path prefix: jpkg exports JPKG_ROOT for --root X also into the
+# chroot it runs the hook in, where that host path does not exist.
+post_install = """_r=${JPKG_ROOT:-}
+[ "$_r" = / ] && _r=
+[ -z "$_r" ] || [ -d "$_r/etc" ] || _r=
+if [ -d "$_r/etc/runlevels/default" ]; then
+    ln -sf /etc/init.d/ntp-bootstrap "$_r/etc/runlevels/default/ntp-bootstrap"
 fi
 exit 0"""
 
-post_remove = """rm -f /etc/runlevels/boot/ntp-bootstrap /etc/runlevels/default/ntp-bootstrap
+post_remove = """_r=${JPKG_ROOT:-}
+[ "$_r" = / ] && _r=
+[ -z "$_r" ] || [ -d "$_r/etc" ] || _r=
+rm -f "$_r/etc/runlevels/boot/ntp-bootstrap" "$_r/etc/runlevels/default/ntp-bootstrap"
 exit 0"""
 
 [depends]
-runtime = ["mksh", "openrc", "curl"]
-build = []
+# toybox: date (-u -s @SECONDS, +FORMAT). No awk, no hwclock.
+runtime = ["mksh", "openrc", "curl", "toybox"]
+# The build runs the tests: mksh, python3, curl (server part) and the
+# toybox date/sed/sort/grep used above.
+build = ["mksh", "python3", "libressl-libs", "libcurl", "curl", "toybox"]

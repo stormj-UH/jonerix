@@ -57,8 +57,8 @@ run_test() {
     shift 3
     [ "$1" = "--" ] && shift
     flush
-    if ! "$IPTABLES" "$@" 2>&1; then
-        rc=$?
+    "$IPTABLES" "$@" 2>&1; rc=$?
+    if [ "$rc" -ne 0 ]; then
         printf '  FAIL %s [exit %d]\n' "$name" "$rc"
         FAIL=$((FAIL + 1))
         FAIL_NAMES="$FAIL_NAMES $name"
@@ -84,6 +84,13 @@ run_test() {
     PASS=$((PASS + 1))
 }
 
+# run_test6 — run_test with ip6tables.
+run_test6() {
+    saved_ipt=$IPTABLES; IPTABLES=$IP6TABLES
+    run_test "$@"
+    IPTABLES=$saved_ipt
+}
+
 # run_seq "name" "want_token" "forbid_or_empty" -- "cmd1" "cmd2" ...
 # Each cmd is a single-string with iptables args; runs sequentially.
 run_seq() {
@@ -93,8 +100,8 @@ run_seq() {
     flush
     for cmd; do
         # shellcheck disable=SC2086
-        if ! "$IPTABLES" $cmd 2>&1; then
-            rc=$?
+        "$IPTABLES" $cmd 2>&1; rc=$?
+        if [ "$rc" -ne 0 ]; then
             printf '  FAIL %s [step "%s" exit %d]\n' "$name" "$cmd" "$rc"
             FAIL=$((FAIL + 1))
             FAIL_NAMES="$FAIL_NAMES $name"
@@ -162,7 +169,8 @@ run_test  "1.01-input-accept-all"          "accept" "" -- -A INPUT -j ACCEPT
 run_test  "1.02-input-drop-all"            "drop"   "" -- -A INPUT -j DROP
 run_test  "1.03-output-return"             "return" "" -- -A OUTPUT -j RETURN
 run_test  "1.04-forward-reject"            "reject" "" -- -A FORWARD -j REJECT
-run_test  "1.05-forward-reject-port-unreachable" "reject with icmp" "" -- -A FORWARD -j REJECT --reject-with icmp-port-unreachable
+# port-unreachable is the default, so nft lists a bare `reject`.
+run_test  "1.05-forward-reject-port-unreachable" "reject" "reject with tcp" -- -A FORWARD -j REJECT --reject-with icmp-port-unreachable
 run_test  "1.06-input-accept-tcp-22"       "tcp dport 22" "" -- -A INPUT -p tcp --dport 22 -j ACCEPT
 run_test  "1.07-input-accept-udp-53"       "udp dport 53" "" -- -A INPUT -p udp --dport 53 -j ACCEPT
 run_test  "1.08-input-accept-from-net"     "ip saddr 10.0.0.0/8" "" -- -A INPUT -s 10.0.0.0/8 -j ACCEPT
@@ -188,17 +196,19 @@ run_test  "3.01-masquerade-out"            "masquerade" "" -- -t nat -A POSTROUT
 run_test  "3.02-masquerade-from-net"       "ip saddr 172.17.0.0/16" "" -- -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
 run_test  "3.03-snat-to-source"            "snat to" "" -- -t nat -A POSTROUTING -s 10.0.0.0/24 -j SNAT --to-source 1.2.3.4
 run_test  "3.04-dnat-to-dest"              "dnat to" "" -- -t nat -A PREROUTING -p tcp --dport 80 -j DNAT --to-destination 10.0.0.5:8080
-expect_refused "$IPTABLES" "3.05-redirect-to-port" -- -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT --to-ports 8080   # 1.1.12: the match, no redirect
+run_test  "3.05-redirect-to-port"          "tcp dport 80 redirect to :8080" "" -- -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT --to-ports 8080
 
 # ── Section 4: user chains and jumps ──────────────────────────────────
 
 printf '=== 4. User chains ===\n'
 run_test  "4.01-create-user-chain"         "chain DOCKER {" "" -- -N DOCKER
-run_test  "4.02-append-to-user-chain"      "chain DOCKER {" "" -- -A DOCKER -j RETURN
-run_test  "4.03-insert-jump-to-user"       "jump DOCKER" "" -- -I FORWARD -o docker0 -j DOCKER
-run_test  "4.04-append-jump-to-user"       "jump DOCKER-USER" "" -- -A FORWARD -j DOCKER-USER
-run_test  "4.05-jump-target-auto-creates"  "chain DOCKER-ISOLATION-STAGE-1 {" "" -- -A FORWARD -j DOCKER-ISOLATION-STAGE-1
-run_test  "4.06-nat-table-user-chain"      "chain DOCKER {" "" -- -t nat -A DOCKER -i docker0 -j RETURN
+# A chain has to exist before a rule goes in it or jumps to it, as with
+# iptables; 1.1.16 and earlier created it on the fly.
+run_seq   "4.02-append-to-user-chain"      "chain DOCKER {" "" -- "-N DOCKER" "-A DOCKER -j RETURN"
+run_seq   "4.03-insert-jump-to-user"       "jump DOCKER" "" -- "-N DOCKER" "-I FORWARD -o docker0 -j DOCKER"
+expect_refused "$IPTABLES" "4.04-jump-to-missing-chain" -- -A FORWARD -j DOCKER-USER
+expect_refused "$IPTABLES" "4.05-append-to-missing-chain" -- -A DOCKER-ISOLATION-STAGE-1 -j RETURN
+run_seq   "4.06-nat-table-user-chain"      "chain DOCKER {" "" -- "-t nat -N DOCKER" "-t nat -A DOCKER -i docker0 -j RETURN"
 run_seq   "4.07-create-then-append"        "jump MYCHAIN" "" -- "-N MYCHAIN" "-A MYCHAIN -j RETURN" "-I INPUT -j MYCHAIN"
 run_seq   "4.08-create-flush-readd"        "ct state established,related accept" "" -- \
     "-N FILTER-CHAIN" "-F FILTER-CHAIN" "-A FILTER-CHAIN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
@@ -210,7 +220,7 @@ run_test  "5.01-ctstate-single"            "ct state established" "" -- -A INPUT
 run_test  "5.02-ctstate-pair"              "ct state" "" -- -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 run_test  "5.03-ctstate-three"             "ct state" "" -- -A INPUT -m conntrack --ctstate NEW,ESTABLISHED,RELATED -j ACCEPT
 run_test  "5.04-state-module-alias"        "ct state" "" -- -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-run_test  "5.05-ctstate-not"               "ct state !=" "" -- -A INPUT -m conntrack ! --ctstate INVALID -j ACCEPT
+run_test  "5.05-ctstate-not"               "ct state ! invalid accept" "" -- -A INPUT -m conntrack ! --ctstate INVALID -j ACCEPT
 
 # ── Section 6: match modules ──────────────────────────────────────────
 
@@ -228,7 +238,7 @@ run_test  "6.08-limit-rate"                "limit rate" "" -- -A INPUT -m limit 
 # protocol test and no verdict, and `gre` became protocol 103 (pim).
 run_test  "6.09-proto-only-drop"           "meta l4proto tcp drop" "" -- -A INPUT -p tcp -j DROP
 run_test  "6.10-proto-name-gre"            "meta l4proto gre accept" "pim" -- -A INPUT -p gre -j ACCEPT
-run_test  "6.11-tcp-flags-all-none"        "tcp flags & (fin | syn | rst | psh | ack | urg) == 0x0 drop" "" -- -A INPUT -p tcp --tcp-flags ALL NONE -j DROP
+run_test  "6.11-tcp-flags-all-none"        "tcp flags ! fin,syn,rst,psh,ack,urg drop" "" -- -A INPUT -p tcp --tcp-flags ALL NONE -j DROP
 # `! --syn` lost its `!` up to 1.1.12, or the `!` moved onto --state;
 # with the flags mask fixed the first rule dropped every new connection.
 run_test  "6.12-not-syn-after-ctstate"     "tcp flags & (fin | syn | rst | ack) != syn ct state new drop" "ct state != new" -- -A INPUT -p tcp -m conntrack --ctstate NEW ! --syn -j DROP
@@ -243,7 +253,7 @@ expect_fail "6.17-uid-owner-name"          -- -A OUTPUT -m owner --uid-owner nob
 printf '=== 7. Target variants ===\n'
 run_test  "7.01-mark-set"                  "meta mark set 0x00000010" "" -- -t mangle -A PREROUTING -j MARK --set-mark 0x10
 run_test  "7.02-log-prefix"                "log prefix" "" -- -A INPUT -j LOG --log-prefix "DROP: "
-run_test  "7.03-reject-tcp-reset"          "meta l4proto tcp reject with tcp reset" "" -- -A INPUT -p tcp -j REJECT --reject-with tcp-reset
+run_test  "7.03-reject-tcp-reset"          "reject with tcp reset" "" -- -A INPUT -p tcp -j REJECT --reject-with tcp-reset
 # Masked marks as tailscale (ipt-default) and CNI portmap install them.
 # Up to 1.1.12 the match became `meta mark 0x00000026` (the `&` byte)
 # and the setter took its value from whatever register 1 held.
@@ -402,12 +412,14 @@ run_test  "15.06-length-range"             "meta length 200-500"             "" 
 run_test  "15.07-pkttype-broadcast"        "meta pkttype broadcast"          "" -- -A INPUT -m pkttype --pkt-type broadcast -j DROP
 run_test  "15.08-connmark-match"           "ct mark"                         "" -- -A INPUT -m connmark --mark 0x10 -j ACCEPT
 run_test  "15.09-notrack-target"           "notrack"                         "" -- -t raw -A PREROUTING -p udp -j NOTRACK
-run_test  "15.10-nfqueue-num"              "queue num 5"                     "" -- -A INPUT -j NFQUEUE --queue-num 5
-expect_refused "$IPTABLES" "15.11-nfqueue-balance" -- -A INPUT -j NFQUEUE --queue-balance 0:3 --queue-bypass             # 1.1.12: queue to 0
-run_test  "15.12-ct-helper"                "ct helper set"                   "" -- -t raw -A PREROUTING -p tcp --dport 21 -j CT --helper ftp
+run_test  "15.10-nfqueue-num"              "queue to 5"                      "" -- -A INPUT -j NFQUEUE --queue-num 5
+run_test  "15.11-nfqueue-balance"          "queue flags bypass to 0-3"       "" -- -A INPUT -j NFQUEUE --queue-balance 0:3 --queue-bypass   # 1.1.12: queue to 0; 1.1.13-1.1.16 refused
+run_test  "15.12-ct-helper"                "ct helper set" "" -- -t raw -A PREROUTING -p tcp --dport 21 -j CT --helper ftp
+expect_refused "$IPTABLES" "15.12b-ct-helper-no-proto" -- -t raw -A PREROUTING -j CT --helper ftp   # the helper object needs a protocol
 run_test  "15.13-ct-notrack"               "notrack"                         "" -- -t raw -A PREROUTING -p udp --dport 53 -j CT --notrack
-expect_refused "$IPTABLES" "15.14-tcpmss-clamp" -- -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu  # 1.1.12: the match, no clamp
-expect_refused "$IPTABLES" "15.15-tcpmss-set" -- -t mangle -A FORWARD -j TCPMSS --set-mss 1400                            # 1.1.12: no MSS change
+run_test  "15.14-tcpmss-clamp"             "tcp option maxseg size set rt mtu" "" -- -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+expect_refused "$IPTABLES" "15.15-tcpmss-set" -- -t mangle -A FORWARD -j TCPMSS --set-mss 1400                            # needs -p tcp, as in iptables
+run_test  "15.15b-tcpmss-set-tcp"          "tcp option maxseg size set 1400" "" -- -t mangle -A FORWARD -p tcp -j TCPMSS --set-mss 1400
 expect_refused "$IPTABLES" "15.16-tcpmss-match" -- -A FORWARD -p tcp -m tcpmss --mss 1400 -j DROP                         # 1.1.12: bare drop
 run_test  "15.17-log-tcp-options"          "flags tcp"                       "" -- -A INPUT -j LOG --log-prefix "DROP: " --log-tcp-sequence --log-tcp-options
 
@@ -461,28 +473,30 @@ fi
 # ── Section 16: refused by 1.1.13 ─────────────────────────────────────
 #
 # Each of these installed a different rule on 1.1.12, without an error
-# (the comment says what); several matched every packet.
+# (the comment says what); several matched every packet. Those that
+# later releases encode check the rule instead.
 
 printf '=== 16. Refused, not installed wrong ===\n'
-expect_refused "$IPTABLES"  "16.01-redirect-bare"         -- -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT            # match, no redirect
-expect_refused "$IPTABLES"  "16.02-masquerade-to-ports"   -- -t nat -A POSTROUTING -p tcp -j MASQUERADE --to-ports 1024-65535 # no masquerade
-expect_refused "$IPTABLES"  "16.03-dnat-port-range"       -- -t nat -A PREROUTING -p tcp --dport 8000:8010 -j DNAT --to-destination 10.0.0.2:9000-9010 # first port only
+run_test  "16.01-redirect-bare"            "tcp dport 80 redirect" ""  -- -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT
+run_test  "16.02-masquerade-to-ports"      "masquerade to :1024-65535" "" -- -t nat -A POSTROUTING -p tcp -j MASQUERADE --to-ports 1024-65535
+expect_refused "$IPTABLES"  "16.02b-masquerade-to-ports-no-proto" -- -t nat -A POSTROUTING -j MASQUERADE --to-ports 1024-65535 # needs -p
+run_test  "16.03-dnat-port-range"          "dnat to 10.0.0.2:9000-9010" "" -- -t nat -A PREROUTING -p tcp --dport 8000:8010 -j DNAT --to-destination 10.0.0.2:9000-9010
 expect_refused "$IPTABLES"  "16.04-snat-port-range"       -- -t nat -A POSTROUTING -o eth0 -j SNAT --to-source 1.2.3.4:1024-2048 # first port only
-expect_refused "$IP6TABLES" "16.05-ip6-dnat-address"      -- -t nat -A PREROUTING -p tcp --dport 80 -j DNAT --to-destination fd00::2 # dnat to :0
-expect_refused "$IP6TABLES" "16.06-ip6-dnat-bracketed"    -- -t nat -A PREROUTING -p tcp --dport 80 -j DNAT --to-destination "[fd00::2]:8080" # dnat to :0
-expect_refused "$IPTABLES"  "16.07-nfqueue-balance"       -- -A INPUT -j NFQUEUE --queue-balance 0:3                       # queue to 0
+run_test6 "16.05-ip6-dnat-address"         "tcp dport 80 dnat to fd00::2" "" -- -t nat -A PREROUTING -p tcp --dport 80 -j DNAT --to-destination fd00::2
+run_test6 "16.06-ip6-dnat-bracketed"       "dnat to [fd00::2]:8080" "" -- -t nat -A PREROUTING -p tcp --dport 80 -j DNAT --to-destination "[fd00::2]:8080"
+run_test  "16.07-nfqueue-balance"          "queue to 0-3"                    "" -- -A INPUT -j NFQUEUE --queue-balance 0:3                  # 1.1.13-1.1.16 refused
 expect_refused "$IPTABLES"  "16.08-ttl-inc"               -- -t mangle -A POSTROUTING -j TTL --ttl-inc 1                   # ip ttl set 6909952
-expect_refused "$IP6TABLES" "16.09-hl-set"                -- -t mangle -A POSTROUTING -j HL --hl-set 64                    # hop-limit match
-expect_refused "$IPTABLES"  "16.10-ttl-lt"                -- -A INPUT -m ttl --ttl-lt 5 -j DROP                            # every IPv4 packet
-expect_refused "$IP6TABLES" "16.11-hl-gt"                 -- -A INPUT -m hl --hl-gt 5 -j DROP                              # every IPv6 packet
+run_test6 "16.09-hl-set"                   "ip6 hoplimit set 64" "" -- -t mangle -A POSTROUTING -j HL --hl-set 64
+run_test  "16.10-ttl-lt"                   "ip ttl < 5 drop" "" -- -A INPUT -m ttl --ttl-lt 5 -j DROP
+run_test6 "16.11-hl-gt"                    "ip6 hoplimit > 5 drop" "" -- -A INPUT -m hl --hl-gt 5 -j DROP
 expect_refused "$IPTABLES"  "16.12-connlimit"             -- -A INPUT -p tcp -m connlimit --connlimit-above 10 --connlimit-mask 24 -j DROP # bare drop
 expect_refused "$IPTABLES"  "16.13-sctp-dport"            -- -A INPUT -p sctp --dport 9 -j ACCEPT                          # bare accept
 expect_refused "$IPTABLES"  "16.14-esp-spi"               -- -A INPUT -p esp -m esp --espspi 100 -j ACCEPT                 # no SPI test
 expect_refused "$IP6TABLES" "16.15-frag-more"             -- -A INPUT -m frag --fragmore -j DROP                           # bare drop
-expect_refused "$IPTABLES"  "16.16-fragment"              -- -A INPUT -f -j DROP                                           # bare drop
+run_test  "16.16-fragment"                 "ip frag-off & 0x1fff != 0x0 drop" "" -- -A INPUT -f -j DROP
 # iptables-restore is one batch: one refused line and nothing installs.
 flush
-if printf '*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 22 -j ACCEPT\n-A INPUT -m limit --limit 5/min -j LOG --log-prefix "IN " --log-level 4\n-A INPUT -m ttl --ttl-lt 5 -j DROP\nCOMMIT\n' | "$RESTORE" 2>/dev/null; then
+if printf '*filter\n:INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 22 -j ACCEPT\n-A INPUT -m limit --limit 5/min -j LOG --log-prefix "IN " --log-level 4\n-A INPUT -m string --string abc --algo bm -j DROP\nCOMMIT\n' | "$RESTORE" 2>/dev/null; then
     printf '  FAIL 16.17-restore-all-or-nothing [restore exit was 0]\n'
     FAIL=$((FAIL + 1))
     FAIL_NAMES="$FAIL_NAMES 16.17-restore-all-or-nothing"
@@ -513,14 +527,16 @@ expect_refused "$IP6TABLES" "17.10-frag-last-comment" -- -A INPUT -m frag --frag
 expect_refused "$IPTABLES"  "17.11-physdev-in"        -- -A FORWARD -m physdev --physdev-in eth0 -j DROP
 expect_refused "$IPTABLES"  "17.12-physdev-is-bridged" -- -A FORWARD -m physdev --physdev-is-bridged -j DROP
 expect_refused "$IPTABLES"  "17.13-socket"            -- -A INPUT -m socket -j ACCEPT
-expect_refused "$IPTABLES"  "17.14-time-start-only"   -- -A INPUT -m time --timestart 10:00 -j ACCEPT
+# A missing --timestop means 23:59:59 (iptables-extensions(8)).
+run_test  "17.14-time-start-only"          "meta hour" "" -- -A INPUT -m time --timestart 10:00 -j ACCEPT
 expect_refused "$IPTABLES"  "17.15-pkttype-bare"      -- -A INPUT -m pkttype -j DROP
 expect_refused "$IPTABLES"  "17.16-policy-ipsec"      -- -A INPUT -m policy --dir in --pol ipsec -j ACCEPT
 expect_refused "$IPTABLES"  "17.17-string"            -- -A INPUT -m string --string abc --algo bm -j DROP
 expect_refused "$IPTABLES"  "17.18-u32-bare"          -- -A INPUT -m u32 -j DROP
 expect_refused "$IPTABLES"  "17.19-quota-bare"        -- -A INPUT -m quota -j DROP
 expect_refused "$IPTABLES"  "17.20-hashlimit-bare"    -- -A INPUT -m hashlimit -j DROP
-expect_refused "$IPTABLES"  "17.21-connbytes"         -- -A FORWARD -m connbytes --connbytes 100 --connbytes-mode packets -j DROP
+expect_refused "$IPTABLES"  "17.21-connbytes"         -- -A FORWARD -m connbytes --connbytes 100 --connbytes-mode packets -j DROP  # --connbytes-dir is required
+run_test  "17.21b-connbytes-dir"           "ct original packets >= 100 drop" "" -- -A FORWARD -m connbytes --connbytes 100 --connbytes-dir original --connbytes-mode packets -j DROP
 expect_refused "$IP6TABLES" "17.22-rt-type"           -- -A INPUT -m rt --rt-type 0 -j DROP
 # Accepted more loosely than iptables until 1.1.14.
 expect_refused "$IPTABLES"  "17.23-dnat-port-no-proto" -- -t nat -A PREROUTING -j DNAT --to-destination 10.0.0.5:8080

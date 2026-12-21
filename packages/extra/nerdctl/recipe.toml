@@ -1,48 +1,76 @@
 [package]
 name = "nerdctl"
-version = "2.2.1-r1"
+version = "2.4.4"
 license = "Apache-2.0"
-description = "Docker-compatible CLI for containerd"
+description = "Docker-compatible CLI for containerd (nerdctl, also installed as docker); jonerix runc has no seccomp, so nerdctl run needs --security-opt seccomp=unconfined"
 
 [source]
-url = "https://github.com/containerd/nerdctl/archive/refs/tags/v2.2.1.tar.gz"
-sha256 = "9d4e0ebbcc5d15fa11df308ee6dcf8bdf097b115645644cf64248fcec3464d58"
+# Canonical: github.com/containerd/nerdctl v2.4.4 (tag archive, commit
+# fe971fa312af, sha256
+# f023b3ea04dabbfe6d865487729fde26c01d0d59a02d675275921412eadc3961).
+# Upstream ships no vendor/.  This tarball is that archive plus the
+# vendor/ directory `go mod vendor` writes for it (go.mod and go.sum
+# unchanged), so the build needs no network.  2.4.4 carries the nerdctl
+# side of CVE-2026-53488 (image labels no longer become container labels,
+# fixed in 2.3.3) and vendors containerd 2.4.3, grpc 1.85.0, x/net 0.64.0,
+# go-jose 4.1.7 and moby/sys/user 0.5.1.
+url = "https://github.com/stormj-UH/jonerix/releases/download/source-nerdctl-v2.4.4/nerdctl-2.4.4.tar.gz"
+sha256 = "924d4c16df7bfa7277064591f81dbcac50c7c324fed611ecb51acae2c911731c"
 
 [build]
 system = "custom"
-build = """CGO_ENABLED=0 go build -mod=vendor -trimpath -ldflags="-s -w" ./cmd/nerdctl"""
+build = """set -e
+export CGO_ENABLED=0
+export GOTOOLCHAIN=local
+export GOPROXY=off
+export GOFLAGS=
+
+# The Go standard library is linked in: refuse a toolchain older than the
+# one 1.2.5 rebuilds every Go package with.
+gover=$(go env GOVERSION)
+case "$gover" in
+    go1.27.[5-9]*|go1.27.[1-9][0-9]*|go1.2[89]*|go1.[3-9][0-9]*|go[2-9]*) ;;
+    *) echo "nerdctl: needs go >= 1.27.5, found $gover" >&2; exit 1 ;;
+esac
+
+# Static, without cgo, as upstream's Makefile builds it; version strings
+# as the Makefile sets them from git.
+PKG=github.com/containerd/nerdctl/v2
+go build -mod=vendor -trimpath -ldflags "-s -w -X $PKG/pkg/version.Version=v2.4.4 -X $PKG/pkg/version.Revision=fe971fa312af25fa7a449d725ce8ca3a54972f8a" -o nerdctl ./cmd/nerdctl
+
+./nerdctl --version
+./nerdctl --version | grep -q '^nerdctl version 2.4.4$'
+"""
 install = """set -e
-install -Dm755 nerdctl $DESTDIR/bin/nerdctl
-ln -sf nerdctl $DESTDIR/bin/docker
-if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
-if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
+install -Dm755 nerdctl "$DESTDIR/bin/nerdctl"
+ln -sf nerdctl "$DESTDIR/bin/docker"
+llvm-strip --strip-all "$DESTDIR/bin/nerdctl" 2>/dev/null || true
 
-# Strip /lib64 references from ELF files only (Go embeds the dynamic
-# linker path in its string table even for static binaries). Null-pad
-# /lib64 -> /lib\0\0 (same length, terminates string early). Safe:
-# jonerix has no /lib64, so the padded path dereferences to /lib.
-ELF_LIST=$(mktemp)
-find "$DESTDIR" -type f -exec sh -c '
-    head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d " " | grep -q "^7f454c46" && printf "%s\n" "$1"
-' _ {} \; > "$ELF_LIST" 2>/dev/null || true
-if [ -s "$ELF_LIST" ]; then
-    python3 - "$ELF_LIST" <<'PYEOF' || true
+# jpkg refuses a package with "/lib64" in it.  nerdctl links go-selinux,
+# whose list of system paths it never relabels holds "/lib64", and
+# ocicrypt, whose PKCS#11 module search list holds "/usr/lib64/pkcs11/";
+# neither applies on jonerix (no SELinux, no /lib64).  Overwrite the
+# string with "/lib" and two NUL bytes, check that nothing else holds it,
+# and that the binary still runs.
+python3 - "$DESTDIR/bin/nerdctl" <<'PYEOF'
 import sys
-with open(sys.argv[1]) as f:
-    files = [ln.rstrip("\n") for ln in f if ln.strip()]
-for p in files:
-    with open(p, "rb") as fh: d = fh.read()
+for p in sys.argv[1:]:
+    d = open(p, "rb").read()
     n = d.count(b"/lib64")
-    if not n: continue
-    d = d.replace(b"/lib64", b"/lib\x00\x00")
-    with open(p, "wb") as fh: fh.write(d)
-    print(f"nerdctl lib64-fix: {p} replaced {n} refs")
+    open(p, "wb").write(d.replace(b"/lib64", b"/lib" + bytes(2)))
+    print("nerdctl: " + p + ": " + str(n) + " /lib64 string(s) overwritten")
 PYEOF
+if grep -l '/lib64' "$DESTDIR/bin/nerdctl"; then
+    echo "nerdctl: /lib64 left in the file listed above" >&2
+    exit 1
 fi
-rm -f "$ELF_LIST"
-
-find $DESTDIR/bin -type f -exec llvm-strip --strip-all {} \; 2>/dev/null || true"""
+"$DESTDIR/bin/nerdctl" --version
+"""
 
 [depends]
-runtime = ["musl", "containerd", "runc", "cni-plugins"]
+# The default bridge network runs the CNI bridge (ipMasq), portmap and
+# firewall plugins with the iptables backend, and nerdctl's own port
+# handling runs iptables: stormwall provides iptables.  python3 (in the
+# builder image) rewrites the /lib64 string at install.
+runtime = ["musl", "containerd", "runc", "cni-plugins", "stormwall"]
 build = ["go"]

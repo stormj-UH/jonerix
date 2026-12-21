@@ -1,15 +1,19 @@
 [package]
 name = "lua"
-version = "5.4.7"
+version = "5.4.9"
 license = "MIT"
 description = "Lua programming language interpreter, compiler, and library"
 
 [source]
-url = "https://www.lua.org/ftp/lua-5.4.7.tar.gz"
-sha256 = "9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30"
+url = "https://www.lua.org/ftp/lua-5.4.9.tar.gz"
+sha256 = "2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6"
 
 [build]
 system = "custom"
+# 5.4.9 is the final release of the 5.4 line: it has the fixes for the
+# bugs lua.org lists against 5.4.7 and 5.4.8 (garbage collector, code
+# generation, `lua -i --`) and keeps the 5.4 API, ABI and bytecode format.
+#
 # Lua's build is a plain hand-written Makefile — no autoconf, no configure.
 # Platforms are top-level targets (`linux-noreadline`, `posix`, etc.) that
 # re-invoke make with appropriate SYSCFLAGS/SYSLIBS.
@@ -63,7 +67,14 @@ install = """make install \
   INSTALL_DATA='install -p -m 0644'
 # Provide a lua.pc pkg-config file so downstream packages can locate Lua.
 # Lua ships a `pc` file template at src/Makefile but doesn't install it
-# by default. We hand-roll one keyed off our install paths.
+# by default. We hand-roll one keyed off our install paths; its version
+# is read from the header that is installed.
+lua_ver() { sed -n 's/^#define LUA_VERSION_'"$1"'[^"]*"\([0-9]*\)".*/\1/p' src/lua.h; }
+lua_version=$(lua_ver MAJOR).$(lua_ver MINOR).$(lua_ver RELEASE)
+case "$lua_version" in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *) echo "lua: cannot read the version from src/lua.h" >&2; exit 1 ;;
+esac
 mkdir -p "$DESTDIR/lib/pkgconfig"
 cat > "$DESTDIR/lib/pkgconfig/lua.pc" <<EOF
 prefix=/
@@ -73,7 +84,7 @@ includedir=\${prefix}/include
 
 Name: Lua
 Description: An Extensible Extension Language
-Version: 5.4.7
+Version: $lua_version
 Requires:
 Libs: -L\${libdir} -llua -lm -ldl
 Cflags: -I\${includedir}

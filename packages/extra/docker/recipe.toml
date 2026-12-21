@@ -1,55 +1,51 @@
 [package]
 name = "docker"
-version = "27.5.1-r5"
+version = "29.10.2"
 license = "Apache-2.0"
 description = "Docker daemon (dockerd) — industry-standard container engine using containerd as the runtime backend"
 replaces = []
 
-# r5: the no-shadow fallback in post_install appended the docker group with
-# printf and a doubled backslash, which reaches the shell as two characters:
-# a literal backslash-n and no line terminator. Worse, openntpd's old
-# fallback left /etc/group and /etc/passwd unterminated on the published
-# builder image, and shadow's groupadd refuses such a file, so a fresh
-# docker install there created no docker group and said nothing.
-# post_install now terminates both files before groupadd runs, appends on a
-# line of its own, reports (but does not rewrite) damaged lines, and warns
-# if the group still cannot be created. Helpers shared verbatim with
-# openntpd.
+# 29.10.2: the 27.x series is dead. Fixes the docker cp host-root and race
+# CVEs (CVE-2026-41567, -41568, -42306, -135124), the tar escape
+# CVE-2026-17106, the registry TLS downgrade CVE-2026-92543, published
+# ports reachable from other hosts (moby#49325), CVE-2026-33997 (plugin
+# privileges), CVE-2026-61801 and CVE-2026-135844 (moby/sys/user 0.5.1),
+# the zstd panic CVE-2026-116591, BuildKit 0.35.2, grpc 1.85.1, x/crypto
+# 0.60.0 and the Go standard library ones (built with go 1.27.5). Open:
+# docker/distribution CVE-2026-85747 has no fixed release.
+# 28.0 and 29.0 rewrote the firewall rules (DOCKER-FORWARD, DOCKER-BRIDGE,
+# DOCKER-CT, DOCKER-INTERNAL, raw-table rules; DOCKER-ISOLATION-STAGE-1/2
+# are deleted at start). After upgrading from 27.x, restart dockerd or
+# reboot so it rebuilds them.
 
 [source]
-url = "https://github.com/moby/moby/archive/refs/tags/v27.5.1.tar.gz"
-sha256 = "0d071c1773c855778d85590e01b924c1857000fd786485f4b674a3be2d3b893c"
+url = "https://github.com/moby/moby/archive/refs/tags/docker-v29.10.2.tar.gz"
+sha256 = "caf374d29b3436b06a77c6878d305df061aab2c5fbac493f28ca4a5b257f5e5b"
 
 [build]
 system = "custom"
 build = """set -e
-# moby v27 ships vendor.mod / vendor.sum at the repo root, NOT go.mod /
-# go.sum.  Upstream's hack/make.sh renames them at build time; replicate
-# that here so 'go build' can find a module file.
-[ -f go.mod ] || cp vendor.mod go.mod
-[ -f go.sum ] || cp vendor.sum go.sum
-
-# Moby v27 builds with standard 'go build'; the Makefile wrapper is
-# GNU-make-heavy and requires variables we do not have.  Build the two
-# daemon binaries directly instead.
-#
-# VERSION is embedded by moby's internal/lazyregexp init path; without it the
-# daemon starts but 'docker version' shows "(unknown)".  Set it explicitly.
+# moby 29 is the Go module github.com/moby/moby/v2, with go.mod, go.sum
+# and vendor/ at the root.  upstream's hack/make.sh needs bash and git;
+# build the two daemon binaries directly with the same tags and -X flags.
 export GOFLAGS="-mod=vendor"
+export GOTOOLCHAIN=local
 export CGO_ENABLED=0
-VERSION=27.5.1
-GITCOMMIT=jonerix
+VERSION=29.10.2
+GITCOMMIT=d47b472
+BUILDTIME=2026-12-10T18:44:54Z
+V=github.com/moby/moby/v2/dockerversion
+LDFLAGS="-s -w -X $V.Version=$VERSION -X $V.GitCommit=$GITCOMMIT -X $V.BuildTime=$BUILDTIME"
+# Without cgo the nftables firewall backend runs the nft binary.
+TAGS="grpcnotrace netgo osusergo static_build nri_no_wasm"
 
-go build -mod=vendor -trimpath \
-  -ldflags "-s -w -X github.com/docker/docker/dockerversion.Version=${VERSION} \
-    -X github.com/docker/docker/dockerversion.GitCommit=${GITCOMMIT}" \
-  -o bundles/dockerd \
-  ./cmd/dockerd
+go build -mod=vendor -trimpath -tags "$TAGS" -ldflags "$LDFLAGS" \
+  -o bundles/dockerd ./cmd/dockerd
+go build -mod=vendor -trimpath -tags "$TAGS" -ldflags "$LDFLAGS" \
+  -o bundles/docker-proxy ./cmd/docker-proxy
 
-go build -mod=vendor -trimpath \
-  -ldflags "-s -w" \
-  -o bundles/docker-proxy \
-  ./cmd/docker-proxy
+./bundles/dockerd --version | grep -qF "Docker version $VERSION, build $GITCOMMIT"
+./bundles/docker-proxy -v | grep -qF "commit $GITCOMMIT) version $VERSION"
 """
 install = """set -e
 mkdir -p "$DESTDIR/bin"
@@ -68,20 +64,12 @@ install -m755 "$RECIPE_DIR/init.d/docker" "$DESTDIR/etc/init.d/docker"
 # Data directory placeholder (owned by root; docker group set in post_install).
 mkdir -p "$DESTDIR/var/lib/docker"
 
-# Strip /lib64 references from ELF files only (Go embeds the dynamic
-# linker path in its string table even for static binaries). Null-pad
-# /lib64 -> /lib\0\0 (same length, terminates string early). Safe:
-# jonerix has no /lib64, so the padded path dereferences to /lib.
-ELF_LIST=$(mktemp)
-find "$DESTDIR" -type f -exec sh -c '
-    head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d " " | grep -q "^7f454c46" && printf "%s\n" "$1"
-' _ {} \; > "$ELF_LIST" 2>/dev/null || true
-if [ -s "$ELF_LIST" ]; then
-    python3 - "$ELF_LIST" <<'PYEOF' || true
+# jpkg refuses a package that contains "/lib64".  dockerd 29.10.2 holds it
+# once, as a key in go-selinux's list of system directories it will not
+# relabel (no SELinux on jonerix).  Null-pad it in place (same length).
+python3 - "$DESTDIR/bin/dockerd" "$DESTDIR/bin/docker-proxy" <<'PYEOF'
 import sys
-with open(sys.argv[1]) as f:
-    files = [ln.rstrip("\n") for ln in f if ln.strip()]
-for p in files:
+for p in sys.argv[1:]:
     with open(p, "rb") as fh: d = fh.read()
     n = d.count(b"/lib64")
     if not n: continue
@@ -89,8 +77,6 @@ for p in files:
     with open(p, "wb") as fh: fh.write(d)
     print(f"docker lib64-fix: {p} replaced {n} refs")
 PYEOF
-fi
-rm -f "$ELF_LIST"
 
 for bin in "$DESTDIR/bin/dockerd" "$DESTDIR/bin/docker-proxy"; do
     llvm-strip --strip-all "$bin" 2>/dev/null || true
@@ -110,11 +96,18 @@ done
 #   nft_limit            — `iptables -m limit`
 #   nft_redir            — `iptables -j REDIRECT`
 # The modules ship with the kernel package; they're just not loaded by
-# default. Without nft_reject + nft_reject_ipv4, dockerd's libnetwork
-# would silently install REJECT rules that error at packet-match time
-# with ENOENT from the kernel. Also surface a warning if the kernel was
-# built without CONFIG_SECCOMP (runc will fail to start containers
-# unless `--security-opt seccomp=unconfined` is set).
+# default. Docker 29's bridge rules use none of REJECT, LOG, limit or
+# REDIRECT (swarm's ingress load balancing uses REDIRECT); the nft_*
+# modules are for rules admins put in DOCKER-USER, which would otherwise
+# fail at packet-match time with ENOENT from the kernel.
+#
+# Seccomp: jonerix's runc is built without seccomp support. When the
+# kernel has seccomp (CONFIG_SECCOMP, shown as a Seccomp: line in
+# /proc/self/status), dockerd gives every non-privileged container its
+# default seccomp profile and runc refuses to start it ("seccomp: config
+# provided but seccomp not supported"); only on a kernel without seccomp
+# does dockerd leave the profile out. So warn when the kernel HAS seccomp
+# and daemon.json does not already set "seccomp-profile": "unconfined".
 #
 # We check what's missing and prompt the user before calling modprobe.
 # In a non-interactive context (no controlling tty — CI builds, scripted
@@ -131,16 +124,14 @@ for mod in overlay bridge br_netfilter veth nft_reject nft_reject_ipv4 nft_log n
     fi
 done
 
-# Seccomp is a separate, kernel-config-time concern — modprobe can't help.
-# Surface it as a warning if absent; runc will refuse to start containers
-# unless they're started with --security-opt seccomp=unconfined.
-if [ -r /proc/config.gz ]; then
-    if ! zcat /proc/config.gz 2>/dev/null | grep -q "^CONFIG_SECCOMP=y"; then
-        echo "docker: WARNING: kernel was built without CONFIG_SECCOMP."
-        echo "docker:          runc will refuse to start containers; pass"
-        echo "docker:          --security-opt seccomp=unconfined to docker run,"
-        echo "docker:          or rebuild the kernel with CONFIG_SECCOMP=y."
-    fi
+# runc has no seccomp support; see the comment above the hook.
+if grep -q '^Seccomp:' /proc/self/status 2>/dev/null &&
+   ! grep -qs '"seccomp-profile"[[:space:]]*:[[:space:]]*"unconfined"' /etc/docker/daemon.json; then
+    echo "docker: WARNING: runc is built without seccomp support and this kernel"
+    echo "docker:          has seccomp, so dockerd's default seccomp profile stops"
+    echo "docker:          containers from starting. Pass --security-opt"
+    echo "docker:          seccomp=unconfined to docker run, or set"
+    echo "docker:          \"seccomp-profile\": \"unconfined\" in /etc/docker/daemon.json."
 fi
 
 if [ -z "$need" ]; then
@@ -246,12 +237,11 @@ if ! grep -q "^docker:" /etc/group 2>/dev/null; then
     fi
 fi
 
-# dockerd's libnetwork bridge driver shells out to /usr/sbin/iptables
-# and /sbin/iptables (hard-coded, not PATH).  jonerix is merged-usr-flat
-# with no /sbin in the base rootfs, so plant compat symlinks pointing at
-# stormwall's multicall binary here.  Moved from stormwall 1.1.11's
-# post_install in 27.5.1-r3 / stormwall 1.1.12 — non-docker hosts no
-# longer get /sbin/ created at all.  post_remove takes them back out.
+# dockerd finds iptables, ip6tables and nft through PATH, i.e. stormwall's
+# /bin links.  These /sbin and /usr/sbin links, for scripts and tools
+# that use those paths, have been planted here (not by stormwall) since
+# 27.5.1-r3, so that hosts without docker get no /sbin at all.
+# post_remove takes them back out.
 names="iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tables-restore nft"
 for d in /sbin /usr/sbin; do
     [ -d "$d" ] || mkdir -p "$d"
@@ -259,12 +249,6 @@ for d in /sbin /usr/sbin; do
         ln -sf /bin/stormwall "$d/$n"
     done
 done
-
-# Seed daemon.json only when none is present on the live system.
-if [ ! -e /etc/docker/daemon.json ]; then
-    mkdir -p /etc/docker
-    install -Dm644 /etc/docker/daemon.json /etc/docker/daemon.json 2>/dev/null || true
-fi
 
 # Register OpenRC service in the default runlevel.
 # `cd /` before rc-update — librc resolves runlevels via the relative
@@ -317,17 +301,17 @@ done
 """
 
 [depends]
-# stormwall is the runtime iptables provider — dockerd's libnetwork shells
-# out to /usr/sbin/iptables and /sbin/iptables (hard-coded, not PATH) for
-# bridge networking, masquerading, and -p port publishing. The iptables
-# CLI dialect lands in stormwall 1.1.0+; user-chain auto-create on `-A`
-# and the /usr/sbin + /sbin compatibility symlinks land in 1.1.2; and
-# jump-target user-chain auto-create (`-I FORWARD -j DOCKER` after
-# dockerd's own `-X DOCKER` cleanup) lands in 1.1.3. Without the 1.1.3
-# fix dockerd aborts bridge bring-up with "iptables: No such file or
-# directory". jpkg 2.2.x does not parse version-qualified deps so we
-# list a plain name and enforce the floor out-of-band (CI matrix + this
-# comment + PACKAGES.md). Switch to "stormwall >= 1.1.3" once jpkg 2.3+
-# ships version-qualified dep parsing.
+# stormwall is the runtime iptables provider — dockerd's libnetwork runs
+# iptables and ip6tables (nft with "firewall-backend": "nftables"), found
+# through PATH, for bridge networking, masquerading, and -p port
+# publishing. Docker 29's rule set (raw table, conntrack --ctorigdst,
+# addrtype, mark matches) is newer than the 27.x one stormwall 1.1.3 was
+# proven against; the floor for 29 is the stormwall release that passes
+# the dockerd start/publish/stop gate. jpkg 2.2.x does not parse
+# version-qualified deps, so the floor is enforced out of band (CI matrix
+# + this comment + PACKAGES.md).
+# tini provides /bin/docker-init, which dockerd finds through PATH for
+# docker run --init (tini 0.19.0-r3 or later).
 runtime = ["musl", "containerd", "runc", "cni-plugins", "tini", "jonerix-netutils", "stormwall"]
-build = ["go"]
+# python3: the /lib64 null-padding in install.
+build = ["go", "python3"]

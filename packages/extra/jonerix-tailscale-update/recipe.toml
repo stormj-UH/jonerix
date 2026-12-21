@@ -1,0 +1,88 @@
+[package]
+name = "jonerix-tailscale-update"
+version = "1.0.0"
+license = "MIT"
+description = "Daily update of a hand-installed official Tailscale (/bin/tailscale, /bin/tailscaled) with the upstream updater, which checks the release signature; restarts only tailscaled (rc-service --nodeps), checks that it comes back in its previous state (same node key when Running) and otherwise puts the previous binaries back (mksh script + snooze cron.d job, example OpenRC scripts)"
+
+# WHY
+# ---
+# jonerix does not package the Tailscale client; hosts run the official
+# static binaries installed by hand as /bin/tailscale and /bin/tailscaled.
+# Tailscale's own auto-update never works there: the daemon uses the CLI
+# next to itself only when it runs from /usr/bin, /usr/sbin,
+# /usr/local/bin or /usr/local/sbin (not /bin), and the CLI cannot restart
+# an OpenRC service called tailscaled.  tormenta sat on 1.96.4 for months.
+# A plain `rc-service tailscaled restart` also stops
+# tailscale-up, whose stop() ran `tailscale down`, which tailscaled keeps
+# across the restart: a router reached over the tailnet is then cut off.
+#
+# /bin/jonerix-tailscale-update, run daily by snooze-crond, asks for the
+# newest release of the installed track (`tailscale version --upstream`),
+# keeps the current pair in /var/backups/jonerix-tailscale-update, runs
+# `tailscale update --yes`, restarts tailscaled with --nodeps, and waits
+# for it to report the new version in the state it had (the same node key
+# for a Running node).  Any failure puts the kept pair back, restarts and
+# verifies again, and is reported in /var/log/jonerix-tailscale-update.log,
+# to syslog and in the exit status.  It does nothing while jpkg runs.
+# `tailscale update --dry-run --yes` (1.96.4) performs a real update, so
+# the check never uses --dry-run.
+#
+# The OpenRC scripts for tailscaled and tailscale-up are local files on
+# the hosts that run Tailscale, so they ship only as examples under
+# /share/jonerix-tailscale-update/examples/ (tailscale-up's stop() no
+# longer runs `tailscale down`).  /etc/jonerix-tailscale-update.conf is
+# not shipped, so local settings (TSU_ENABLE=no turns the daily run off)
+# survive upgrades.  tests/run.sh and tests/examples.sh run in the build;
+# tests/real-updater.sh and tests/real-daemon.sh need real binaries (see
+# README.md).
+
+# No [source] -- local-only build from $RECIPE_DIR.
+
+[build]
+system = "custom"
+build = """set -e
+cd "$RECIPE_DIR"
+head -n 1 jonerix-tailscale-update | grep -qx '#!/bin/mksh'
+mksh -n jonerix-tailscale-update
+for f in tests/*.sh; do mksh -n "$f"; done
+mksh tests/examples.sh
+mksh tests/run.sh ./jonerix-tailscale-update
+install -Dm755 jonerix-tailscale-update "$DESTDIR/bin/jonerix-tailscale-update"
+install -Dm644 cron.d/jonerix-tailscale-update "$DESTDIR/etc/cron.d/jonerix-tailscale-update"
+for f in tailscaled tailscale-up jonerix-tailscale-update.conf; do
+    install -Dm644 "examples/$f" "$DESTDIR/share/jonerix-tailscale-update/examples/$f"
+done
+install -Dm644 README.md "$DESTDIR/share/doc/jonerix-tailscale-update/README.md"
+[ "$("$DESTDIR/bin/jonerix-tailscale-update" -V)" = "jonerix-tailscale-update 1.0.0" ]
+"""
+install = ""
+
+[hooks]
+# Nothing to start: snooze-crond (snooze 0.5-r2 or later) notices the new
+# /etc/cron.d file within a minute.  Say so when no dispatcher runs, or
+# when an older one only reads /etc/cron.d at start-up.
+post_install = '''case "${JPKG_ROOT:-/}" in
+    /) ;;
+    *) exit 0 ;;
+esac
+[ -e /run/openrc/softlevel ] || exit 0
+running=no
+for svc in snooze-crond snooze; do
+    [ -x "/etc/init.d/$svc" ] || continue
+    rc-service "$svc" status >/dev/null 2>&1 && running=yes
+done
+if [ "$running" = no ]; then
+    echo "jonerix-tailscale-update: no cron dispatcher (snooze-crond or snooze) is running, so the daily check will not fire until one is started"
+elif [ -f /bin/snooze-crond ] && ! grep -q SNOOZE_RESCAN /bin/snooze-crond; then
+    echo "jonerix-tailscale-update: this snooze-crond does not rescan /etc/cron.d; upgrade snooze (0.5-r2 or later) or restart snooze-crond to schedule the daily check"
+fi
+exit 0'''
+
+[depends]
+# The script runs under mksh; stat, timeout, setsid, cmp, cp, mv, sed,
+# grep, tr, mktemp, date and logger come from toybox; the default restart
+# is OpenRC's rc-service; snooze provides snooze-crond, which runs the
+# cron.d job.  The tests use the same tools, and snooze -n checks the
+# schedule.
+runtime = ["mksh", "toybox", "openrc", "snooze"]
+build = ["mksh", "toybox", "snooze"]

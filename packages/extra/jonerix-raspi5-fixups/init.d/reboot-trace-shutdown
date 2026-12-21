@@ -3,7 +3,7 @@
 # way down. boot-trace compares the boot id recorded here with the one in
 # the previous boot trace to tell a clean shutdown from an unclean reset.
 #
-# Part of jonerix-raspi5-fixups — MIT License
+# Part of jonerix-raspi5-fixups — 0BSD License
 
 name="reboot-trace-shutdown"
 description="Capture shutdown diagnostics before reboot"

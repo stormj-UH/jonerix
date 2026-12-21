@@ -1,14 +1,15 @@
-//! jonerix-util — permissive (MIT) clean-room replacement for the GPL
-//! util-linux suite. Behaviour reverse-engineered from the kernel UAPI
-//! headers, /proc & /sys pseudo-filesystems, published man pages, and
-//! observed output of real binaries on reference hosts. No upstream
-//! source code consulted.
+//! jonerix-util — permissive (MIT) clean-room replacements for five
+//! util-linux commands: lscpu, hwclock, ionice, nsenter and chsh.
+//! Behaviour comes from the kernel UAPI headers, the /proc and /sys
+//! pseudo-filesystems, the published man pages, and the observed output
+//! of the real binaries on reference hosts. No upstream source code
+//! consulted.
 //!
-//! This library module provides the common building blocks shared by
-//! every binary in the crate: raw syscall wrappers, /proc parsing
-//! helpers, and small formatting utilities. Keeping everything in one
-//! crate avoids a dependency graph while still giving each binary its
-//! own entry point.
+//! This library holds what the binaries share and what can be tested
+//! without a device: raw syscall wrappers, the option scanner, /proc and
+//! /sys parsing, CPU topology, hardware-clock arithmetic, and passwd-file
+//! locking. Keeping everything in one crate avoids a dependency graph
+//! while still giving each binary its own entry point.
 
 // Every unsafe *operation* inside an unsafe *fn* must be wrapped in its
 // own `unsafe {}` block with its own SAFETY comment, preventing "unsafe
@@ -16,10 +17,14 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(dead_code)]
 
+pub mod clock;
+pub mod opts;
 pub mod proc;
+pub mod pwfile;
 pub mod sysfs;
 pub mod syscall;
 pub mod table;
+pub mod topo;
 
 use std::ffi::CString;
 use std::io;
@@ -98,6 +103,21 @@ pub fn open_rdonly(path: &str) -> io::Result<ValidFd> {
     } else {
         Ok(ValidFd::new(fd).expect("fd >= 0 just verified"))
     }
+}
+
+/// The text of an OS error without Rust's " (os error N)" suffix, for
+/// messages in the style of the tools this crate replaces.
+pub fn plain(e: &io::Error) -> String {
+    let s = e.to_string();
+    match s.rfind(" (os error ") {
+        Some(i) if s.ends_with(')') => s[..i].to_string(),
+        _ => s,
+    }
+}
+
+/// [`plain`] text of the calling thread's last OS error (errno).
+pub fn last_error() -> String {
+    plain(&io::Error::last_os_error())
 }
 
 /// Small helper that strips trailing whitespace/newline from a string.

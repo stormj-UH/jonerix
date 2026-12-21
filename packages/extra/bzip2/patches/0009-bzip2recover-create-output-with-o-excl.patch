@@ -1,0 +1,148 @@
+Upstream bzip2 commit f5dfc96063fef2d9c5446d0733867d899ef9b942
+(https://sourceware.org/git/?p=bzip2.git;a=commit;h=f5dfc96063fef2d9c5446d0733867d899ef9b942).
+The change is unmodified; the diff carries 12 lines of context instead
+of 3, because with 3 toybox patch puts the new function at an earlier
+place in the file where the short context also matches.
+
+From f5dfc96063fef2d9c5446d0733867d899ef9b942 Mon Sep 17 00:00:00 2001
+From: Naveed Khan <naveed@digiscrypt.com>
+Date: Sat, 11 Jul 2026 22:18:43 +0530
+Subject: [PATCH] bzip2recover: create output block files safely with O_EXCL
+
+bzip2recover writes each recovered block to a file whose name is fully
+predictable ("recNNNNN" + basename of the input, e.g. rec00001foo.bz2)
+and which is created in the directory of the input file.  The output
+file was opened with a plain fopen(outFileName, "wb"), which follows
+symbolic links and truncates whatever it finds.
+
+If the input file lives in a directory that an attacker can write to
+(a shared spool/incoming directory, or any directory whose path the
+attacker supplied), the attacker can pre-create a symlink at the
+predictable output name pointing at an arbitrary file.  When the victim
+runs bzip2recover, the plain fopen follows that symlink and overwrites
+the target (CWE-59).  Existing regular files are likewise clobbered,
+and the files are created with lax umask permissions.
+
+The main bzip2 tool already guards against this in fopen_output_safely()
+by creating output files with open(O_WRONLY|O_CREAT|O_EXCL, S_IWUSR|
+S_IRUSR); bzip2recover was never given the same treatment.  Add a small
+fopenOutputSafely() helper mirroring that function and use it for the
+block files: O_EXCL makes the create fail rather than follow a symlink
+or overwrite an existing file, and the mode creates the file 0600.
+Non-Unix builds keep the previous fopen behaviour.
+
+Signed-off-by: Naveed Khan <naveed@digiscrypt.com>
+---
+ bzip2recover.c | 32 +++++++++++++++++++++++++++++++-
+ 1 file changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/bzip2recover.c b/bzip2recover.c
+--- a/bzip2recover.c
++++ b/bzip2recover.c
+@@ -15,24 +15,30 @@
+ 
+    This program is released under the terms of the license contained
+    in the file LICENSE.
+    ------------------------------------------------------------------ */
+ 
+ /* This program is a complete hack and should be rewritten properly.
+ 	 It isn't very complicated. */
+ 
+ #include <stdio.h>
+ #include <errno.h>
+ #include <stdlib.h>
+ #include <string.h>
++
++#ifndef _WIN32
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
+ 
+ 
+ /* This program records bit locations in the file to be recovered.
+    That means that if 64-bit ints are not supported, we will not
+    be able to recover .bz2 files over 512MB (2^32 bits) long.
+    On GNU supported platforms, we take advantage of the 64-bit
+    int support to circumvent this problem.  Ditto MSVC.
+ 
+    This change occurred in version 1.0.2; all prior versions have
+    the 512MB limitation.
+ */
+ #ifdef __GNUC__
+@@ -260,24 +266,48 @@
+ 
+ 
+ /*---------------------------------------------*/
+ static Bool endsInBz2 ( Char* name )
+ {
+    Int32 n = strlen ( name );
+    if (n <= 4) return False;
+    return
+       (name[n-4] == '.' &&
+        name[n-3] == 'b' &&
+        name[n-2] == 'z' &&
+        name[n-1] == '2');
++}
++
++
++/*---------------------------------------------*/
++/* Create an output block file safely.  The block file names are
++   predictable and are written into the directory of the (possibly
++   untrusted) input file, so a plain fopen() would follow a
++   pre-planted symlink and overwrite an arbitrary file, or silently
++   clobber an existing one.  Mirror fopen_output_safely() in bzip2.c:
++   create with O_EXCL and restrictive permissions so we never follow a
++   symlink and never overwrite an existing file. */
++static FILE* fopenOutputSafely ( Char* name )
++{
++#ifdef _WIN32
++   return fopen ( name, "wb" );
++#else
++   FILE* fp;
++   Int32 fh;
++   fh = open ( name, O_WRONLY|O_CREAT|O_EXCL, S_IWUSR|S_IRUSR );
++   if (fh == -1) return NULL;
++   fp = fdopen ( fh, "wb" );
++   if (fp == NULL) close ( fh );
++   return fp;
++#endif
+ }
+ 
+ 
+ /*---------------------------------------------------*/
+ /*---                                             ---*/
+ /*---------------------------------------------------*/
+ 
+ /* This logic isn't really right when it comes to Cygwin. */
+ #ifdef _WIN32
+ #  define  BZ_SPLIT_SYM  '\\'  /* path splitter on Windows platform */
+ #else
+ #  define  BZ_SPLIT_SYM  '/'   /* path splitter on Unix platform */
+@@ -490,25 +520,25 @@
+ 	 }
+ 	 /* Now split points to the start of the basename. */
+          ofs  = split - outFileName;
+          snprintf (split, BZ_MAX_FILENAME - ofs, "rec%5d", wrBlock+1);
+          for (p = split; *p != 0; p++) if (*p == ' ') *p = '0';
+          strcat (outFileName, inFileName + ofs);
+ 
+          if ( !endsInBz2(outFileName)) strcat ( outFileName, ".bz2" );
+ 
+          fprintf ( stderr, "   writing block %d to `%s' ...\n",
+                            wrBlock+1, outFileName );
+ 
+-         outFile = fopen ( outFileName, "wb" );
++         outFile = fopenOutputSafely ( outFileName );
+          if (outFile == NULL) {
+             fprintf ( stderr, "%s: can't write `%s'\n",
+                       progName, outFileName );
+             exit(1);
+          }
+          bsWr = bsOpenWriteStream ( outFile );
+          bsPutUChar ( bsWr, BZ_HDR_B );    
+          bsPutUChar ( bsWr, BZ_HDR_Z );    
+          bsPutUChar ( bsWr, BZ_HDR_h );    
+          bsPutUChar ( bsWr, BZ_HDR_0 + 9 );
+          bsPutUChar ( bsWr, 0x31 ); bsPutUChar ( bsWr, 0x41 );
+          bsPutUChar ( bsWr, 0x59 ); bsPutUChar ( bsWr, 0x26 );

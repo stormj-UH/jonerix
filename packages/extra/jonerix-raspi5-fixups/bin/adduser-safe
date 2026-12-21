@@ -9,65 +9,174 @@
 # files.
 #
 # This script is strictly append-only on /etc/passwd, /etc/shadow, and
-# /etc/group. It backs up each file before writing and refuses to act
-# on malformed input. It does not call into toybox adduser at any point.
+# /etc/group. Every argument is checked before anything is written, each
+# file is backed up to FILE.bak first, and it does not call into toybox
+# adduser at any point. It creates an ordinary login account: shell
+# /bin/mksh, home /home/USERNAME (mode 0700), a group of the same name
+# and number, password locked until `passwd USERNAME` is run.
 #
-# Usage: adduser-safe USERNAME [UID]
-# Afterwards: passwd USERNAME
+# Usage: adduser-safe [-R ROOT] USERNAME [UID]
+#   USERNAME  starts with a letter or '_', then letters, digits, '_', '-';
+#             at most 32 characters
+#   UID       1000..65533 and not in use, neither as a user id nor as the
+#             id of a group with another name; default: the lowest free one
+#   -R ROOT   work on ROOT/etc and ROOT/home instead of /etc and /home
+#
+# Options of other adduser programs (-D, -S, -G, -s ...) are not
+# understood and are an error, never a silent success. For system
+# accounts use shadow's useradd -r.
+#
+# Exit: 0 user created; 1 refused, nothing written; 2 usage error
+#
+# Part of jonerix-raspi5-fixups — 0BSD License
 
-set -e
+usage() {
+    print "usage: adduser-safe [-R ROOT] USERNAME [UID]"
+    print ""
+    print "Creates a login user with shell /bin/mksh, home /home/USERNAME and a"
+    print "group of the same name. UID: 1000..65533, default the lowest free one."
+    print "Run 'passwd USERNAME' afterward to set the password."
+    print ""
+    print "This is a safe replacement for toybox adduser, which has a bug"
+    print "that can truncate /etc/passwd and /etc/shadow on failure."
+}
+die() { print -ru2 -- "adduser-safe: $*"; exit 1; }
+badusage() { print -ru2 -- "adduser-safe: $*"; usage >&2; exit 2; }
 
-case "$1" in
-  ""|-h|--help|-*)
-    echo "usage: adduser-safe USERNAME [UID]"
-    echo ""
-    echo "Creates a user with /bin/mksh shell and /home/USERNAME home dir."
-    echo "Run 'passwd USERNAME' afterward to set the password."
-    echo ""
-    echo "This is a safe replacement for toybox adduser, which has a bug"
-    echo "that can truncate /etc/passwd and /etc/shadow on failure."
-    exit 0
-    ;;
+ROOT=
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        -R|--root)
+            [ $# -ge 2 ] || badusage "$1 needs a directory"
+            ROOT=$2; shift 2 ;;
+        --) shift; break ;;
+        -*) badusage "option '$1' is not supported" ;;
+        *)  break ;;
+    esac
+done
+[ $# -ge 1 ] || badusage "no user name given"
+[ $# -le 2 ] || badusage "too many arguments"
+NAME=$1
+WANT_UID=${2-}
+
+if [ -n "$ROOT" ]; then
+    [ -d "$ROOT" ] || die "$ROOT is not a directory"
+    ROOT=${ROOT%/}
+fi
+PASSWD=$ROOT/etc/passwd
+SHADOW=$ROOT/etc/shadow
+GROUP=$ROOT/etc/group
+
+case $NAME in
+    ''|[!A-Za-z_]*|*[!A-Za-z0-9_-]*) die "invalid user name '$NAME'" ;;
 esac
+[ ${#NAME} -le 32 ] || die "user name longer than 32 characters"
 
-USER=$1
-UID_NUM=${2:-$(awk -F: '{if($3>=u)u=$3+1}END{print u+0}' /etc/passwd)}
-[ "$UID_NUM" -lt 1000 ] && UID_NUM=1000
-
-# Validate username (POSIX portable: lowercase, digits, underscore, dash)
-case "$USER" in
-  *[!a-zA-Z0-9_-]*|*' '*|'')
-    echo "error: invalid username '$USER'" >&2
-    exit 1
-    ;;
-esac
-
-# Already exists?
-if grep -q "^${USER}:" /etc/passwd 2>/dev/null; then
-  echo "error: user $USER already exists in /etc/passwd" >&2
-  exit 1
+if [ -n "$WANT_UID" ] || [ $# -eq 2 ]; then
+    case $WANT_UID in
+        ''|*[!0-9]*) die "invalid UID '$WANT_UID' (digits only)" ;;
+    esac
+    [ ${#WANT_UID} -le 5 ] || die "UID $WANT_UID is out of range (1000..65533)"
+    # 10#: a leading zero must not make this octal
+    WANT_UID=$((10#$WANT_UID))
+    if [ "$WANT_UID" -lt 1000 ] || [ "$WANT_UID" -gt 65533 ]; then
+        die "UID $WANT_UID is out of range (1000..65533)"
+    fi
 fi
 
-# Sanity check: files must be non-empty and contain at least root.
-if [ ! -s /etc/passwd ] || ! grep -q '^root:' /etc/passwd; then
-  echo "error: /etc/passwd missing or has no root entry - refusing to edit" >&2
-  exit 1
+# Sanity check: the files must be there and contain at least root.
+[ -s "$PASSWD" ] && grep -q '^root:' "$PASSWD" ||
+    die "$PASSWD missing or has no root entry - refusing to edit"
+[ -s "$GROUP" ] && grep -q '^root:' "$GROUP" ||
+    die "$GROUP missing or has no root entry - refusing to edit"
+[ -w "$PASSWD" ] && [ -w "$GROUP" ] || die "cannot write $PASSWD and $GROUP (not root?)"
+[ ! -e "$SHADOW" ] || [ -w "$SHADOW" ] || die "cannot write $SHADOW (not root?)"
+
+# One adduser-safe / addgroup-safe at a time.
+if command -v flock >/dev/null 2>&1; then
+    # mksh does not pass descriptors above 2 that exec opened on to the
+    # commands it runs: 8>&9 gives flock a copy of the open lock file, and
+    # the lock stays held through fd 9 until this script exits.
+    exec 9>>"$ROOT/etc/.pwd.lock" && flock -x 8 8>&9 || die "cannot lock $ROOT/etc/.pwd.lock"
 fi
 
-# Back up.
-cp /etc/passwd /etc/passwd.bak
-cp /etc/shadow /etc/shadow.bak 2>/dev/null || true
-cp /etc/group  /etc/group.bak
+# field FILE N VALUE: is there a line whose Nth ':' field equals VALUE?
+field() {
+    typeset f1 f2 f3 rest
+    # "|| [ -n ... ]": a last line without a newline still counts
+    while IFS=: read -r f1 f2 f3 rest || [ -n "$f1" ]; do
+        case $2 in
+            1) [ "$f1" = "$3" ] && return 0 ;;
+            3) [ "$f3" = "$3" ] && return 0 ;;
+        esac
+    done < "$1"
+    return 1
+}
+# gid_of GROUPNAME: print the id of an existing group
+gid_of() {
+    typeset f1 f2 f3 rest
+    # "|| [ -n ... ]": a last line without a newline still counts
+    while IFS=: read -r f1 f2 f3 rest || [ -n "$f1" ]; do
+        [ "$f1" = "$1" ] && { print -r -- "$f3"; return 0; }
+    done < "$GROUP"
+    return 1
+}
 
-# Append only — never truncate.
-echo "${USER}:x:${UID_NUM}:${UID_NUM}:${USER}:/home/${USER}:/bin/mksh" >> /etc/passwd
-[ -f /etc/shadow ] && echo "${USER}:!:0:0:99999:7:::" >> /etc/shadow
-echo "${USER}:x:${UID_NUM}:" >> /etc/group
+field "$PASSWD" 1 "$NAME" && die "user $NAME already exists in $PASSWD"
+[ -e "$SHADOW" ] && field "$SHADOW" 1 "$NAME" && die "user $NAME already has an entry in $SHADOW"
+[ -e "$ROOT/home/$NAME" ] && [ ! -d "$ROOT/home/$NAME" ] && die "$ROOT/home/$NAME exists and is not a directory"
+
+# A group of that name may exist already: join it. Otherwise the new
+# group takes the user's number, which must then be free as a group id.
+OLD_GID=$(gid_of "$NAME") && {
+    case $OLD_GID in ''|*[!0-9]*) die "group $NAME in $GROUP has no usable id" ;; esac
+} || OLD_GID=
+
+uid_free() {
+    field "$PASSWD" 3 "$1" && return 1
+    [ -n "$OLD_GID" ] || { field "$GROUP" 3 "$1" && return 1; }
+    return 0
+}
+if [ -n "$WANT_UID" ]; then
+    field "$PASSWD" 3 "$WANT_UID" && die "UID $WANT_UID is already in use"
+    uid_free "$WANT_UID" || die "GID $WANT_UID is already used by another group; choose another UID"
+    NEW_UID=$WANT_UID
+else
+    NEW_UID=1000
+    until uid_free "$NEW_UID"; do
+        NEW_UID=$((NEW_UID + 1))
+        [ "$NEW_UID" -le 65533 ] || die "no free UID in 1000..65533"
+    done
+fi
+NEW_GID=${OLD_GID:-$NEW_UID}
+
+# Back up, then append only — never truncate. A file that does not end
+# in a newline gets one first, so the new entry is a line of its own.
+cp -p "$PASSWD" "$PASSWD.bak" || die "cannot back up $PASSWD"
+cp -p "$GROUP" "$GROUP.bak" || die "cannot back up $GROUP"
+if [ -e "$SHADOW" ]; then cp -p "$SHADOW" "$SHADOW.bak" || die "cannot back up $SHADOW"; fi
+append() { # FILE LINE
+    typeset nl=
+    [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ] && nl='\n'
+    print -n -- "$nl" >> "$1" && print -r -- "$2" >> "$1"
+}
+append "$PASSWD" "${NAME}:x:${NEW_UID}:${NEW_GID}:${NAME}:/home/${NAME}:/bin/mksh" ||
+    die "writing $PASSWD failed; compare it with $PASSWD.bak"
+if [ -e "$SHADOW" ]; then
+    append "$SHADOW" "${NAME}:!:0:0:99999:7:::" ||
+        die "writing $SHADOW failed after $PASSWD was updated; remove the $NAME line from $PASSWD"
+fi
+if [ -z "$OLD_GID" ]; then
+    append "$GROUP" "${NAME}:x:${NEW_GID}:" ||
+        die "writing $GROUP failed after $PASSWD was updated; add the line ${NAME}:x:${NEW_GID}: by hand"
+fi
 
 # Home directory.
-mkdir -p "/home/${USER}"
-chown "${UID_NUM}:${UID_NUM}" "/home/${USER}"
-chmod 700 "/home/${USER}"
+mkdir -p "$ROOT/home/${NAME}" &&
+    chown "${NEW_UID}:${NEW_GID}" "$ROOT/home/${NAME}" &&
+    chmod 700 "$ROOT/home/${NAME}" ||
+    die "user $NAME was created, but its home directory $ROOT/home/$NAME could not be set up"
 
-echo "created user ${USER} (uid=${UID_NUM}, home=/home/${USER}, shell=/bin/mksh)"
-echo "run: passwd ${USER}"
+print "created user ${NAME} (uid=${NEW_UID}, gid=${NEW_GID}, home=/home/${NAME}, shell=/bin/mksh)"
+print "run: passwd ${NAME}"

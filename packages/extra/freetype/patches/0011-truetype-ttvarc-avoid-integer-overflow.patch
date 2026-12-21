@@ -1,0 +1,37 @@
+From d9f34d5985604b9b6ae777bec0ec3172013b2fd4 Mon Sep 17 00:00:00 2001
+From: Werner Lemberg <wl@gnu.org>
+Date: Tue, 15 Dec 2026 19:13:23 +0100
+Subject: [PATCH] [truetype] Avoid integer overflow.
+
+Reported as
+
+  https://issues.oss-fuzz.com/issues/591174674
+
+* src/truetype/ttvarc.c (tt_face_load_varc_glyph) [FT_INT64]: Use
+  `MULT_INT64` and `ADD_INT64`.
+
+Upstream commit: https://gitlab.freedesktop.org/freetype/freetype/-/commit/d9f34d5985604b9b6ae777bec0ec3172013b2fd4
+jonerix: not in a FreeType release yet (2.15.0 is the newest). oss-fuzz
+591174674: signed integer overflow in the VARC transform delta (code new
+in 2.15.0).
+
+diff --git a/src/truetype/ttvarc.c b/src/truetype/ttvarc.c
+index cbe46c917..92840273f 100644
+--- a/src/truetype/ttvarc.c
++++ b/src/truetype/ttvarc.c
+@@ -3539,11 +3539,11 @@
+             /* 26.6 * 16.16 = 42.22; >> 22 gives 26.6.             */
+ #ifdef FT_INT64
+             internal->transform_delta.x =
+-              (FT_Pos)( ( (FT_Int64)composed_delta.x * x_scale +
+-                          0x200000L ) >> 22 );
++              (FT_Pos)( ADD_INT64( MUL_INT64( composed_delta.x, x_scale ),
++                                   0x200000L ) >> 22 );
+             internal->transform_delta.y =
+-              (FT_Pos)( ( (FT_Int64)composed_delta.y * y_scale +
+-                          0x200000L ) >> 22 );
++              (FT_Pos)( ADD_INT64( MUL_INT64( composed_delta.y, y_scale ),
++                                   0x200000L ) >> 22 );
+ #else
+             internal->transform_delta.x =
+               FT_MulDiv( composed_delta.x, x_scale, 0x400000L );

@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::{BalancingMode, Config, LinkMode, MacMode, Vip6Addr, VipAddr};
 use crate::io::virtual_mac;
@@ -248,7 +248,11 @@ fn interface_index(name: &str) -> io::Result<u32> {
     })?;
     let index = unsafe { if_nametoindex(name.as_ptr()) };
     if index == 0 {
-        Err(io::Error::last_os_error())
+        let err = io::Error::last_os_error();
+        Err(io::Error::new(
+            err.kind(),
+            format!("interface {}: {err}", name.to_string_lossy()),
+        ))
     } else {
         Ok(index)
     }
@@ -258,23 +262,45 @@ fn read_interface_mac(name: &str) -> io::Result<[u8; 6]> {
     let mut path = PathBuf::from("/sys/class/net");
     path.push(name);
     path.push("address");
-    parse_mac(fs::read_to_string(path)?.trim())
+    parse_mac(read_sysfs(name, &path)?.trim())
+}
+
+/// Reads an attribute of an interface, naming both in the error: a bare
+/// "No such file or directory" does not say that the interface is missing.
+fn read_sysfs(interface: &str, path: &Path) -> io::Result<String> {
+    fs::read_to_string(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("interface {interface}: {}: {err}", path.display()),
+        )
+    })
 }
 
 fn read_interface_running(name: &str) -> io::Result<bool> {
-    let mut carrier = PathBuf::from("/sys/class/net");
-    carrier.push(name);
-    carrier.push("carrier");
-    match fs::read_to_string(&carrier) {
+    let dir = PathBuf::from("/sys/class/net").join(name);
+    link_is_up(read_sysfs(name, &dir.join("carrier")), || {
+        read_sysfs(name, &dir.join("operstate"))
+    })
+}
+
+/// Whether a link can carry advertisements, from its `carrier` attribute or,
+/// when that cannot be read, its `operstate`. Some links have no carrier
+/// attribute, and Linux refuses to report the carrier of a link that is
+/// administratively down: the read fails with EINVAL.
+fn link_is_up(
+    carrier: io::Result<String>,
+    operstate: impl FnOnce() -> io::Result<String>,
+) -> io::Result<bool> {
+    match carrier {
         Ok(raw) => return Ok(raw.trim() == "1"),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+            ) => {}
         Err(err) => return Err(err),
     }
-
-    let mut operstate = PathBuf::from("/sys/class/net");
-    operstate.push(name);
-    operstate.push("operstate");
-    match fs::read_to_string(operstate)?.trim() {
+    match operstate()?.trim() {
         "down" | "lowerlayerdown" | "dormant" | "notpresent" => Ok(false),
         _ => Ok(true),
     }
@@ -728,6 +754,32 @@ fn internet_checksum(bytes: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_state_comes_from_carrier_or_operstate() {
+        let text = |s: &str| -> io::Result<String> { Ok(s.to_string()) };
+        let unused = || -> io::Result<String> { panic!("operstate read although carrier was") };
+        assert!(link_is_up(text("1\n"), unused).unwrap());
+        assert!(!link_is_up(text("0\n"), unused).unwrap());
+
+        // No carrier attribute: operstate decides.
+        let missing = || Err(io::Error::from(io::ErrorKind::NotFound));
+        assert!(link_is_up(missing(), || text("up\n")).unwrap());
+        assert!(link_is_up(missing(), || text("unknown\n")).unwrap());
+        for state in ["down", "lowerlayerdown", "dormant", "notpresent"] {
+            assert!(!link_is_up(missing(), || text(state)).unwrap(), "{state}");
+        }
+
+        // Linux will not report the carrier of a link that is
+        // administratively down: the read fails with EINVAL. That is a link
+        // that is down, not a reason for the daemon to stop.
+        let einval = || Err(io::Error::from_raw_os_error(22));
+        assert!(!link_is_up(einval(), || text("down\n")).unwrap());
+
+        // Other errors still count.
+        assert!(link_is_up(Err(io::Error::from_raw_os_error(5)), || text("up")).is_err());
+        assert!(link_is_up(missing(), || Err(io::Error::from_raw_os_error(5))).is_err());
+    }
 
     #[test]
     fn parses_sysfs_mac() {

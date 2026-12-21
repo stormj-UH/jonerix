@@ -1,0 +1,43 @@
+From 8bf450b2cbdbf1993ac0b1967220c541cd084c72 Mon Sep 17 00:00:00 2001
+From: IMZGforever <1269245-IMZGforever@users.noreply.gitlab.freedesktop.org>
+Date: Sun, 29 Nov 2026 20:46:25 -0600
+Subject: [PATCH] * src/base/ftobjs.c (FT_Reference_Face,
+ FT_Reference_Library): Do not wrap.
+
+Return an error and leave the count unchanged when it is already
+`FT_UINT_MAX`, so that a later `FT_Done_Face` or `FT_Done_Library` cannot
+free an object that other references still use.
+
+Fixes #1492.
+
+Upstream commit: https://gitlab.freedesktop.org/freetype/freetype/-/commit/8bf450b2cbdbf1993ac0b1967220c541cd084c72
+jonerix: not in a FreeType release yet (2.15.0 is the newest). Issue
+#1418: FT_Reference_Face and FT_Reference_Library refuse to wrap the
+reference count, which would free a face or library still in use.
+
+diff --git a/src/base/ftobjs.c b/src/base/ftobjs.c
+index 2c73df47a..3a82de048 100644
+--- a/src/base/ftobjs.c
++++ b/src/base/ftobjs.c
+@@ -2948,6 +2948,10 @@
+     if ( !face )
+       return FT_THROW( Invalid_Face_Handle );
+ 
++    /* do not let the reference count wrap around */
++    if ( face->internal->refcount == FT_UINT_MAX )
++      return FT_THROW( Too_Many_References );
++
+     face->internal->refcount++;
+ 
+     return FT_Err_Ok;
+@@ -5489,6 +5493,10 @@
+     if ( !library )
+       return FT_THROW( Invalid_Library_Handle );
+ 
++    /* do not let the reference count wrap around */
++    if ( library->refcount == FT_UINT_MAX )
++      return FT_THROW( Too_Many_References );
++
+     library->refcount++;
+ 
+     return FT_Err_Ok;

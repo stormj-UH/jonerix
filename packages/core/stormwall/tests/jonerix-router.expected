@@ -1,0 +1,39 @@
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ct state established,related accept
+		ct state invalid drop
+		iif "lo" accept
+		ip protocol icmp limit rate 50/second burst 5 packets accept
+		meta l4proto ipv6-icmp limit rate 50/second burst 5 packets accept
+		iifname { "eth1", "wlan0" } tcp dport 22 accept
+		iifname { "eth1", "wlan0" } udp dport { 67, 68 } accept
+		iifname { "eth1", "wlan0" } meta l4proto { tcp, udp } th dport 53 accept
+		iifname { "eth1", "wlan0" } udp dport { 1900, 5353, 5355 } accept
+		udp dport 51820 accept
+		udp dport 41641 accept
+		log prefix "INPUT-DROP: " limit rate 5/second burst 5 packets drop
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		ct state established,related accept
+		ct state invalid drop
+		iifname { "eth1", "wlan0" } accept
+		log prefix "FWD-DROP: " limit rate 5/second burst 5 packets drop
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+	}
+}
+table inet nat {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "eth0" masquerade
+	}
+}

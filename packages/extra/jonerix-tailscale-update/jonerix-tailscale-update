@@ -1,0 +1,759 @@
+#!/bin/mksh
+# jonerix-tailscale-update -- keep a hand-installed Tailscale current
+# without leaving the host cut off.
+#
+# jonerix does not package the Tailscale client; the official static
+# binaries are installed by hand as /bin/tailscale and /bin/tailscaled.
+# Tailscale's built-in auto-update never works there: the daemon uses the
+# CLI next to itself only when it runs from /usr/bin, /usr/sbin,
+# /usr/local/bin or /usr/local/sbin, and the CLI cannot restart an OpenRC
+# service called tailscaled.  This
+# script does what an operator would do, and snooze-crond runs it daily:
+#
+#   1. Ask pkgs.tailscale.com, through `tailscale version --upstream`, for
+#      the newest release on the installed version's track.  Nothing
+#      newer, or no binaries in TSU_BINDIR: nothing to do.
+#   2. Record what the running daemon reports: its version, its backend
+#      state (Running, Stopped, NeedsLogin or NeedsMachineAuth) and, for a
+#      Running node, its node key.  A daemon that does not answer is not
+#      updated.
+#   3. Check free space, then keep a copy of the current pair in
+#      TSU_BACKUP, compared byte for byte (the pair kept by the previous
+#      update is replaced only once the new copy is complete).
+#   4. Run the upstream updater, `tailscale update --yes`: it downloads
+#      the tarball for the track into TSU_CACHE, checks its signature and
+#      replaces both binaries (writing NAME.new beside each, then renaming
+#      it).  That signature check is the trust anchor; this script
+#      downloads nothing itself.  The download and any NAME.new left
+#      behind are removed afterwards.
+#   5. Restart the daemon alone: `rc-service --nodeps tailscaled restart`.
+#      Without --nodeps OpenRC also stops the services that need
+#      tailscaled, and a tailscale-up service whose stop runs
+#      `tailscale down` leaves the node down (Tailscale keeps that across
+#      restarts).
+#   6. Wait up to TSU_HEALTH_TIMEOUT seconds for the daemon to answer on
+#      its socket with the new version and the state of step 2: a node
+#      that was Running is Running again, with the same node key.
+#   7. On any failure from step 4 on (the updater fails or stops half-way,
+#      the two binaries disagree, the daemon does not come back healthy,
+#      a signal arrives), put the kept pair back, compared byte for byte,
+#      restart the daemon unless it already runs the old version healthy,
+#      verify it, and report loudly: log file, syslog (daemon.err) and
+#      exit status.
+#
+# It never runs `tailscale up`, `down`, `login` or `logout`, never reads
+# or writes the daemon's state directory and never changes firewall rules
+# itself.  It does nothing while jpkg is running or another run holds its
+# lock.
+#
+# Usage: jonerix-tailscale-update [-n] [--cron]
+#   -n      only report whether an update is available; change nothing
+#   --cron  the daily run: does nothing when TSU_ENABLE=no, writes only to
+#           the log file and syslog, and moves into its own session so
+#           that a restart of the cron dispatcher cannot stop it half-way
+#   -V      print the version and exit;  -h  print a short help and exit
+#
+# Exit status:
+#   0  nothing to do (up to date, not installed, tailscaled not running,
+#      disabled), or updated and the daemon verified healthy
+#   1  failed: nothing was changed, or every change was undone and the
+#      daemon verified healthy on the previous version
+#   2  usage or configuration error
+#   3  busy (another run, jpkg, a daemon that is still starting): nothing
+#      was changed; the next run tries again
+#   4  after a failed update the previous version could not be verified
+#      healthy: tailscaled needs an operator
+#
+# Configuration: /etc/jonerix-tailscale-update.conf, optional, shell
+# syntax, owned by root and not writable by group or other.  The package
+# does not ship it, so settings there survive upgrades.  Values given in
+# the environment are used when the file does not set them.
+#   TSU_ENABLE=yes                  no: the daily run does nothing
+#   TSU_BINDIR=/bin                 where tailscale and tailscaled are
+#   TSU_SOCKET=/run/tailscale/tailscaled.sock
+#   TSU_RESTART="rc-service --nodeps tailscaled restart"
+#   TSU_BACKUP=/var/backups/jonerix-tailscale-update   the kept pair
+#   TSU_CACHE=/var/cache/jonerix-tailscale-update      updater downloads
+#   TSU_LOG=/var/log/jonerix-tailscale-update.log
+#   TSU_UPDATE_TIMEOUT=900          seconds allowed for the updater
+#   TSU_RESTART_TIMEOUT=120         seconds allowed for the restart
+#   TSU_HEALTH_TIMEOUT=120          seconds for the daemon to be healthy
+#   TSU_RESERVE_KB=10240            KiB to leave free on each filesystem
+# Seams for tests, each a command and its arguments split at blanks (no
+# shell syntax): TSU_UPSTREAM prints the newest version; TSU_UPDATER
+# replaces the binaries; TSU_HEALTH prints "STATE NODEKEY VERSION" for the
+# running daemon and fails when it does not answer; TSU_LOGGER stands in
+# for logger(1).  Paths: TSU_CONF, TSU_LOCK, TSU_JPKG_LOCK, TSU_PROC.
+#
+# SPDX-License-Identifier: MIT
+# Part of jonerix.
+
+TSU_SELF_VERSION=1.0.0
+
+PATH=/bin:/usr/bin:/sbin:/usr/sbin
+export PATH
+umask 022
+
+usage() {
+    print 'usage: jonerix-tailscale-update [-n] [--cron] | -V | -h'
+    print '  -n      report whether a Tailscale update is available; change nothing'
+    print '  --cron  daily run: nothing when TSU_ENABLE=no; log file and syslog only'
+    print 'Updates the hand-installed tailscale and tailscaled with the upstream'
+    print '`tailscale update --yes`, restarts only tailscaled (rc-service --nodeps),'
+    print 'checks that it comes back in the state it had, and puts the previous'
+    print 'binaries back when anything fails.  Settings: /etc/jonerix-tailscale-update.conf'
+    print 'Log: /var/log/jonerix-tailscale-update.log (TSU_LOG).  Exit: 0 done or nothing'
+    print 'to do, 1 failed (undone), 2 usage, 3 busy, 4 rollback failed.'
+}
+
+cron=0
+check=0
+for arg in "$@"; do
+    case $arg in
+        --cron) cron=1 ;;
+        -n|--check) check=1 ;;
+        -V|--version) print "jonerix-tailscale-update $TSU_SELF_VERSION"; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+bad() {
+    print -ru2 -- "jonerix-tailscale-update: $*"
+    exit 2
+}
+
+# True when octal MODE (stat %a) lets group or other write.
+others_write() {
+    _o=${1#"${1%?}"}
+    _g=${1%?}
+    _g=${_g#"${_g%?}"}
+    case "$_g$_o" in
+        *[2367]*) return 0 ;;
+    esac
+    return 1
+}
+
+# The configuration is sourced as root: it must be as safe as this file.
+conf=${TSU_CONF:-/etc/jonerix-tailscale-update.conf}
+if [ -e "$conf" ] || [ -L "$conf" ]; then
+    [ -f "$conf" ] && [ ! -L "$conf" ] || bad "$conf is not a regular file; not reading it"
+    set -- $(stat -c '%u %a' "$conf" 2>/dev/null)
+    if { [ "${1:-x}" != 0 ] && [ "${1:-x}" != "$(id -u)" ]; } || others_write "${2:-777}"; then
+        bad "$conf must be owned by root and not writable by group or other; not reading it"
+    fi
+    mksh -n "$conf" 2>/dev/null || bad "$conf has a syntax error"
+    . "$conf"
+fi
+
+enable=${TSU_ENABLE:-yes}
+bindir=${TSU_BINDIR:-/bin}
+sock=${TSU_SOCKET:-/run/tailscale/tailscaled.sock}
+restart_cmd=${TSU_RESTART:-rc-service --nodeps tailscaled restart}
+backup=${TSU_BACKUP:-/var/backups/jonerix-tailscale-update}
+cache=${TSU_CACHE:-/var/cache/jonerix-tailscale-update}
+log=${TSU_LOG:-/var/log/jonerix-tailscale-update.log}
+lock=${TSU_LOCK:-/run/jonerix-tailscale-update.lock}
+jpkg_lock=${TSU_JPKG_LOCK:-/var/db/jpkg/lock}
+proc=${TSU_PROC:-/proc}
+update_timeout=${TSU_UPDATE_TIMEOUT:-900}
+restart_timeout=${TSU_RESTART_TIMEOUT:-120}
+health_timeout=${TSU_HEALTH_TIMEOUT:-120}
+reserve_kb=${TSU_RESERVE_KB:-10240}
+upstream_cmd=${TSU_UPSTREAM:-}
+updater_cmd=${TSU_UPDATER:-}
+health_cmd=${TSU_HEALTH:-}
+logger_cmd=${TSU_LOGGER:-logger}
+
+case $enable in
+    yes|no) ;;
+    *) bad "TSU_ENABLE must be yes or no: $enable" ;;
+esac
+num() {
+    case $2 in
+        ''|*[!0-9]*|??????????*) bad "$1 must be a whole number below 10^9: $2" ;;
+    esac
+}
+num TSU_UPDATE_TIMEOUT "$update_timeout"
+num TSU_RESTART_TIMEOUT "$restart_timeout"
+num TSU_HEALTH_TIMEOUT "$health_timeout"
+num TSU_RESERVE_KB "$reserve_kb"
+for _t in "$update_timeout" "$restart_timeout" "$health_timeout"; do
+    [ "$_t" -ge 1 ] || bad "timeouts must be at least 1 second"
+done
+# Paths end up unquoted in no command, but are kept to plain characters
+# so that a log line or a message is never ambiguous.
+path() {
+    case $2 in
+        /*) ;;
+        *) bad "$1 must be an absolute path: $2" ;;
+    esac
+    case $2 in
+        *[!A-Za-z0-9/._+-]*) bad "$1 may only contain letters, digits and / . _ + -: $2" ;;
+    esac
+    case /$2/ in
+        */../*|*/./*) bad "$1 must not contain . or .. components: $2" ;;
+    esac
+}
+path TSU_BINDIR "$bindir"
+path TSU_SOCKET "$sock"
+path TSU_BACKUP "$backup"
+path TSU_CACHE "$cache"
+path TSU_LOG "$log"
+path TSU_LOCK "$lock"
+bindir=${bindir%/}
+backup=${backup%/}
+cache=${cache%/}
+# Directories this script replaces or empties: never / or a top-level one.
+for _d in "$backup" "$cache" "$lock"; do
+    case $_d in
+        /*/*) ;;
+        *) bad "TSU_BACKUP, TSU_CACHE and TSU_LOCK must be at least two levels below /: $_d" ;;
+    esac
+done
+[ -n "$bindir" ] || bad "TSU_BINDIR must not be /"
+
+ts=$bindir/tailscale
+tsd=$bindir/tailscaled
+log_failed=0
+# A minimal root may have no /var/log yet.
+[ -d "${log%/*}" ] || mkdir -p "${log%/*}" 2> /dev/null
+
+now() {
+    date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+syslog() { # PRIORITY MESSAGE
+    $logger_cmd -t jonerix-tailscale-update -p "$1" "$2" > /dev/null 2>&1 || :
+}
+
+# LEVEL MESSAGE: to the log file; to the terminal unless --cron (or the
+# log cannot be written); NOTICE, WARNING and ERROR to syslog as well.
+say() {
+    _lvl=$1
+    shift
+    { print -r -- "$(now) [$$] $_lvl: $*" >> "$log"; } 2> /dev/null || log_failed=1
+    if [ "$cron" = 0 ] || [ "$log_failed" = 1 ]; then
+        case $_lvl in
+            ERROR|WARNING) print -ru2 -- "jonerix-tailscale-update: $*" ;;
+            *) print -r -- "jonerix-tailscale-update: $*" ;;
+        esac
+    fi
+    case $_lvl in
+        ERROR) syslog daemon.err "$*" ;;
+        WARNING) syslog daemon.warning "$*" ;;
+        NOTICE) syslog daemon.notice "$*" ;;
+    esac
+}
+
+# NAME FILE: copy a command's output into the log, each line marked.
+say_output() {
+    [ -s "$2" ] || return 0
+    { sed "s/^/    $1| /" "$2" >> "$log"; } 2> /dev/null
+    if [ "$cron" = 0 ] || [ "$log_failed" = 1 ]; then
+        sed "s/^/    $1| /" "$2"
+    fi
+}
+
+is_session_leader() {
+    read -r _st 2> /dev/null < /proc/$$/stat || return 1
+    set -- ${_st##*") "}
+    [ "${4:-}" = "$$" ]
+}
+
+if [ "$cron" = 1 ]; then
+    if [ "$enable" = no ]; then
+        say INFO "disabled (TSU_ENABLE=no); nothing done"
+        exit 0
+    fi
+    # snooze-crond stops its whole process group when it is stopped or
+    # when /etc/cron.d changes (TERM, then KILL after 3 s).  In the middle
+    # of an update that would leave the host half-way, so leave the group.
+    if [ -z "${TSU_IN_SETSID:-}" ] && ! is_session_leader &&
+        command -v setsid > /dev/null 2>&1; then
+        TSU_IN_SETSID=1
+        export TSU_IN_SETSID
+        if [ "$check" = 1 ]; then
+            exec setsid -w mksh "$0" --cron -n
+        fi
+        exec setsid -w mksh "$0" --cron
+    fi
+fi
+
+# --- the installed pair ------------------------------------------------------
+
+for _b in "$ts" "$tsd"; do
+    if [ -L "$_b" ]; then
+        say ERROR "$_b is a symbolic link; only regular files are updated (point TSU_BINDIR at the directory that holds them)"
+        exit 2
+    fi
+done
+if [ ! -e "$ts" ] || [ ! -e "$tsd" ]; then
+    say INFO "tailscale and tailscaled are not both installed in $bindir; nothing to do"
+    exit 0
+fi
+for _b in "$ts" "$tsd"; do
+    [ -f "$_b" ] && [ -x "$_b" ] || { say ERROR "$_b is not an executable regular file"; exit 2; }
+done
+
+# FILE ARGS...: the version a binary prints on its first line.
+bin_version() {
+    _o=$(timeout -k 5 30 "$@" 2> /dev/null < /dev/null) || return 1
+    _o=${_o%%$'\n'*}
+    case $_o in
+        ''|*[!0-9.]*|.*|*.) return 1 ;;
+    esac
+    print -r -- "$_o"
+}
+
+# A B: true when version A is newer than version B (dotted numbers).
+newer() {
+    _a=$1.
+    _b=$2.
+    while [ -n "$_a$_b" ]; do
+        _x=${_a%%.*}
+        _a=${_a#*.}
+        _y=${_b%%.*}
+        _b=${_b#*.}
+        [ "${_x:-0}" -gt "${_y:-0}" ] && return 0
+        [ "${_x:-0}" -lt "${_y:-0}" ] && return 1
+    done
+    return 1
+}
+
+work=
+have_lock=0
+updater_ran=0
+leftover=
+# Partial files the updater may leave (see the update step below).
+drop_leftovers() {
+    for _f in $leftover; do
+        rm -f "$_f"
+    done
+}
+cleanup() {
+    [ -n "$work" ] && rm -rf "$work"
+    if [ "$updater_ran" = 1 ]; then
+        rm -rf "$cache/tailscale-update"
+        drop_leftovers
+    fi
+    [ "$have_lock" = 1 ] && rm -rf "$lock"
+}
+# mksh ends with the EXIT trap's status when `exit` runs inside a signal
+# trap, so a signal handler cleans up itself and then exits.
+leave() {
+    trap - EXIT
+    cleanup
+    exit "$1"
+}
+trap cleanup EXIT
+trap 'leave 1' INT TERM HUP
+work=$(mktemp -d "${TMPDIR:-/tmp}/jonerix-tailscale-update.XXXXXX") || {
+    say ERROR "cannot create a temporary directory"
+    exit 1
+}
+
+cur=$(bin_version "$ts" version)
+cur_d=$(bin_version "$tsd" --version)
+if [ -z "$cur" ] || [ -z "$cur_d" ]; then
+    say ERROR "cannot read the version of $ts or $tsd"
+    exit 1
+fi
+if [ "$cur" != "$cur_d" ]; then
+    say ERROR "$ts is $cur but $tsd is $cur_d; finish or undo the last update by hand first"
+    exit 1
+fi
+
+# --- is there an update? -----------------------------------------------------
+
+if [ -n "$upstream_cmd" ]; then
+    set -f
+    timeout -k 10 120 $upstream_cmd > "$work/upstream" 2> "$work/upstream.err" < /dev/null
+    _rc=$?
+    set +f
+    up=$(head -n 1 "$work/upstream")
+else
+    HOME=$cache XDG_CACHE_HOME=$cache timeout -k 10 120 "$ts" version --upstream --json \
+        > "$work/upstream" 2> "$work/upstream.err" < /dev/null
+    _rc=$?
+    up=$(sed -n 's/^[[:space:]]*"upstream":[[:space:]]*"\([^"]*\)".*/\1/p' "$work/upstream" | head -n 1)
+fi
+case $up in
+    ''|*[!0-9.]*|.*|*.) up= ;;
+esac
+if [ "$_rc" != 0 ] || [ -z "$up" ]; then
+    say ERROR "cannot learn the newest Tailscale version (exit status $_rc); nothing changed"
+    say_output upstream "$work/upstream.err"
+    exit 1
+fi
+if ! newer "$up" "$cur"; then
+    say INFO "Tailscale $cur is up to date (newest on its track: $up)"
+    exit 0
+fi
+if [ "$check" = 1 ]; then
+    say INFO "update available: Tailscale $cur -> $up"
+    exit 0
+fi
+
+# --- one run at a time, never during jpkg ------------------------------------
+
+[ -w "$bindir" ] || { say ERROR "cannot write to $bindir (run as root)"; exit 2; }
+
+take_lock() {
+    _try=0
+    while ! mkdir "$lock" 2> /dev/null; do
+        _opid=$(cat "$lock/pid" 2> /dev/null)
+        case $_opid in
+            ''|*[!0-9]*) _opid= ;;
+        esac
+        if [ -z "$_opid" ] && [ "$_try" = 0 ]; then
+            # The holder may be between its mkdir and writing its pid.
+            sleep 1
+            _try=1
+            continue
+        fi
+        # A live process that is this script (not a reused pid) holds it.
+        if [ -n "$_opid" ] && kill -0 "$_opid" 2> /dev/null &&
+            tr '\000' ' ' 2> /dev/null < "/proc/$_opid/cmdline" | grep -q jonerix-tailscale-update; then
+            say INFO "another run (pid $_opid) holds $lock; nothing done"
+            exit 3
+        fi
+        if [ "$_try" = 2 ]; then
+            say ERROR "cannot take the lock $lock"
+            exit 3
+        fi
+        say WARNING "removing the stale lock $lock (pid ${_opid:-unknown} is not running this script)"
+        rm -rf "$lock"
+        _try=2
+    done
+    have_lock=1
+    print $$ > "$lock/pid"
+}
+take_lock
+
+jpkg_busy() {
+    _jp=$(cat "$jpkg_lock" 2> /dev/null)
+    _jp=${_jp%%[!0-9]*}
+    if [ -n "$_jp" ] && kill -0 "$_jp" 2> /dev/null; then
+        busy_why="jpkg (pid $_jp) holds $jpkg_lock"
+        return 0
+    fi
+    for _d in "$proc"/[0-9]*; do
+        read -r _c 2> /dev/null < "$_d/comm" || continue
+        case $_c in
+            jpkg|jpkg-local|jpkg-conform)
+                busy_why="jpkg is running (pid ${_d##*/})"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+if jpkg_busy; then
+    say INFO "$busy_why; not updating Tailscale now"
+    exit 3
+fi
+
+# --- the daemon before the update --------------------------------------------
+
+# [SECONDS]: sets p_state, p_key and p_ver from the running daemon; false
+# when it does not answer within SECONDS (default 30).
+probe() {
+    p_state=
+    p_key=
+    p_ver=
+    _pt=${1:-30}
+    if [ -n "$health_cmd" ]; then
+        set -f
+        timeout -k 5 "$_pt" $health_cmd > "$work/probe" 2> /dev/null < /dev/null
+        _rc=$?
+        set +f
+        [ "$_rc" = 0 ] || return 1
+        read -r p_state p_key p_ver _rest < "$work/probe"
+    else
+        timeout -k 5 "$_pt" "$ts" --socket="$sock" status --json --peers=false \
+            > "$work/probe" 2> /dev/null < /dev/null || return 1
+        p_state=$(sed -n 's/^[[:space:]]*"BackendState":[[:space:]]*"\([^"]*\)".*/\1/p' "$work/probe" | head -n 1)
+        p_ver=$(sed -n 's/^[[:space:]]*"Version":[[:space:]]*"\([^"]*\)".*/\1/p' "$work/probe" | head -n 1)
+        p_key=$(sed -n '/^[[:space:]]*"Self":[[:space:]]*{/,$ s/^[[:space:]]*"PublicKey":[[:space:]]*"\([^"]*\)".*/\1/p' "$work/probe" | head -n 1)
+    fi
+    p_ver=${p_ver%%-*}
+    [ -n "$p_state" ]
+}
+
+describe() {
+    if [ "$pre_state" = Running ]; then
+        print -r -- "$p_state, version ${p_ver:-unknown}, node key ${p_key:-none}"
+    else
+        print -r -- "$p_state, version ${p_ver:-unknown}"
+    fi
+}
+
+if ! probe; then
+    say INFO "tailscaled does not answer on $sock; not updating while it is not running"
+    exit 0
+fi
+pre_state=$p_state
+pre_key=$p_key
+case $pre_state in
+    Running|Stopped|NeedsLogin|NeedsMachineAuth) ;;
+    *)
+        say INFO "tailscaled is in state $pre_state; not updating until it settles"
+        exit 3
+        ;;
+esac
+if [ "$pre_state" = Running ] && [ -z "$pre_key" ]; then
+    say ERROR "tailscaled is Running but reports no node key; not updating"
+    exit 1
+fi
+if [ "$p_ver" != "$cur" ]; then
+    say ERROR "the running tailscaled is ${p_ver:-unknown} but $tsd is $cur; restart it (rc-service --nodeps tailscaled restart) or set TSU_BINDIR; not updating"
+    exit 1
+fi
+
+# True when the last probe shows version $1 in the state recorded before.
+healthy_as() {
+    [ "$p_ver" = "$1" ] && [ "$p_state" = "$pre_state" ] &&
+        { [ "$pre_state" != Running ] || [ "$p_key" = "$pre_key" ]; }
+}
+
+# VERSION: poll until the daemon is healthy as VERSION or the time is up;
+# no probe runs past the end.
+wait_healthy() {
+    _end=$(( $(date +%s) + health_timeout ))
+    while :; do
+        _left=$(( _end - $(date +%s) ))
+        [ "$_left" -ge 1 ] || _left=1
+        [ "$_left" -le 30 ] || _left=30
+        if probe "$_left"; then
+            healthy_as "$1" && return 0
+            last_probe=$(describe)
+        else
+            last_probe="not answering on $sock"
+        fi
+        [ "$(date +%s)" -lt "$_end" ] || return 1
+        sleep 1
+    done
+}
+
+# --- room for the copy, the download and the new pair ------------------------
+
+# DIR: sets f_dev and f_avail (KiB available to unprivileged users).
+fs_info() {
+    f_dev=$(stat -c %d "$1" 2> /dev/null)
+    set -- $(stat -f -c '%a %S' "$1" 2> /dev/null)
+    _blocks=${1:-}
+    _bs=${2:-}
+    case $f_dev$_blocks$_bs in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_bs" -ge 1 ] || return 1
+    [ "${#_blocks}" -le 9 ] || _blocks=999999999
+    if [ "$_bs" -ge 1024 ]; then
+        _kpb=$(( _bs / 1024 ))
+        _max=$(( 2000000000 / _kpb ))
+        [ "$_blocks" -le "$_max" ] || _blocks=$_max
+        f_avail=$(( _blocks * _kpb ))
+    else
+        f_avail=$(( _blocks / (1024 / _bs) ))
+    fi
+}
+
+size_kb() {
+    _s=$(wc -c < "$1")
+    print $(( (_s + 1023) / 1024 ))
+}
+
+bparent=${backup%/*}
+if ! mkdir -p "$bparent" "$cache" 2> "$work/mkdir.err"; then
+    say ERROR "cannot create $bparent or $cache; nothing changed"
+    say_output mkdir "$work/mkdir.err"
+    exit 1
+fi
+chmod 700 "$cache" 2> /dev/null
+
+pair_kb=$(( $(size_kb "$ts") + $(size_kb "$tsd") ))
+# bindir: the new pair (allowing for growth) while the running daemon
+#   keeps the old tailscaled allocated, then room to copy the old pair
+#   back if the update fails; the backup: one pair; the cache: the
+#   tarball, about half a pair.
+n1=$(( pair_kb * 5 / 2 ))
+n2=$pair_kb
+n3=$pair_kb
+if ! fs_info "$bindir"; then
+    say ERROR "cannot read the free space of $bindir; nothing changed"
+    exit 1
+fi
+d1=$f_dev a1=$f_avail
+fs_info "$bparent" || { say ERROR "cannot read the free space of $bparent; nothing changed"; exit 1; }
+d2=$f_dev a2=$f_avail
+fs_info "$cache" || { say ERROR "cannot read the free space of $cache; nothing changed"; exit 1; }
+d3=$f_dev a3=$f_avail
+t1=$n1 t2=$n2 t3=$n3
+[ "$d2" = "$d1" ] && t1=$(( t1 + n2 ))
+[ "$d3" = "$d1" ] && t1=$(( t1 + n3 ))
+[ "$d1" = "$d2" ] && t2=$(( t2 + n1 ))
+[ "$d3" = "$d2" ] && t2=$(( t2 + n3 ))
+[ "$d1" = "$d3" ] && t3=$(( t3 + n1 ))
+[ "$d2" = "$d3" ] && t3=$(( t3 + n2 ))
+short=
+[ "$a1" -ge $(( t1 + reserve_kb )) ] || short="$short $bindir (needs $(( t1 + reserve_kb )) KiB, has $a1)"
+[ "$a2" -ge $(( t2 + reserve_kb )) ] || short="$short $bparent (needs $(( t2 + reserve_kb )) KiB, has $a2)"
+[ "$a3" -ge $(( t3 + reserve_kb )) ] || short="$short $cache (needs $(( t3 + reserve_kb )) KiB, has $a3)"
+if [ -n "$short" ]; then
+    say ERROR "not enough free space to update Tailscale $cur -> $up:$short; nothing changed"
+    exit 1
+fi
+
+# --- keep the current pair ---------------------------------------------------
+
+make_backup() {
+    rm -rf "$backup.new" "$backup.old"
+    mkdir "$backup.new" || return 1
+    for _b in tailscale tailscaled; do
+        cp -p "$bindir/$_b" "$backup.new/$_b" || return 1
+        cmp -s "$bindir/$_b" "$backup.new/$_b" || return 1
+    done
+    print -r -- "$cur" > "$backup.new/VERSION" || return 1
+    if [ -d "$backup" ]; then
+        mv "$backup" "$backup.old" || return 1
+    fi
+    if ! mv "$backup.new" "$backup"; then
+        [ -d "$backup.old" ] && mv "$backup.old" "$backup"
+        return 1
+    fi
+    rm -rf "$backup.old"
+}
+# No signal between moving the old copy aside and the new one into place.
+trap '' INT TERM HUP
+if ! make_backup 2> "$work/backup.err"; then
+    say ERROR "cannot keep a copy of Tailscale $cur in $backup; nothing changed"
+    say_output backup "$work/backup.err"
+    rm -rf "$backup.new"
+    exit 1
+fi
+say INFO "kept Tailscale $cur in $backup"
+
+# --- update, restart, verify; undo on failure --------------------------------
+
+# Put the kept pair back, each file renamed into place and compared.
+restore() {
+    _rc=0
+    for _b in tailscale tailscaled; do
+        cmp -s "$backup/$_b" "$bindir/$_b" 2> /dev/null && continue
+        rm -f "$bindir/.$_b.tsu-restore"
+        if cp -p "$backup/$_b" "$bindir/.$_b.tsu-restore" &&
+            mv -f "$bindir/.$_b.tsu-restore" "$bindir/$_b" &&
+            cmp -s "$backup/$_b" "$bindir/$_b"; then
+            :
+        else
+            rm -f "$bindir/.$_b.tsu-restore"
+            _rc=1
+        fi
+    done
+    return $_rc
+}
+
+do_restart() {
+    say INFO "restarting tailscaled: $restart_cmd"
+    set -f
+    timeout -k 10 "$restart_timeout" $restart_cmd > "$work/restart" 2>&1 < /dev/null
+    _rc=$?
+    set +f
+    say_output restart "$work/restart"
+    [ "$_rc" = 0 ] || say WARNING "the restart command exited with status $_rc"
+}
+
+# WHY: undo the update.  Returns 1 when Tailscale $cur is healthy again
+# as before, 4 when that could not be verified.
+rollback() {
+    phase=rollback
+    trap '' INT TERM HUP
+    if ! restore 2> "$work/restore.err"; then
+        say_output restore "$work/restore.err"
+        say ERROR "update to Tailscale $up failed ($1) and the kept binaries could not be put back from $backup into $bindir; tailscaled needs an operator"
+        return 4
+    fi
+    say INFO "put Tailscale $cur back from $backup (compared byte for byte)"
+    if probe 10 && healthy_as "$cur"; then
+        say ERROR "update to Tailscale $up failed ($1); Tailscale $cur restored, tailscaled was not restarted and is healthy ($(describe))"
+        return 1
+    fi
+    do_restart
+    if wait_healthy "$cur"; then
+        say ERROR "update to Tailscale $up failed ($1); rolled back to Tailscale $cur, tailscaled healthy again ($(describe))"
+        return 1
+    fi
+    say ERROR "update to Tailscale $up failed ($1) and after the rollback to $cur tailscaled is not healthy within ${health_timeout}s ($last_probe); tailscaled needs an operator"
+    return 4
+}
+
+phase=check
+on_signal() {
+    trap '' INT TERM HUP
+    case $phase in
+        update|verify)
+            rollback "interrupted by a signal"
+            leave $?
+            ;;
+    esac
+    say INFO "interrupted"
+    leave 1
+}
+trap on_signal INT TERM HUP
+
+phase=update
+say INFO "updating Tailscale $cur -> $up (tailscaled $(describe))"
+# The upstream updater downloads into $cache/tailscale-update/ and writes
+# each binary as NAME.new beside it before renaming it into place.  Such
+# a file that was not there before is removed afterwards.
+for _b in tailscale tailscaled; do
+    [ -e "$bindir/$_b.new" ] || [ -L "$bindir/$_b.new" ] || leftover="$leftover $bindir/$_b.new"
+done
+updater_ran=1
+rm -rf "$cache/tailscale-update"
+if [ -n "$updater_cmd" ]; then
+    set -f
+    HOME=$cache XDG_CACHE_HOME=$cache TMPDIR=$work \
+        timeout -k 10 "$update_timeout" $updater_cmd > "$work/updater" 2>&1 < /dev/null
+    urc=$?
+    set +f
+else
+    HOME=$cache XDG_CACHE_HOME=$cache TMPDIR=$work \
+        timeout -k 10 "$update_timeout" "$ts" --socket="$sock" update --yes \
+        > "$work/updater" 2>&1 < /dev/null
+    urc=$?
+fi
+say_output updater "$work/updater"
+drop_leftovers
+
+new=$(bin_version "$ts" version)
+new_d=$(bin_version "$tsd" --version)
+why=
+if [ "$urc" != 0 ]; then
+    why="the updater exited with status $urc"
+elif [ -z "$new" ] || [ -z "$new_d" ]; then
+    why="the new binaries do not run"
+elif [ "$new" != "$new_d" ]; then
+    why="the updater left tailscale $new and tailscaled $new_d"
+elif ! newer "$new" "$cur"; then
+    why="the updater left version $new"
+fi
+if [ -n "$why" ]; then
+    if cmp -s "$backup/tailscale" "$ts" && cmp -s "$backup/tailscaled" "$tsd" &&
+        probe && healthy_as "$cur"; then
+        say ERROR "update to Tailscale $up failed ($why); the binaries were not changed and tailscaled is healthy ($(describe))"
+        exit 1
+    fi
+    rollback "$why"
+    exit $?
+fi
+
+phase=verify
+do_restart
+if wait_healthy "$new"; then
+    say NOTICE "updated Tailscale $cur -> $new; tailscaled healthy ($(describe)); previous binaries kept in $backup"
+    exit 0
+fi
+rollback "tailscaled $new was not healthy within ${health_timeout}s: $last_probe"
+exit $?

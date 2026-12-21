@@ -1,49 +1,63 @@
 [package]
 name = "runc"
-version = "1.4.1-r3"
+version = "1.5.4"
 license = "Apache-2.0"
-description = "OCI container runtime"
+description = "OCI container runtime, static, without seccomp support: a container whose spec has a seccomp profile does not start (docker and nerdctl add one unless run with --security-opt seccomp=unconfined)"
 
 [source]
-url = "https://github.com/opencontainers/runc/archive/refs/tags/v1.4.1.tar.gz"
-sha256 = "a09f5e2f5b3b5e488bd3ee45c0be8f1e9078692174411dc5193f56a7e0de8078"
+# Upstream's signed release tarball (listed in runc.sha256sum); it carries
+# vendor/.
+url = "https://github.com/opencontainers/runc/releases/download/v1.5.4/runc-1.5.4.tar.xz"
+sha256 = "0cadfeafbef5049d134503923667754ff06493489dc8ee00a054262315130fa2"
 
 [build]
 system = "custom"
 build = """set -e
-# Build statically without GNU make — replaces 'make static'
+export GOTOOLCHAIN=local
+export GOPROXY=off
+
+# The Go standard library is linked in: refuse a toolchain older than the
+# one 1.2.5 rebuilds every Go package with.
+gover=$(go env GOVERSION)
+case "$gover" in
+    go1.27.[5-9]*|go1.27.[1-9][0-9]*|go1.2[89]*|go1.[3-9][0-9]*|go[2-9]*) ;;
+    *) echo "runc: needs go >= 1.27.5, found $gover" >&2; exit 1 ;;
+esac
+
+# Static build without GNU make (replaces 'make static').  Upstream's
+# default tags are "seccomp urfave_cli_no_docs libpathrs":
+#   seccomp    left out: it needs libseccomp, which is LGPL-2.1.  A
+#              container whose spec has a seccomp profile (any
+#              defaultAction) fails at init with "seccomp: config provided
+#              but seccomp not supported"; an empty "seccomp": {} is
+#              ignored.  'runc features' has no linux.seccomp entry.
+#   libpathrs  left out: it needs the libpathrs C library.  The pure-Go
+#              path code in vendor/github.com/cyphar/filepath-securejoin
+#              is used instead.
+# gitCommit is what upstream's 'git describe --long' prints for the tag;
+# containerd and docker show it in their version reports.
 CGO_ENABLED=1 go build -mod=vendor -trimpath \
-  -tags "netgo osusergo static_build" \
-  -ldflags "-s -w -extldflags '-static'" \
+  -tags "netgo osusergo static_build urfave_cli_no_docs" \
+  -ldflags "-s -w -X main.gitCommit=v1.5.4-0-g396869f8 -extldflags '-static'" \
   -o runc .
+
+./runc --version
 """
-install = """install -Dm755 runc $DESTDIR/bin/runc
-# Go binaries embed /lib64/ld-linux-x86-64.so.2 in their string table for
-# the dynamic linker reference. Harmless (runc is statically linked here)
-# but jpkg 1.1.0+ refuses to package binaries containing a literal /lib64
-# string. Null-pad /lib64 -> /lib\\0\\0 in the ELF the same way containerd
-# and nerdctl do (see those recipes for the canonical pattern).
-ELF_LIST=$(mktemp)
-find "$DESTDIR" -type f -exec sh -c '
-    head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d " " | grep -q "^7f454c46" && printf "%s\\n" "$1"
-' _ {} ';' > "$ELF_LIST" 2>/dev/null || true
-if [ -s "$ELF_LIST" ]; then
-    python3 - "$ELF_LIST" <<'PYEOF' || true
-import sys
-with open(sys.argv[1]) as f:
-    files = [ln.rstrip("\n") for ln in f if ln.strip()]
-for p in files:
-    with open(p, "rb") as fh: d = fh.read()
-    n = d.count(b"/lib64")
-    if not n: continue
-    d = d.replace(b"/lib64", b"/lib\x00\x00")
-    with open(p, "wb") as fh: fh.write(d)
-    print(f"runc lib64-fix: {p} replaced {n} refs")
-PYEOF
+install = """set -e
+install -Dm755 runc "$DESTDIR/bin/runc"
+# jpkg refuses a package with "/lib64" in it.  The string sits in
+# go-selinux's relabel code, which runc no longer calls since 1.5, so the
+# linker leaves it out; name the file if that changes.
+if grep -l '/lib64' "$DESTDIR/bin/runc"; then
+    echo "runc: /lib64 found in the file listed above" >&2
+    exit 1
 fi
-rm -f "$ELF_LIST"
-llvm-strip --strip-all $DESTDIR/bin/runc 2>/dev/null || true"""
+llvm-strip --strip-all "$DESTDIR/bin/runc" 2>/dev/null || true
+"""
 
 [depends]
 runtime = ["musl"]
-build = ["go"]
+# clang compiles and links the cgo parts (libcontainer/nsenter); musl
+# because /lib/libc.a is linked in, so the build must use the current
+# musl, not the one the builder image was made with.
+build = ["go", "clang", "musl"]

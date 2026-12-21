@@ -1,37 +1,43 @@
 [package]
 name = "ripgrep"
-version = "15.1.0-r1"
+version = "16.0.0"
 license = "MIT"
 description = "Fast line-oriented search tool (grep replacement)"
 
-# r1: drop `--frozen` from the cargo build line.  The recipe edits
-# Cargo.toml to strip the jemallocator dep (jemalloc's 4 K page default
-# blows up on the RPi5's 16 K page kernel), which invalidates the
-# checked-in Cargo.lock.  --frozen refuses to regenerate the lock and
-# errors with:
-#   cannot update the lock file ... because --frozen was passed
-# --offline already prevents network access; with --frozen removed,
-# cargo regenerates the lock from the locally-cached registry. Same
-# pattern other Rust recipes here use after touching Cargo.toml.
+# 16.0.0: with -z/--search-zip, a file name starting with '-' is no longer
+# passed to gzip/xz/zstd/bzip2/lz4 as an option (upstream issue 3222,
+# commit 4065a9e951fd), and control characters in paths are replaced
+# before they reach a terminal (issue 2958). Needs rustc >= 1.96
+# (rust-version in Cargo.toml); cargo refuses older compilers.
+# The vendored source (upstream tag + vendor/ + .cargo/config.toml, the
+# sha256 below) is sources/ripgrep-16.0.0.tar.gz.
+#
+# The build strips tikv-jemallocator, which ripgrep uses on 64-bit musl:
+# jemalloc's 4K page default fails on the RPi5's 16K page kernel. Editing
+# Cargo.toml invalidates the shipped Cargo.lock, so cargo runs with
+# --offline but without --frozen and drops the two jemalloc entries from
+# the lock; every other locked version stays as shipped.
 
 [source]
-url = "https://github.com/BurntSushi/ripgrep/archive/refs/tags/15.1.0.tar.gz"
-sha256 = "20ba4124303d46ba19b32d5212dc064f7c549252492084bdfbb4dbd0a9d82b7f"
+url = "https://github.com/BurntSushi/ripgrep/archive/refs/tags/16.0.0.tar.gz"
+sha256 = "4832f4ff06300c07ede4f076af68d49744023abe163428e1559060e8c2307493"
 
 [build]
 system = "custom"
-build = """# ripgrep hardcodes tikv-jemallocator on 64-bit musl (Cargo.toml + main.rs).
-# jemalloc's default 4K page size fails on 16K page systems (RPi5).
-# Strip both the dependency and the #[global_allocator] use.
+build = """# Drop the tikv-jemallocator dependency (two lines in Cargo.toml) and the
+# three-line #[global_allocator] block in main.rs.
 tmp=Cargo.toml.tmp
 sed '/tikv-jemallocator/{N;d;}' Cargo.toml > "$tmp"
 cat "$tmp" > Cargo.toml
 rm -f "$tmp"
-# Replace the 4-line jemallocator static with a comment (keeps line count stable).
 tmp=crates/core/main.rs.tmp
 sed '/cfg(all(target_env = "musl", target_pointer_width = "64"))/,/static ALLOC: tikv_jemallocator/d; /tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;/d' crates/core/main.rs > "$tmp"
 cat "$tmp" > crates/core/main.rs
 rm -f "$tmp"
+if grep -n 'tikv.jemalloc' Cargo.toml crates/core/main.rs; then
+  echo "FATAL: tikv-jemallocator is still referenced" >&2
+  exit 1
+fi
 RUSTFLAGS="-C strip=symbols -C target-feature=+crt-static" cargo build --release --offline"""
 install = """install -Dm755 target/release/rg $DESTDIR/bin/rg
 ln -sf rg $DESTDIR/bin/ripgrep

@@ -14,5 +14,9 @@
 # passwords. See dropbear(8) for the full list.
 #DROPBEAR_OPTS="-g"
 
+# The service offers only the Ed25519 host key
+# /etc/dropbear/dropbear_ed25519_host_key. Add "-r /etc/dropbear/<file>"
+# to DROPBEAR_OPTS to offer another key as well.
+
 # [address:]port to listen on.
 #DROPBEAR_PORT="22"

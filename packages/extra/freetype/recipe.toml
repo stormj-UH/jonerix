@@ -1,37 +1,48 @@
-# FreeType — TrueType / OpenType / Type1 / WOFF / WOFF2 / SFNT
+# FreeType — TrueType / OpenType / Type1 / CFF / WOFF / SFNT
 # rasteriser.  Required by fontconfig (which queries glyph tables to
-# build its caches), by Tectonic's xetex_layout, and by the Rust
-# `fontdb` crate when fontconfig is enabled (which is typst's path).
+# build its caches), by fcft (foot's glyph renderer), by Tectonic's
+# xetex_layout, and by the Rust `fontdb` crate when fontconfig is
+# enabled (which is typst's path).
 #
 # Upstream dual-licenses as `FTL OR GPL-2.0-only`; we elect FTL — a
 # BSD-style attribution licence on jpkg's whitelist as of this commit.
+#
+# 2.15.0 fixes CVE-2026-23865 (HVAR/VVAR/MVAR item variation store
+# overflow), CVE-2026-95512 (CID subroutine exhaustion) and the
+# unnumbered security fixes of 2.14.2, 2.14.3 and 2.15.0.  patches/
+# carries later upstream fixes that are not in a release yet; each
+# names its commit.
 
 [package]
 name = "freetype"
-version = "2.13.3"
+version = "2.15.0"
 license = "FTL"
-description = "TrueType / OpenType / Type1 / WOFF / WOFF2 / SFNT rasteriser (libfreetype)"
+description = "TrueType / OpenType / Type1 / CFF / WOFF / SFNT font rasteriser (libfreetype); no WOFF2 (built without brotli)"
 
 [source]
-url = "https://downloads.sourceforge.net/freetype/freetype-2.13.3.tar.xz"
-sha256 = "0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289"
+# Release tarball; its detached signature (freetype-2.15.0.tar.xz.sig)
+# verifies with Werner Lemberg's key E306 7470 7856 409F F194
+# 8010 BE6C 3AAC 63AD 8E3F.  Same bytes on Savannah.
+url = "https://downloads.sourceforge.net/freetype/freetype-2.15.0.tar.xz"
+sha256 = "93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5"
 
 [build]
-# FreeType 2.13 ships both an autotools and a meson build.  We use
-# meson for parity with harfbuzz and fontconfig.
+# FreeType ships both an autotools and a meson build.  We use meson
+# for parity with harfbuzz and fontconfig.  --wrap-mode=nodownload:
+# the zlib, libpng and harfbuzz fallbacks must never fetch a
+# subproject; the build dependencies below provide them.
 #
 # Optional codecs:
-#   harfbuzz: skipped at this layer — harfbuzz itself depends on
-#             freetype, so wiring harfbuzz back into freetype would
-#             create a circular build.  Re-enable only if we ever
-#             ship two passes (freetype-bootstrap then freetype-full).
-#   brotli:   skipped — no brotli package in jonerix yet.  WOFF2 still
-#             decompresses via the standard zlib path; brotli is only
-#             needed for `.woff2` font streams (typst and tectonic
-#             both consume `.otf`/`.ttf`).
+#   harfbuzz: disabled — harfbuzz itself depends on freetype, so
+#             wiring harfbuzz back into freetype would create a
+#             circular build.  `disabled` also keeps the dlopen()
+#             variant off.
+#   brotli:   disabled — no brotli package in jonerix, so WOFF2
+#             fonts cannot be opened (WOFF 1.0 works through zlib).
 #   bzip2:    enabled — `.pcf.bz2` bitmap fonts.
-#   zlib:     enabled — gzipped PCF, woff.
+#   zlib:     system — gzipped PCF, WOFF 1.0.
 #   png:      enabled — sbix/CBDT colour-emoji glyph tables.
+#   hvf:      disabled — Apple platforms only.
 system = "custom"
 configure = """
 set -e
@@ -41,11 +52,13 @@ meson setup build \
   --libdir=lib \
   --buildtype=release \
   --default-library=both \
+  --wrap-mode=nodownload \
   -Dharfbuzz=disabled \
   -Dbrotli=disabled \
   -Dbzip2=enabled \
-  -Dzlib=enabled \
+  -Dzlib=system \
   -Dpng=enabled \
+  -Dhvf=disabled \
   -Dtests=disabled
 """
 build = "samu -C build"

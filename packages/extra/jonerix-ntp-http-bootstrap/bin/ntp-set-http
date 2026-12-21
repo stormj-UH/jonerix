@@ -1,159 +1,302 @@
-#!/bin/sh
-# /bin/ntp-set-http — establish a plausible system clock before any
-# TLS-using daemon starts.
+#!/bin/mksh
+# /bin/ntp-set-http — move a clock that is certainly behind forward to a
+# plausible time before any TLS-using daemon starts.
 #
-# Why: jonerix is permissive-only (no GPL coreutils' `date -u -d`,
-# no GNU `date` with extended parsing). On hosts without a battery-
-# backed RTC (Raspberry Pi 5 is the usual culprit), cold boot starts
-# with the system clock at 1970-01-01. Everything that uses TLS —
-# dropbear SSH with host-key generation, tailscale to controlplane,
-# openntpd's constraint checks, package fetches — fails because
-# certs are "not yet valid".
+# Why: a host without a battery-backed RTC (or with a flat battery)
+# starts at 1970-01-01 or wherever its clock last stopped. Everything
+# that checks a TLS certificate (dropbear key fetches, tailscale,
+# openntpd's constraints, package downloads) then fails because the
+# certificates are "not yet valid", and openntpd will not jump the clock
+# by years on its own.
 #
-# openntpd (our usual time sync) can't rescue this: its default
-# max-adjustment threshold refuses to jump the clock by decades
-# even when NTP servers clearly say to. The old `ntpd -s` set-then-
-# exit mode was removed upstream.
+# The floor is the UTC date this package was built, stamped in by the
+# build. A clock before the floor is wrong for certain; a clock at or
+# after it is left alone.
 #
-# Priority order (stop at the first one that sets a plausible clock):
+# In order, stopping at the first step that applies:
 #
-#   1. Hardware RTC — if /dev/rtc0 exists AND hwclock --show returns
-#      a year >= 2020, copy RTC → system via `hwclock --hctosys`.
-#      Skipped when there's no battery (RTC reads back as 1970) or
-#      no RTC hardware at all (Pi 5 default).
+#   0. The clock is at or after the floor: nothing to do (exit 0).
+#   1. RTC: /sys/class/rtc/rtc0/since_epoch (the kernel reads the RTC
+#      as UTC) is at or after the floor: set the clock from it.
+#   2. HTTP Date headers (plain HTTP, TLS cannot work yet): ask the
+#      servers below in turn. A time is used only when two servers of
+#      different operators agree within 60 seconds and neither is
+#      before the floor. A single answer is never trusted.
+#   3. Fallback: set the clock to the floor (00:00:00 UTC on the build
+#      date), which keeps certificates valid then usable.
 #
-#   2. HTTP Date header — plain HTTP (not HTTPS; we explicitly can't
-#      do TLS yet) against well-known IPs first (Cloudflare/Google/
-#      Quad9 public anycast), falling back to hostnames. IPs first
-#      matters because DNS is frequently the second thing broken on
-#      a misconfigured network (captive portals, unbound waiting on
-#      DNSSEC-which-needs-a-clock, resolv.conf still loopback, etc).
+# The clock only ever moves forward: steps 1-3 run only when it is
+# before the floor, every new time is at or after the floor, and the
+# clock is read again just before it is set. It is set with
+# `date -u -s @SECONDS`. Arithmetic stays in days and seconds of the
+# day, so mksh's 32-bit integers are enough after 2038 too.
 #
-#   3. Deterministic fallback — 2026-04-01 00:00:00 UTC. This is
-#      deliberately recent enough that TLS cert chains from 2024+
-#      haven't expired yet, and far enough in the past that any
-#      current NTP response will be a forward adjustment (the
-#      direction openntpd is willing to make). Better than leaving
-#      the clock at 1970 — lets the rest of boot proceed instead of
-#      deadlocking on TLS.
+# HTTP Date headers are not authenticated: two liars that cooperate
+# (a captive portal answering for every address) can still set a wrong
+# time after the floor. Nothing here undoes that (the clock is never
+# moved back), and ntpd is not relied on to: openntpd will not jump the
+# clock by years (see above). After a first boot on an untrusted
+# network, check the clock.
 #
 # Usage:
-#   /bin/ntp-set-http
+#   ntp-set-http                     built-in server list
+#   ntp-set-http OPERATOR=URL ...    these servers instead
+#   ntp-set-http --floor             print the floor and exit
 #
-# Exit codes:
-#   0 — clock was set (RTC, HTTP, or fallback all count)
-#   1 — could not set the clock even to the fallback (date(1) missing?)
+# Exit: 0 the clock was already at or after the floor, or was set;
+#       1 the clock could not be set; 2 usage error.
 #
-# Part of jonerix-boot-helpers; called by /etc/init.d/ntp-bootstrap
-# before ntpd and tailscaled start at boot.
+# Part of jonerix-ntp-http-bootstrap; /etc/init.d/ntp-bootstrap runs it
+# before ntpd and tailscaled. 0BSD License.
 
-# Deterministic fallback: 2026-04-01 00:00:00 UTC.
-# Epoch seconds precomputed so we don't depend on coreutils' parser.
-FALLBACK_UNIX=1775001600
-FALLBACK_HUMAN='2026-04-01 00:00:00 UTC'
+set -f
+FLOOR=@BUILD_FLOOR@
+# Test hook: where the RTC's seconds since the epoch are read.
+RTC=${NTP_SET_HTTP_RTC:-/sys/class/rtc/rtc0/since_epoch}
+CR=$'\r'
 
-m2n() {
-    case $1 in
-        Jan) echo 01;; Feb) echo 02;; Mar) echo 03;; Apr) echo 04;;
-        May) echo 05;; Jun) echo 06;; Jul) echo 07;; Aug) echo 08;;
-        Sep) echo 09;; Oct) echo 10;; Nov) echo 11;; Dec) echo 12;;
+say()  { print -r -- "ntp-set-http: $*"; }
+warn() { print -ru2 -- "ntp-set-http: $*"; }
+
+# Plain-HTTP servers; operators interleaved so that two different ones
+# answer early. Addresses first: DNS is often not working yet at this
+# point (unbound validating DNSSEC needs a clock).
+SERVERS="cloudflare=http://1.1.1.1/ google=http://8.8.8.8/ quad9=http://9.9.9.9/
+cloudflare=http://1.0.0.1/ google=http://8.8.4.4/ google=http://google.com/
+cloudflare=http://cloudflare.com/ yahoo=http://www.yahoo.com/"
+
+case ${1-} in
+    --floor)
+        print -r -- "$FLOOR"
+        exit 0 ;;
+    -h|--help)
+        print "usage: ntp-set-http [OPERATOR=URL ...] | --floor"
+        print "Moves a clock that is before $FLOOR (the build date) forward:"
+        print "from the RTC, else from two agreeing HTTP Date headers of"
+        print "different operators, else to $FLOOR 00:00:00 UTC."
+        exit 0 ;;
+    -*)
+        warn "unknown option $1"
+        exit 2 ;;
+esac
+if [ $# -gt 0 ]; then
+    SERVERS=
+    for a in "$@"; do
+        case $a in
+            [A-Za-z0-9]*=http://?*) SERVERS="$SERVERS $a" ;;
+            *) warn "not OPERATOR=http://...: $a"; exit 2 ;;
+        esac
+    done
+fi
+
+# days_from_civil Y M D: days since 1970-01-01 (proleptic Gregorian)
+days_from_civil() {
+    typeset y=$((10#$1)) m=$((10#$2)) d=$((10#$3)) era yoe doy doe
+    [ "$m" -le 2 ] && y=$((y - 1))
+    era=$(( (y >= 0 ? y : y - 399) / 400 ))
+    yoe=$(( y - era * 400 ))
+    doy=$(( (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1 ))
+    doe=$(( yoe * 365 + yoe / 4 - yoe / 100 + doy ))
+    print -r -- $(( era * 146097 + doe - 719468 ))
+}
+
+# days_in_month Y M
+days_in_month() {
+    typeset y=$((10#$1)) m=$((10#$2))
+    case $m in
+        4|6|9|11) print 30 ;;
+        2) if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then
+               print 29
+           else
+               print 28
+           fi ;;
+        *) print 31 ;;
     esac
 }
 
-apply_fallback() {
-    if date -u -s "@${FALLBACK_UNIX}" >/dev/null 2>&1; then
-        echo "ntp-set-http: fallback clock set to ${FALLBACK_HUMAN} ($(date))" >&2
-        return 0
-    fi
-    # Older toybox variants parse `@secs` differently; retry with a
-    # literal MMDDhhmmYYYY.ss string for 2026-04-01 00:00:00 UTC.
-    if date -u -s '040100002026.00' >/dev/null 2>&1; then
-        echo "ntp-set-http: fallback clock set to ${FALLBACK_HUMAN} ($(date))" >&2
-        return 0
-    fi
-    echo "ntp-set-http: ERROR: unable to set clock to fallback via date(1)" >&2
-    return 1
+# epoch_of DAY SOD: the decimal seconds since the epoch, built without a
+# product that could pass 2^31.
+epoch_of() {
+    typeset hi=$(( $1 * 864 + $2 / 100 )) lo=$(( $2 % 100 ))
+    [ "$lo" -lt 10 ] && lo=0$lo
+    if [ "$hi" -eq 0 ]; then print -r -- $((10#$lo)); else print -r -- "$hi$lo"; fi
 }
 
-# ─── (1) RTC — battery-backed only ────────────────────────────────────
-#
-# Detection:
-#   - /dev/rtc0 or /dev/rtc must exist as a character device
-#   - hwclock(1) must be present (toybox / util-linux)
-#   - `hwclock --show` must succeed AND return a year >= 2020
-#
-# A missing battery reports the RTC's epoch (usually 1970 or 2000),
-# which we reject as "no good time here". Year >= 2020 is our "is
-# this obviously junk" floor; not strict calendar validation.
-try_rtc() {
-    # Some kernels expose /dev/rtc as a symlink to rtc0; accept either.
-    [ -c /dev/rtc0 ] || [ -c /dev/rtc ] || return 1
-    command -v hwclock >/dev/null 2>&1 || return 1
-
-    RTC_OUT=$(hwclock --show 2>/dev/null) || return 1
-    # hwclock --show formats vary across toybox/util-linux/busybox but
-    # all start with an ISO date (YYYY-MM-DD) or a traditional
-    # `Sat Apr 18 …` line. Extract a four-digit year conservatively.
-    RTC_YEAR=$(printf '%s\n' "$RTC_OUT" | awk '{
-        for (i = 1; i <= NF; i++)
-            if ($i ~ /^2[0-9]{3}$/) { print $i; exit }
-        # ISO form: first field is 2026-04-18T... or 2026-04-18
-        split($1, a, /[-T]/)
-        if (a[1] ~ /^2[0-9]{3}$/) print a[1]
-    }')
-    [ -n "$RTC_YEAR" ] || return 1
-    [ "$RTC_YEAR" -ge 2020 ] 2>/dev/null || return 1
-
-    # RTC looks plausible; push it into the system clock.
-    if hwclock --hctosys >/dev/null 2>&1; then
-        echo "ntp-set-http: clock set from RTC (battery OK): $(date)"
-        return 0
-    fi
-    return 1
+# split_epoch DIGITS: E_DAY and E_SOD from a decimal number of seconds
+# of any length, by long division by 86400 one digit at a time.
+split_epoch() {
+    typeset s=$1 r=0 q= c
+    case $s in ''|*[!0-9]*) return 1 ;; esac
+    while [ -n "$s" ]; do
+        c=${s%"${s#?}"}
+        s=${s#?}
+        r=$(( r * 10 + c ))
+        q=$q$(( r / 86400 ))
+        r=$(( r % 86400 ))
+    done
+    while [ "${#q}" -gt 1 ] && [ "${q#0}" != "$q" ]; do q=${q#0}; done
+    [ "${#q}" -le 7 ] || return 1
+    E_DAY=$((10#$q)); E_SOD=$r
 }
 
-try_rtc && exit 0
+# civil Y M D h m s: N_DAY and N_SOD, or return 1 if the fields are not a
+# valid UTC time
+civil() {
+    typeset y=$1 mo=$2 d=$3 h=$4 mi=$5 s=$6
+    case $y$mo$d$h$mi$s in *[!0-9]*|'') return 1 ;; esac
+    [ "${#y}" -eq 4 ] || return 1
+    [ "$((10#$mo))" -ge 1 ] && [ "$((10#$mo))" -le 12 ] || return 1
+    [ "$((10#$d))" -ge 1 ] && [ "$((10#$d))" -le "$(days_in_month "$y" "$mo")" ] || return 1
+    [ "$((10#$h))" -le 23 ] && [ "$((10#$mi))" -le 59 ] && [ "$((10#$s))" -le 60 ] || return 1
+    # a leap second counts as the last second of its minute
+    [ "$((10#$s))" -eq 60 ] && s=59
+    N_DAY=$(days_from_civil "$y" "$mo" "$d")
+    N_SOD=$(( 10#$h * 3600 + 10#$mi * 60 + 10#$s ))
+}
 
-# ─── (2) HTTP Date header ─────────────────────────────────────────────
-#
-# Probe list — IPs first so we work with DNS down, hostnames as a
-# fallback for networks where the IPs above are blocked. Cold boot on
-# an RTC-less host is the motivating case: unbound can't do DNSSEC
-# validation until the clock is sane, /etc/resolv.conf may still point
-# to a loopback that isn't running, and a captive portal may hijack
-# DNS. Cloudflare 1.1.1.1, Google 8.8.8.8, and Quad9 9.9.9.9 all
-# serve plain HTTP with a Date header (each responds with a 301
-# redirect to the HTTPS version — we only need the header, not the
-# body). Host: header is intentionally omitted; these public anycast
-# endpoints respond to anything.
-for host in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 \
-            google.com cloudflare.com www.yahoo.com; do
-    # -s silent, -k skip cert verify (we don't care — HTTP only),
-    # -I HEAD request, -m 5 5-sec timeout.
-    HDR=$(curl -skI -m 5 "http://$host/" 2>/dev/null | grep -i '^date:' | cut -d' ' -f2-)
-    [ -z "$HDR" ] && continue
+# now: the system clock as NOW_DAY NOW_SOD
+now() {
+    typeset t
+    t=$(date -u '+%Y %m %d %H %M %S' 2>/dev/null) || return 1
+    set -- $t
+    [ $# -eq 6 ] || return 1
+    civil "$@" || return 1
+    NOW_DAY=$N_DAY; NOW_SOD=$N_SOD
+}
 
-    # Header format: "Tue, 14 Apr 2026 23:40:12 GMT"
-    set -- $HDR
-    DD=$2
-    MON=$(m2n "$3")
-    YYYY=$4
-    HMS=$5
-    HH=$(echo "$HMS" | cut -d: -f1)
-    MM=$(echo "$HMS" | cut -d: -f2)
-    SS=$(echo "$HMS" | cut -d: -f3)
+# http_date VALUE: N_DAY N_SOD from an IMF-fixdate ("Sun, 06 Nov 1994
+# 08:49:37 GMT", RFC 9110); anything else is refused
+http_date() {
+    typeset mo hh mi ss
+    set -- $1
+    [ $# -eq 6 ] || return 1
+    case $1 in Mon,|Tue,|Wed,|Thu,|Fri,|Sat,|Sun,) ;; *) return 1 ;; esac
+    case $2 in [0-3][0-9]) ;; *) return 1 ;; esac
+    case $3 in
+        Jan) mo=01 ;; Feb) mo=02 ;; Mar) mo=03 ;; Apr) mo=04 ;;
+        May) mo=05 ;; Jun) mo=06 ;; Jul) mo=07 ;; Aug) mo=08 ;;
+        Sep) mo=09 ;; Oct) mo=10 ;; Nov) mo=11 ;; Dec) mo=12 ;;
+        *) return 1 ;;
+    esac
+    case $5 in [0-2][0-9]:[0-5][0-9]:[0-6][0-9]) ;; *) return 1 ;; esac
+    [ "$6" = GMT ] || return 1
+    hh=${5%%:*}; mi=${5#*:}; mi=${mi%%:*}; ss=${5##*:}
+    civil "$4" "$mo" "$2" "$hh" "$mi" "$ss"
+}
 
-    [ -z "$MON" ] || [ -z "$YYYY" ] && continue
+# date_header URL: the value of the first Date header of a HEAD request
+date_header() {
+    curl -s -I --proto =http --connect-timeout 3 --max-time 5 "$1" 2>/dev/null |
+        while IFS= read -r line; do
+            line=${line%"$CR"}
+            case $line in
+                [Dd][Aa][Tt][Ee]:*)
+                    line=${line#*:}
+                    print -r -- "${line#"${line%%[! ]*}"}"
+                    break ;;
+            esac
+        done
+}
 
-    # toybox date -u -s wants MMDDhhmm[CCYY][.ss]
-    STAMP="${MON}${DD}${HH}${MM}${YYYY}.${SS}"
-    if date -u -s "$STAMP" >/dev/null 2>&1; then
-        echo "ntp-set-http: clock set from $host: $(date)"
-        exit 0
+# set_clock DAY SOD WHY: move the clock forward to DAY SOD
+set_clock() {
+    typeset e
+    now || { warn "cannot read the clock"; return 1; }
+    if [ "$NOW_DAY" -gt "$1" ] || { [ "$NOW_DAY" -eq "$1" ] && [ "$NOW_SOD" -ge "$2" ]; }; then
+        say "the clock is already at or past the new time; not moving it back"
+        return 0
     fi
+    e=$(epoch_of "$1" "$2")
+    if ! date -u -s "@$e" >/dev/null 2>&1; then
+        warn "date -u -s @$e failed"
+        return 1
+    fi
+    now && [ "$NOW_DAY" -ge "$FLOOR_DAY" ] || { warn "the clock did not move"; return 1; }
+    say "clock set from $3: $(date -u 2>/dev/null)"
+}
+
+# ─── the floor ────────────────────────────────────────────────────────
+case $FLOOR in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+    *) warn "no build date stamped in (FLOOR=$FLOOR): this copy was not built by its recipe"
+       exit 1 ;;
+esac
+fm=${FLOOR#*-}; fm=${fm%-*}
+civil "${FLOOR%%-*}" "$fm" "${FLOOR##*-}" 00 00 00 || { warn "bad floor $FLOOR"; exit 1; }
+FLOOR_DAY=$N_DAY
+
+# ─── (0) a plausible clock is left alone ──────────────────────────────
+if ! now; then
+    warn "cannot read the clock with date"
+    exit 1
+fi
+if [ "$NOW_DAY" -ge "$FLOOR_DAY" ]; then
+    say "clock is at or after $FLOOR (the build date); leaving it alone"
+    exit 0
+fi
+say "clock is before $FLOOR (the build date), so it is wrong"
+
+# ─── (1) RTC ──────────────────────────────────────────────────────────
+if [ -r "$RTC" ]; then
+    read -r rtc < "$RTC" 2>/dev/null || rtc=
+    if split_epoch "$rtc" && [ "$E_DAY" -ge "$FLOOR_DAY" ]; then
+        set_clock "$E_DAY" "$E_SOD" "the RTC" && exit 0
+        exit 1
+    fi
+    say "the RTC is before $FLOOR too (no battery?)"
+fi
+
+# ─── (2) two agreeing HTTP Date headers ───────────────────────────────
+# For each answer: the server's time minus our clock when it arrived,
+# as days (od) and seconds (os, 0..86399). Our clock may be anywhere
+# before the floor, but it runs on, so offsets of honest servers agree.
+n=0
+for s in $SERVERS; do
+    op=${s%%=*}
+    url=${s#*=}
+    v=$(date_header "$url")
+    if [ -z "$v" ]; then
+        say "$url: no answer"
+        continue
+    fi
+    if ! http_date "$v"; then
+        say "$url: unusable Date header: $v"
+        continue
+    fi
+    if [ "$N_DAY" -lt "$FLOOR_DAY" ]; then
+        say "$url: says $v, before $FLOOR: ignored"
+        continue
+    fi
+    sv_day=$N_DAY sv_sod=$N_SOD
+    now || { warn "cannot read the clock"; exit 1; }
+    od=$(( sv_day - NOW_DAY ))
+    os=$(( sv_sod - NOW_SOD ))
+    if [ "$os" -lt 0 ]; then os=$(( os + 86400 )); od=$(( od - 1 )); fi
+    say "$url ($op): $v"
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        if [ "${S_OP[i]}" != "$op" ]; then
+            dd=$(( od - S_OD[i] ))
+            if [ "$dd" -ge -1 ] && [ "$dd" -le 1 ]; then
+                diff=$(( dd * 86400 + os - S_OS[i] ))
+                if [ "$diff" -ge -60 ] && [ "$diff" -le 60 ]; then
+                    say "$url agrees with ${S_URL[i]} (${diff} s apart)"
+                    now || { warn "cannot read the clock"; exit 1; }
+                    td=$(( NOW_DAY + od ))
+                    ts=$(( NOW_SOD + os ))
+                    if [ "$ts" -ge 86400 ]; then ts=$(( ts - 86400 )); td=$(( td + 1 )); fi
+                    set_clock "$td" "$ts" "$url and ${S_URL[i]}" && exit 0
+                    exit 1
+                fi
+            fi
+        fi
+        i=$(( i + 1 ))
+    done
+    S_OP[n]=$op; S_OD[n]=$od; S_OS[n]=$os; S_URL[n]=$url
+    n=$(( n + 1 ))
 done
+[ "$n" -gt 0 ] && say "no two servers of different operators agreed within 60 s"
 
-# ─── (3) Deterministic fallback ───────────────────────────────────────
-echo "ntp-set-http: no RTC and no host reachable; applying fallback date" >&2
-apply_fallback
-exit $?
+# ─── (3) fallback: the floor ──────────────────────────────────────────
+warn "no usable RTC and no agreeing servers: moving the clock to $FLOOR 00:00:00 UTC"
+set_clock "$FLOOR_DAY" 0 "the build date"

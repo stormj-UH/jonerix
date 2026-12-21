@@ -3,12 +3,14 @@ name = "unzip"
 version = "0.1.0"
 license = "Apache-2.0"
 description = "Compatibility package: /bin/unzip → /bin/bsdunzip (libarchive)"
-# Info-ZIP's unzip-6.0 from 2009 is K&R C that no longer survives
-# clang-21; its own README recommends libarchive's bsdunzip as the
-# drop-in replacement. This package ships only /bin/unzip as a
-# symlink to bsdunzip, which is provided by the libarchive jpkg.
-# Runtime-depends on libarchive so `jpkg install unzip` pulls
-# bsdunzip in transitively.
+# jonerix ships no Info-ZIP code. This package is only /bin/unzip, a
+# symlink to libarchive's bsdunzip; what it does comes from the libarchive
+# package it depends on (3.8.11 in jonerix 1.2.5, whose bsdunzip refuses
+# ".." and traversing symlink targets). bsdunzip covers the common options
+# (-a -C -c -d -f -I -j -L -l -n -O -o -P -p -q -t -u -v -x -y -Z1), not
+# Info-ZIP's whole interface: no -z, -T or -X, zipinfo only as -Z1, and
+# most of what "-v" lists is placeholder data (see bsdunzip(1)).
+# Runtime-depends on libarchive so `jpkg install unzip` pulls bsdunzip in.
 
 # No [source] — local-only build.
 [build]

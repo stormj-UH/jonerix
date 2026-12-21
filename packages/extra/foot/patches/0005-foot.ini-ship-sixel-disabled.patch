@@ -1,0 +1,29 @@
+foot.ini: ship sixel graphics turned off.
+
+Two heap buffer overflows in the sixel decoder are public and not fixed
+in any release: https://codeberg.org/dnkl/foot/issues/2343 (fixed only
+on the unmerged branch carried as patch 0002) and
+https://codeberg.org/dnkl/foot/issues/2372 (no fix upstream).  Both are
+reachable by anything that writes to the terminal.  With
+'[tweak] sixel=no' foot never enters the sixel parser (dcs.c) and stops
+advertising sixel support in its device attributes (csi.c).
+
+Upstream commit: none; jonerix's own change to the packaged
+/etc/xdg/foot/foot.ini, to be dropped once upstream fixes both issues.
+jonerix: a user's own $XDG_CONFIG_HOME/foot/foot.ini replaces this file
+completely, so it needs the same setting.
+
+--- a/foot.ini
++++ b/foot.ini
+@@ -290,5 +290,11 @@
+ # select-word-whitespace=Control+BTN_LEFT-2
+ # select-quote = BTN_LEFT-3
+ # select-row=BTN_LEFT-4
++
++[tweak]
++# jonerix: sixel graphics are off until upstream fixes the open sixel
++# heap overflows (https://codeberg.org/dnkl/foot/issues/2343 and 2372).
++# Set sixel=yes, here or in your own foot.ini, to turn them back on.
++sixel=no
+ 
+ # vim: ft=dosini

@@ -5,7 +5,15 @@ version = "6.14.2-r1"
 # The kernel remains the project's sole GPL exception per DESIGN.md, but it is
 # built via scripts/build-kernel.sh rather than the normal jpkg build path.
 license = "GPL-2.0-only"
-description = "Linux kernel — the sole GPL exception in jonerix. Provides vmlinuz, kernel modules, and kernel headers."
+description = "Reference recipe for a Linux kernel on x86_64 (vmlinuz, modules, headers). Not built or published by jonerix: releases ship no kernel package."
+
+# Since jonerix 1.2.5 this recipe is reference material only. No linux
+# package is published or attached to releases: jonerix supplies the
+# userland and runs on the kernel of the host (the Raspberry Pi vendor
+# kernel, a container host's kernel, or one the operator builds). The
+# 6.14 series pinned below reached end of life in June 2025; anyone
+# building from this recipe must first move it to a supported longterm
+# series (6.18.x in December 2026) and re-merge jonerix-x86_64.config.
 
 # r1: bake jonerix branding into the kernel release string via
 # CONFIG_LOCALVERSION="-jonerix-1.2.2" in jonerix-x86_64.config. Once
@@ -15,8 +23,8 @@ description = "Linux kernel — the sole GPL exception in jonerix. Provides vmli
 # is intentionally NOT auto-branded here.
 
 [source]
-# Verify this sha256 against https://kernel.org/pub/linux/kernel/v6.x/sha256sums.asc
-# before use. The placeholder below is intentionally wrong to force verification.
+# The sha256 below is kernel.org's value for linux-6.14.2.tar.xz
+# (https://kernel.org/pub/linux/kernel/v6.x/sha256sums.asc).
 url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.14.2.tar.xz"
 sha256 = "c5c682a354ea3190139357a57d34a79e5c37221ace823a938e10116b577a2e1b"
 
