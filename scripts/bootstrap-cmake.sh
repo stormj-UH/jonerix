@@ -10,7 +10,7 @@ case "$arch" in
         ;;
 esac
 
-src_tar="/workspace/sources/cmake-4.1.0.tar.gz"
+src_tar="/workspace/sources/cmake-4.5.2.tar.gz"
 work_root="/tmp/bootstrap-cmake-$arch"
 src_root="$work_root/src"
 prefix_root="$work_root/prefix"
@@ -145,7 +145,7 @@ else
     tar -xf "$src_tar" -C "$src_root"
 fi
 
-src_dir="$src_root/cmake-4.1.0"
+src_dir="$src_root/cmake-4.5.2"
 if [ ! -d "$src_dir" ]; then
     echo "bootstrap-cmake: extracted source directory not found" >&2
     exit 1
