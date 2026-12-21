@@ -6,7 +6,13 @@ arch=$(uname -m)
 case "$arch" in x86_64|aarch64) ;; *) exit 1 ;; esac
 export CARGO_NET_OFFLINE=true JPKG_SOURCE_CACHE=/workspace/sources CC=clang
 sh scripts/check-rust-musl.sh
-for dir in extra/jfsck core/reforger develop/m4oxide develop/jmake core/readlineoxide; do
+batch=${1:-inhouse}
+case "$batch" in
+    inhouse) set -- extra/jfsck core/reforger develop/m4oxide develop/jmake core/readlineoxide ;;
+    readlineoxide) set -- core/readlineoxide ;;
+    *) exit 1 ;;
+esac
+for dir in "$@"; do
     name=${dir##*/}
     echo "Building $name on $arch"
     if ! jpkg build "/workspace/packages/$dir" --build-jpkg --output /out >"/tmp/$name.log" 2>&1; then
@@ -31,4 +37,4 @@ for dir in extra/jfsck core/reforger develop/m4oxide develop/jmake core/readline
     fi
     jpkg-local install "$1"
 done
-sh scripts/test-inhouse.sh
+sh scripts/test-inhouse.sh "$batch"

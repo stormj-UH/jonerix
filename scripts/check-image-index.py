@@ -35,17 +35,21 @@ def missing_pins(index, toolchain):
                     yield f"{name} dependency on {dep} for {arch}"
 
 
-def missing_consumers(index):
+def missing_batch(index, group):
     base = Path(__file__).resolve().parent
-    for name in runpy.run_path(str(base / "check-toolchain-batch.py"))["CONSUMERS"]:
+    for name in runpy.run_path(str(base / "check-toolchain-batch.py"))["BATCHES"][group]:
         recipe, = (base.parent / "packages").glob(f"*/{name}/recipe.toml")
         version = re.search(r'^version = "([^"]+)"', recipe.read_text(), re.M)[1]
         for arch in ("aarch64", "x86_64"):
             entry = index.get(f"{name}-{arch}", {})
             if entry.get("version") != version or entry.get("arch") != arch:
                 yield f"{name} {version} for {arch}"
-            elif name not in ("nloxide", "sudo") and "libressl-libs" not in entry.get("depends", []):
+            elif group == "tls-consumers" and name not in ("nloxide", "sudo") and "libressl-libs" not in entry.get("depends", []):
                 yield f"{name} dependency on libressl-libs for {arch}"
+
+
+def missing_consumers(index):
+    return missing_batch(index, "tls-consumers")
 
 
 def main():
@@ -55,6 +59,7 @@ def main():
         raise ValueError("missing INDEX timestamp")
     pins = Path(__file__).with_name("check-builder-toolchain.sh").read_text()
     missing = list(missing_pins(index, pins)) + list(missing_consumers(index))
+    missing.extend(missing_batch(index, "inhouse"))
     if missing:
         print("Waiting for the rolling INDEX to include " + ", ".join(missing), file=sys.stderr)
         return 10

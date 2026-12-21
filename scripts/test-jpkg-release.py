@@ -284,9 +284,16 @@ rustc() {{
 
     def test_inhouse_batch(self):
         batch = runpy.run_path(str(HERE / "check-toolchain-batch.py"))
-        names = batch["BATCHES"]["inhouse"]
         build = (HERE / "ci-build-inhouse.sh").read_text()
-        dirs = build.split("for dir in ", 1)[1].split("; do", 1)[0]
+        for group in ("inhouse", "readlineoxide"):
+            with self.subTest(group=group):
+                self.check_inhouse_group(batch, build, group)
+
+    def check_inhouse_group(self, batch, build, group):
+        names = batch["BATCHES"][group]
+        dirs = build.split(f"{group}) set -- ", 1)[1].split(" ;;", 1)[0]
+        missing = runpy.run_path(str(HERE / "check-image-index.py"))["missing_batch"]
+        index = {}
         self.assertEqual([item.split("/")[1] for item in dirs.split()], names)
         with tempfile.TemporaryDirectory() as tmp:
             pool = Path(tmp)
@@ -295,12 +302,16 @@ rustc() {{
                     recipe, = (ROOT / "packages").glob(f"*/{name}/recipe.toml")
                     version = tomllib.loads(recipe.read_text())["package"]["version"]
                     meta = f'[package]\nname = "{name}"\nversion = "{version}"\narch = "{arch}"\n'.encode()
+                    index[f"{name}-{arch}"] = {"version": version, "arch": arch}
                     path = pool / f"{name}-{version}-{arch}.jpkg"
                     path.write_bytes(b"JPKG\0\1\0\0" + struct.pack("<I", len(meta)) + meta + b"payload")
-            self.assertEqual(len(batch["check"](pool, "inhouse")), 10)
+            self.assertEqual(len(batch["check"](pool, group)), 2 * len(names))
+            self.assertEqual(list(missing(index, group)), [])
+            del index[f"{name}-{arch}"]
+            self.assertEqual(list(missing(index, group)), [f"{name} {version} for {arch}"])
             path.unlink()
             with self.assertRaisesRegex(ValueError, "missing"):
-                batch["check"](pool, "inhouse")
+                batch["check"](pool, group)
 
     def test_libressl_batches(self):
         batch = runpy.run_path(str(HERE / "check-toolchain-batch.py"))

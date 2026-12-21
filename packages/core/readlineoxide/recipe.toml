@@ -5,23 +5,25 @@
 # installed ABI names are the conventional libreadline/libhistory names
 # so configure scripts and existing consumers can find them.
 name = "readlineoxide"
-version = "0.1.13"
+version = "0.1.14"
 license = "MIT"
 description = "Clean-room Rust libreadline/libhistory ABI layer for jonerix; terminal line editing is incomplete"
 
 [source]
-# Source snapshot 4ee3878588583c00015230e1f872679c1ab31546.
-url = "https://github.com/stormj-UH/jonerix/releases/download/source-readlineoxide-v0.1.13/readlineoxide-v0.1.13.tar.gz"
-sha256 = "5da5a198f8bd9efd9b810e6a2e053561b0eec1c6cd1044f89f2c795a26c3d8d3"
+# Source snapshot 3ff68ec58bc92697b191ef7cab920a46cfe18740.
+url = "https://github.com/stormj-UH/jonerix/releases/download/source-readlineoxide-v0.1.14/readlineoxide-v0.1.14.tar.gz"
+sha256 = "75b976afd6f40d290f55a0d5a24790b0ffd00b4ffa034dd4aaf9db8a66b79f9e"
 
 [build]
 system = "custom"
 build = """
 set -e
+export CC=clang
 export CARGO_HOME=/tmp/readlineoxide-cargo
 export CARGO_TARGET_DIR=/tmp/readlineoxide-target
 export CARGO_NET_OFFLINE=true
 export RUSTFLAGS="-C strip=symbols -C target-feature=-crt-static"
+cargo test --workspace --frozen --offline
 cargo rustc --release --offline --frozen -p readlineoxide-readline -- -C link-arg=-Wl,-soname,libreadline.so.8
 cargo rustc --release --offline --frozen -p readlineoxide-history -- -C link-arg=-Wl,-soname,libhistory.so.8
 """
@@ -50,7 +52,7 @@ includedir=${prefix}/include
 
 Name: readlineoxide
 Description: Clean-room libreadline compatibility layer
-Version: 0.1.13
+Version: 0.1.14
 Libs: -L${libdir} -lreadline
 Cflags: -I${includedir}
 PC
@@ -62,7 +64,7 @@ includedir=${prefix}/include
 
 Name: readlineoxide-history
 Description: Clean-room libhistory compatibility layer
-Version: 0.1.13
+Version: 0.1.14
 Libs: -L${libdir} -lhistory
 Cflags: -I${includedir}
 PC
@@ -70,6 +72,10 @@ PC
 install -Dm644 LICENSE "$DESTDIR/share/licenses/readlineoxide/LICENSE"
 llvm-strip --strip-unneeded "$DESTDIR/lib/libreadline.so.8.0" 2>/dev/null || true
 llvm-strip --strip-unneeded "$DESTDIR/lib/libhistory.so.8.0" 2>/dev/null || true
+
+# Link the C probes against the final stripped libraries and SONAME links.
+# A static archive can contain rl_message even when the cdylib hides it.
+CC=clang CFLAGS="-Wall -Wextra -Werror" READLINEOXIDE_LINK=dynamic READLINEOXIDE_LIBDIR="$DESTDIR/lib" sh tests/run-simulations.sh
 """
 
 [depends]
