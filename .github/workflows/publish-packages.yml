@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       package:
-        description: 'Package name, toolchain, tls-consumers, tls-retire, runtime, inhouse, userland, or empty for all packages'
+        description: 'Package name, toolchain, tls-consumers, tls-retire, runtime, inhouse, zsh, userland, or empty for all packages'
         required: false
         default: ''
       arch:
@@ -71,7 +71,7 @@ jobs:
             echo "::error::publish-packages writes the shared packages release and only runs from refs/heads/main (this run: $REF). Merge the recipe change to main first."
             exit 1
           fi
-          if { [ "$TARGET" = toolchain ] || [ "$TARGET" = tls-consumers ] || [ "$TARGET" = tls-retire ] || [ "$TARGET" = runtime ] || [ "$TARGET" = inhouse ] || [ "$TARGET" = readlineoxide ] || [ "$TARGET" = userland ]; } && { [ "$ARCH" != all ] || [ "$INDEX_ONLY" = true ]; }; then
+          if { [ "$TARGET" = toolchain ] || [ "$TARGET" = tls-consumers ] || [ "$TARGET" = tls-retire ] || [ "$TARGET" = runtime ] || [ "$TARGET" = inhouse ] || [ "$TARGET" = zsh ] || [ "$TARGET" = readlineoxide ] || [ "$TARGET" = userland ]; } && { [ "$ARCH" != all ] || [ "$INDEX_ONLY" = true ]; }; then
             echo "::error::Coordinated builds require arch=all and a full build."
             exit 1
           fi
@@ -112,7 +112,7 @@ jobs:
 
   toolchain:
     name: Build and test ${{ inputs.package }} (${{ matrix.arch }})
-    if: ${{ (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'readlineoxide') && !inputs.index_only }}
+    if: ${{ (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'zsh' || inputs.package == 'readlineoxide') && !inputs.index_only }}
     needs: create-release
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 355
@@ -146,6 +146,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Test zsh upgrades with both link providers
+        if: inputs.package == 'zsh'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          mkdir -p /tmp/out /tmp/pool
+          gh release download packages --dir /tmp/pool \
+            -p "uutils-[0-9]*-$ARCH.jpkg" -p "ncurses-[0-9]*-$ARCH.jpkg" \
+            -p "onetrueawk-[0-9]*-$ARCH.jpkg"
+          docker run --rm --network none --entrypoint /bin/sh \
+            -v "$PWD:/workspace:ro" -v /tmp/out:/out -v /tmp/pool:/pool:ro \
+            "$BUILDER" /workspace/scripts/ci-build-zsh.sh
       - name: Check Readline shared libraries on both native builders
         if: inputs.package == 'readlineoxide'
         run: |
@@ -249,7 +262,7 @@ jobs:
   # jonerix's runtime, not Alpine's.
   build-x86_64:
     name: Build packages (x86_64)
-    if: ${{ (inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire' && inputs.package != 'runtime' && inputs.package != 'inhouse' && inputs.package != 'readlineoxide' && inputs.package != 'userland') && !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'x86_64') }}
+    if: ${{ (inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire' && inputs.package != 'runtime' && inputs.package != 'inhouse' && inputs.package != 'zsh' && inputs.package != 'readlineoxide' && inputs.package != 'userland') && !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'x86_64') }}
     needs: create-release
     runs-on: ubuntu-latest
     # 6-hour timeout — needed for cold full-target libllvm/clang/lld/
@@ -447,7 +460,7 @@ jobs:
 
   build-aarch64:
     name: Build packages (aarch64)
-    if: ${{ (inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire' && inputs.package != 'runtime' && inputs.package != 'inhouse' && inputs.package != 'readlineoxide' && inputs.package != 'userland') && !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'aarch64') }}
+    if: ${{ (inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire' && inputs.package != 'runtime' && inputs.package != 'inhouse' && inputs.package != 'zsh' && inputs.package != 'readlineoxide' && inputs.package != 'userland') && !inputs.index_only && (inputs.arch == '' || inputs.arch == 'all' || inputs.arch == 'aarch64') }}
     needs: create-release
     runs-on: ubuntu-24.04-arm
     # 4-hour timeout — needed for libllvm/clang/lld/llvm-extra builds.
@@ -690,9 +703,9 @@ jobs:
     # one index update after both jobs finish and every asset is signed.
     if: >-
       always() && needs.create-release.result == 'success' &&
-      (((inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'readlineoxide') && needs.toolchain.result == 'success') ||
+      (((inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'zsh' || inputs.package == 'readlineoxide') && needs.toolchain.result == 'success') ||
        (inputs.package == 'userland' && needs.userland-test.result == 'success') ||
-       ((inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire' && inputs.package != 'runtime' && inputs.package != 'inhouse' && inputs.package != 'readlineoxide' && inputs.package != 'userland') && needs.build-x86_64.result != 'cancelled' &&
+       ((inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire' && inputs.package != 'runtime' && inputs.package != 'inhouse' && inputs.package != 'zsh' && inputs.package != 'readlineoxide' && inputs.package != 'userland') && needs.build-x86_64.result != 'cancelled' &&
         needs.build-aarch64.result != 'cancelled' &&
         (inputs.index_only || needs.build-x86_64.result != 'skipped' || needs.build-aarch64.result != 'skipped')))
     needs: [create-release, build-x86_64, build-aarch64, toolchain, userland-test]
@@ -735,7 +748,7 @@ jobs:
           ls -lh /tmp/jpkg-index/*.jpkg 2>/dev/null || echo "(none)"
 
       - name: Download published asset manifests
-        if: ${{ !inputs.index_only && (inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire' && inputs.package != 'runtime' && inputs.package != 'inhouse' && inputs.package != 'readlineoxide' && inputs.package != 'userland') }}
+        if: ${{ !inputs.index_only && (inputs.package != 'toolchain' && inputs.package != 'tls-consumers' && inputs.package != 'tls-retire' && inputs.package != 'runtime' && inputs.package != 'inhouse' && inputs.package != 'zsh' && inputs.package != 'readlineoxide' && inputs.package != 'userland') }}
         uses: actions/download-artifact@v8
         with:
           pattern: published-assets-*
@@ -743,7 +756,7 @@ jobs:
           merge-multiple: true
 
       - name: Retrieve both native package sets
-        if: (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'readlineoxide' || inputs.package == 'userland')
+        if: (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'zsh' || inputs.package == 'readlineoxide' || inputs.package == 'userland')
         uses: actions/download-artifact@v8
         with:
           pattern: ${{ inputs.package }}-*
@@ -751,7 +764,7 @@ jobs:
           merge-multiple: true
 
       - name: Verify the complete batch and sign the packages
-        if: (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'readlineoxide' || inputs.package == 'userland')
+        if: (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'zsh' || inputs.package == 'readlineoxide' || inputs.package == 'userland')
         env:
           BATCH: ${{ inputs.package }}
           JPKG_SIGNING_KEY: ${{ secrets.JPKG_SIGNING_KEY }}
@@ -835,7 +848,7 @@ jobs:
           echo "INDEX.zst bytes: $(wc -c < "$INDEX_ZST")"
 
       - name: Check every indexed package for LibreSSL 4.0 libraries and consumers
-        if: inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'readlineoxide' || inputs.package == 'userland'
+        if: inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'zsh' || inputs.package == 'readlineoxide' || inputs.package == 'userland'
         run: python3 scripts/check-libressl-transition.py /tmp/jpkg-index/INDEX /tmp/jpkg-index
 
       - name: Sign INDEX.zst
@@ -850,7 +863,7 @@ jobs:
           echo "INDEX.zst.sig: $(wc -c < /tmp/jpkg-index/INDEX.zst.sig) bytes"
 
       - name: Publish the verified packages before switching the signed index
-        if: (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'readlineoxide' || inputs.package == 'userland')
+        if: (inputs.package == 'toolchain' || inputs.package == 'tls-consumers' || inputs.package == 'tls-retire' || inputs.package == 'runtime' || inputs.package == 'inhouse' || inputs.package == 'zsh' || inputs.package == 'readlineoxide' || inputs.package == 'userland')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

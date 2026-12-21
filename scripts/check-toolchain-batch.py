@@ -16,6 +16,7 @@ USERLAND = [name for line in (HERE / "userland-groups.txt").read_text().splitlin
             for name in line.split()[1:]]
 BATCHES = {
     "userland": USERLAND,
+    "zsh": ["zsh"],
     "readlineoxide": ["readlineoxide"],
     "inhouse": ["jfsck", "reforger", "m4oxide", "jmake", "readlineoxide"],
     "toolchain": NAMES,

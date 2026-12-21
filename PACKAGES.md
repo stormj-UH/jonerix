@@ -172,5 +172,5 @@ Generated from tracked `packages/**/recipe.toml` -- **149 recipes**. All jonerix
 | **`xkeyboard-config`** | `extra` | 2.47 | MIT | any | - | `clang`, `meson`, `samurai`, `pkgconf`, `python3` | Keyboard layout database for libxkbcommon (XKB rules, models, variants, options) |
 | **`xz`** | `core` | 5.8.5 | 0BSD | any | `musl` | `clang`, `cmake`, `samurai` | XZ compression utilities and liblzma (with development headers) |
 | **`zlib`** | `core` | 1.4 | Zlib | any | `musl` | `clang`, `make` | General-purpose compression library |
-| **`zsh`** | `extra` | 5.9.3 | MIT | any | `musl`, `ncurses` | `clang`, `make` | Z shell — feature-rich interactive shell |
+| **`zsh`** | `extra` | 5.9.3-r1 | MIT | any | `musl`, `ncurses` | `clang`, `make` | Z shell — feature-rich interactive shell |
 | **`zstd`** | `core` | 1.6.0 | BSD-3-Clause | any | `musl` | `clang`, `cmake`, `samurai` | Zstandard compression library and tool |

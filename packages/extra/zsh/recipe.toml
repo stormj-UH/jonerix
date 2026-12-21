@@ -1,6 +1,6 @@
 [package]
 name = "zsh"
-version = "5.9.3"
+version = "5.9.3-r1"
 license = "MIT"
 description = "Z shell — feature-rich interactive shell"
 # 5.9.3: upstream security releases 5.9.1 and 5.9.3 (memory corruption in
@@ -65,32 +65,37 @@ find $DESTDIR/lib -name "*.so*" -type f -exec llvm-strip --strip-unneeded {} \; 
 [hooks]
 post_install = """refresh_completions() {
     site=/share/zsh/site-functions
-    funcs=
-    ver=
+    ver=5.9.3
+    funcs=/share/zsh/$ver/functions
+    [ -d "$funcs" ] || return 1
+    mkdir -p "$site" || return 1
 
-    for cand in /share/zsh/*/functions; do
-        [ -d "$cand" ] || continue
-        funcs=$cand
-        ver=$(basename "$(dirname "$cand")")
-        break
-    done
-    [ -n "$funcs" ] || return 0
-
-    mkdir -p "$site"
-    for cmdpath in /bin/*; do
-        [ -e "$cmdpath" ] || continue
-        cmd=$(basename "$cmdpath")
-        case "$cmd" in
-            ''|.*) continue
+    # A version upgrade leaves links into the removed functions directory.
+    # Repair those even for tools no longer in /bin. Preserve local overrides.
+    for dest in "$site"/_*; do
+        [ -L "$dest" ] || continue
+        base=${dest##*/}
+        target=$(readlink "$dest") || return 1
+        case "$target" in
+            ../[0-9]*/functions/"$base")
+                [ -f "$funcs/$base" ] || continue
+                # uutils ln -sf can fail on a dangling destination.
+                toybox ln -sf "../$ver/functions/$base" "$dest" || return 1
                 ;;
         esac
+    done
+    for cmdpath in /bin/*; do
+        [ -e "$cmdpath" ] || continue
+        cmd=${cmdpath##*/}
+        case "$cmd" in ''|.*) continue ;; esac
         [ -f "$funcs/_$cmd" ] || continue
         dest=$site/_$cmd
-        if [ -e "$dest" ] && [ ! -L "$dest" ]; then
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
             continue
         fi
-        ln -sf "../$ver/functions/_$cmd" "$dest"
+        toybox ln -s "../$ver/functions/_$cmd" "$dest" || return 1
     done
+    return 0
 }
 
 if [ -f /etc/shells ]; then
@@ -99,7 +104,7 @@ else
     printf '%s\n' '# /etc/shells — valid login shells' '/bin/sh' '/bin/mksh' '/bin/zsh' > /etc/shells
 fi
 
-[ -x /bin/zsh ] && refresh_completions
+refresh_completions || exit 1
 exit 0"""
 
 [depends]
