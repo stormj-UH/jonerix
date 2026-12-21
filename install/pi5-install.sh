@@ -92,7 +92,7 @@ FIRMWARE_ONLY=0     # --firmware-only: skip partition/format/userland,
 # can format, check, and inspect its own filesystems without needing
 # the GPL e2fsprogs + dosfstools stack.
 DEFAULT_PACKAGES="musl toybox mksh openrc dhcpcd openresolv ifupdown-ng dropbear bsdtar openntpd jonerix-ntp-http-bootstrap sudo python3 reforger raspi-config shadow jonerix-raspi5-fixups jonerix-netutils zsh gitredoxide ripgrep pico fastfetch ca-certificates"
-MANDATORY_PACKAGES="jonerix-raspi5-fixups"
+MANDATORY_PACKAGES="jonerix-raspi5-fixups jpkg"
 # Installed last with --force so their files and `replaces` ownership land
 # after the main transaction (ca-certificates owns /etc/ssl/cert.pem).
 # This only orders packages already selected above: ca-certificates is in
@@ -595,6 +595,8 @@ REPOSEOF
             msg "Installing $_p last (--force) so it owns its shared paths"
             jpkg -r "$ROOT_MNT" install --force "$_p" || die "could not install $_p"
         done
+
+        [ -x "$ROOT_MNT/bin/jpkg" ] || die "the installed system has no jpkg"
 
         # Switch the booted system to the rolling mirror so post-install
         # `jpkg update` / `upgrade` follow main rather than staying

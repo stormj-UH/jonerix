@@ -1,5 +1,6 @@
 """Check Pi image, netboot and direct install release metadata offline."""
 import io
+import runpy
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,6 +15,15 @@ VERSION = next(line.split("=")[1] for line in LOCAL.decode().splitlines() if lin
 
 
 class PiRelease(unittest.TestCase):
+    def test_installer_has_package_manager(self):
+        module = runpy.run_path(str(REPO / "image/pi5/build-netboot-rootfs.py"))
+        for minimal in (True, False):
+            packages = module["resolve_packages"]("", minimal)
+            self.assertEqual(packages.count("jpkg"), 1)
+        direct = (REPO / "install/pi5-install.sh").read_text()
+        required = direct.split('MANDATORY_PACKAGES="', 1)[1].split('"', 1)[0]
+        self.assertIn("jpkg", required.split())
+
     def test_rolling_and_current(self):
         with tempfile.TemporaryDirectory() as tmp, patch("urllib.request.urlopen") as fetch:
             root = Path(tmp)

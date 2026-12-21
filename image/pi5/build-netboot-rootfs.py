@@ -88,7 +88,8 @@ BASE_ACCOUNT_FILES = [("passwd", 0o644), ("group", 0o644),
                       ("shadow", 0o600), ("shells", 0o644)]
 
 # Always installed, even with --no-default-packages (Pi 5 bring-up).
-MANDATORY_PACKAGES = ["jonerix-raspi5-fixups"]
+# The live menu runs pi5-install.sh, which invokes jpkg on the target.
+MANDATORY_PACKAGES = ["jonerix-raspi5-fixups", "jpkg"]
 
 # dropbear's OpenRC service (same list as build-image.py SSH_SERVICES): the
 # first one present goes into the default runlevel.
@@ -218,6 +219,9 @@ def jpkg_install(root: pathlib.Path, packages: list[str], release_tag: str):
         f = root / "etc" / name
         if f.is_file() and not f.is_symlink():
             f.chmod(0o600)
+
+    if not (root / "bin/jpkg").is_file():
+        DIE("live installer requires /bin/jpkg")
 
     # Switch to rolling for post-boot updates
     (staging_jpkg / "repos.conf").write_text(
