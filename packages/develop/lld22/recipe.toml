@@ -1,9 +1,10 @@
 [package]
 name = "lld22"
-version = "22.1.5-r1"
+version = "22.1.5-r2"
 license = "Apache-2.0"
 description = "LLD 22 linker under /lib/llvm22"
 
+# r2: keep LLVM core tools, libraries and opt-viewer in libllvm22.
 # r1: rebuilt with the LLVM 21.1.8 toolchain (22.1.5 was compiled by clang
 # 21.1.2, whose AArch64 -O3 code generator is faulty: llvm-project #166870).
 # patches/0001: CVE-2026-13574 fix, the same file as libllvm22 carries; the
@@ -108,12 +109,23 @@ fi
 rm -f  "$DESTDIR$LLVM_PREFIX/lib/libLLVM"*.so* "$DESTDIR$LLVM_PREFIX/lib/libLLVM"*.a 2>/dev/null || true
 rm -rf "$DESTDIR$LLVM_PREFIX/lib/cmake/llvm"
 rm -rf "$DESTDIR$LLVM_PREFIX/include/llvm" "$DESTDIR$LLVM_PREFIX/include/llvm-c"
-for f in llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-strip llvm-objdump \
-         llvm-readobj llvm-readelf llvm-symbolizer llvm-addr2line \
-         llvm-cxxfilt llvm-cov llvm-config opt llc llvm-dlltool llvm-lib \
-         llvm-bitcode-strip llvm-install-name-tool llvm-otool \
-         ar nm objcopy strip objdump readelf; do
-    rm -f "$DESTDIR$LLVM_PREFIX/bin/$f"
+# libllvm22 owns the core tools and opt-viewer, including
+# clang-offload-packager. Keep only this project's executables.
+for tool in "$DESTDIR$LLVM_PREFIX/bin/"*; do
+    case ${tool##*/} in
+        ld.lld|ld64.lld|lld|lld-link|wasm-ld) continue ;;
+        ar|nm|objcopy|strip|objdump|readelf) rm -f "$tool"; continue ;;
+    esac
+    test -f "$LLVM_PREFIX/bin/${tool##*/}" || {
+        printf 'Unaccounted LLVM tool: %s\n' "$tool" >&2
+        exit 1
+    }
+    rm -f "$tool"
+done
+rm -f "$DESTDIR$LLVM_PREFIX/lib/libLTO.so"* "$DESTDIR$LLVM_PREFIX/lib/libRemarks.so"*
+rm -rf "$DESTDIR$LLVM_PREFIX/share/opt-viewer"
+for tool in ld.lld lld; do
+    test -x "$DESTDIR$LLVM_PREFIX/bin/$tool"
 done
 
 # Static lld libs not needed at runtime
@@ -145,4 +157,4 @@ install = ""
 
 [depends]
 runtime = ["musl", "libllvm22", "libcxx22"]
-build = ["libllvm22", "cmake", "samurai", "libcxx22", "jonerix-headers"]
+build = ["libllvm22", "cmake", "samurai", "python3", "libcxx22", "jonerix-headers"]

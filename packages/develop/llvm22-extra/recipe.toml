@@ -4,7 +4,7 @@ version = "22.1.5-r2"
 license = "Apache-2.0"
 description = "LLVM 22 extras under /lib/llvm22: lldb and compiler-rt sanitizers/profile runtime"
 
-# r2: rebuilt against the rebuilt clang22 and libllvm22 22.1.5-r1.
+# r2: rebuild against clang22 22.1.5-r2 and libllvm22 22.1.5-r1.
 # patches/0001: CVE-2026-13574 fix, the same file as libllvm22 carries;
 # both in-tree builds compile llvm/lib/IR.
 #
