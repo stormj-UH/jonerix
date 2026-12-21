@@ -23,6 +23,18 @@ class LLVMChain(unittest.TestCase):
         self.assertEqual(driver["stages"](["llvm"], "x86_64", {"llvm-0-x86_64.jpkg"}),
                          ["llvm", "", ""])
 
+    def test_resume_llvm22_after_core(self):
+        names = ["libcxx22", "libllvm22", "clang22", "lld22", "llvm22-extra"]
+        for arch in ("x86_64", "aarch64"):
+            done = {driver["filename"](n, arch) for n in names[:2]}
+            # The previous Clang and LLD packages share files with libllvm22.
+            # A resume must select their new revisions, even with r1 in the pool.
+            done.update(f"{n}-22.1.5-r1-{arch}.jpkg" for n in names[2:])
+            self.assertEqual(driver["stages"](names, arch, done),
+                             ["clang22,lld22", "llvm22-extra", ""])
+            self.assertEqual(driver["prerequisites"](names, names[2:4], arch),
+                             [driver["filename"](n, arch) for n in names[:2]])
+
     def test_prerequisites(self):
         names = ["libllvm", "clang", "lld", "llvm"]
         prior = driver["prerequisites"](names, ["clang", "llvm"], "x86_64")
