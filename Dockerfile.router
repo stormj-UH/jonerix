@@ -35,11 +35,11 @@ ARG CACHEBUST=0
 # install + slim must share a RUN — see Dockerfile.builder for the reason
 # (Docker overlay can't shrink a prior layer; separate-RUN slim only
 # duplicates stripped files on top of originals).
-RUN jpkg update && \
+RUN echo "package run $CACHEBUST" && jpkg update && \
     for pkg in \
       stormwall jcarp nloxide hostapd wpa_supplicant btop; \
     do \
-      echo "Installing: $pkg" && jpkg install --force "$pkg" || echo "WARN: $pkg failed"; \
+      echo "Installing: $pkg" && jpkg install --force "$pkg" || exit 1; \
     done && \
     toybox mkdir -p /etc/unbound /etc/hostapd /etc/wpa_supplicant /etc/network /etc/sysctl.d && \
     sh /usr/local/sbin/image-slim && \

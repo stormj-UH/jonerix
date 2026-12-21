@@ -74,7 +74,8 @@ RUN mkdir -p \
 
 # Configure jpkg repo
 COPY config/defaults/etc/jpkg/keys/ /jonerix/etc/jpkg/keys/
-RUN printf '[repo]\nurl = "https://github.com/stormj-UH/jonerix/releases/download/packages"\n' \
+ARG PKG_RELEASE=packages
+RUN printf '[repo]\nurl = "https://github.com/stormj-UH/jonerix/releases/download/%s"\n' "$PKG_RELEASE" \
         > /jonerix/etc/jpkg/repos.conf
 
 # The freshly built tools are static. Keep the base image's libraries
@@ -91,6 +92,7 @@ COPY --from=jpkg-builder /build/jpkg/jpkg-local /bin/jpkg-local
 # Refresh the package layer after a publish even if the source is unchanged.
 ARG CACHEBUST=local
 RUN echo "package run $CACHEBUST" && \
+    export JPKG_MIRROR="https://github.com/stormj-UH/jonerix/releases/download/$PKG_RELEASE" && \
     jpkg update && \
     jpkg --root /jonerix update && \
     jpkg --root /jonerix install \

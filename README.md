@@ -12,20 +12,29 @@
 
 **jonerix is a self-hosting alt-Linux built around permissive licensing.**
 
-The current tagged distro release is
-**[v1.2.4e](https://github.com/stormj-UH/jonerix/releases/tag/v1.2.4e)**, an
-emergency release on top of v1.2.4: the system CA store (ca-certificates
-and LibreSSL's `/etc/ssl/cert.pem`), jpkg and pip stop trusting the eMudhra
-chains whose intermediate keys were compromised (Mozilla bug 2083449).
-Node.js keeps its compiled-in root list until it is rebuilt; until then run it
-with `--use-openssl-ca` (or set `NODE_OPTIONS=--use-openssl-ca`) so it uses
-the system store instead. Update with
-`jpkg update && jpkg install jpkg && jpkg upgrade jpkg && jpkg upgrade`, or
-`jpkg conform 1.2.4e` on a host pinned to a release. pip carries its own CA
-bundle: check that `python3 -m pip --version` reports 26.2.2, and run
-`python -m pip install -U pip` inside every existing virtualenv.
-The tree currently tracks **145 package recipes** and builds for
-`x86_64` and `aarch64`.
+[Jonerix 1.2.5](https://github.com/stormj-UH/jonerix/releases/tag/v1.2.5)
+ships jpkg 2.2.15, musl 1.2.6-r4, LibreSSL 4.4.1, Go 1.27.5, Rust
+1.100.1 and the parallel LLVM 22 toolchain. The release contains 295
+signed userland builds from 149 tracked recipes across `x86_64` and
+`aarch64`. The Pi 5 fixups apply only to ARM64. The reference kernel
+recipe is excluded from the package snapshot.
+
+Back up your system and keep a recovery login open. Upgrade jpkg first
+so it can handle the split LibreSSL libraries during the transition.
+Run as root with a working connection to the package repository.
+
+```sh
+jpkg update
+jpkg install jpkg
+jpkg upgrade jpkg
+jpkg conform 1.2.5
+```
+
+Conform uses the snapshot for this operation and leaves the configured
+repository unchanged. Review local configuration changes and restart
+long-running services after upgrading. The system and Node.js trust
+bundles include 112 roots. Existing Python virtual environments have
+their own copies of pip and its certificate bundle.
 
 jonerix is a "bring your own kernel" distribution. The Linux kernel is not part
 of the permissive-userland promise, and Pi firmware/kernel blobs are fetched
@@ -159,7 +168,7 @@ iwr -useb https://raw.githubusercontent.com/stormj-UH/jonerix/main/install/wsl/i
   -OutFile $env:TEMP\jonerix-install.ps1
 
 & $env:TEMP\jonerix-install.ps1 -InstallDir "D:\WSL\jonerix" -DistroName "jonerix-dev"
-& $env:TEMP\jonerix-install.ps1 -Release "v1.2.4e"
+& $env:TEMP\jonerix-install.ps1 -Release "v1.2.5"
 ```
 
 See [install/wsl/install.ps1](install/wsl/install.ps1) and
@@ -181,7 +190,7 @@ Pin the package set to a tagged release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/stormj-UH/jonerix/main/install/jonerix-pi5.sh \
-  | sudo sh -s -- -d /dev/sdX --release-tag v1.2.4e
+  | sudo sh -s -- -d /dev/sdX --release-tag v1.2.5
 ```
 
 Complete a CI image after `dd` by adding the firmware/kernel payload that the
@@ -231,17 +240,21 @@ jpkg list
 jpkg owns /bin/ping
 jpkg local install ./pkg.jpkg
 jpkg local build ./packages/core/jpkg
-jpkg conform 1.2.4e
+jpkg conform 1.2.5
 ```
 
 `jpkg conform` brings jpkg itself up first from 1.2.4 on. A host whose jpkg
 is older than 2.2.12 still has the old `jpkg-conform`, which does not, so
 run `jpkg update && jpkg install jpkg && jpkg upgrade jpkg` there before
-`jpkg conform 1.2.4e` (see docs/packaging.md, "Upgrading to 2.2.11").
+`jpkg conform 1.2.5` (see docs/packaging.md, "Upgrading to 2.2.11").
 
-The current source tree packages `jpkg` **2.2.14**. The Rust implementation
+The current source tree packages `jpkg` **2.2.15**. The Rust implementation
 keeps the C jpkg wire formats compatible and keeps the crate itself
 `unsafe`-free.
+
+Versioned multi-architecture images use the suffix `-v1.2.5`, for
+example `ghcr.io/stormj-uh/jonerix:builder-v1.2.5`. These images use the
+signed release repository. The unsuffixed image tags follow rolling.
 
 ## Self-Hosting Toolchain
 
@@ -282,7 +295,7 @@ that traditional Linux systems usually take for granted.
 | libnl | `nloxide` | 1.2.3 | Netlink and Generic Netlink for hostapd/wpa_supplicant. |
 | expr | `exproxide` | 0.1.1-r0 | POSIX `expr(1)` for configure scripts. |
 | util-linux subset | `jonerix-util` | see PACKAGES.md | Small replacements for the util-linux commands jonerix actually needs. |
-| jpkg C implementation | `jpkg` | 2.2.14 | Rust package manager retaining the historical jpkg file formats. |
+| jpkg C implementation | `jpkg` | 2.2.15 | Rust package manager retaining the historical jpkg file formats. |
 
 Third-party permissive replacements include `uutils` for a larger coreutils
 surface and `ripgrep` for recursive search.
@@ -428,7 +441,7 @@ the recipes have drifted apart.
     _                       _            jonerik@tormenta
    (_) ___  _ __   ___ _ __(_)_  __      ----------------
    | |/ _ \| '_ \ / _ \ '__| \ \/ /      Host -> Raspberry Pi 5 Model B Rev 1.1
-   | | (_) | | | |  __/ |  | |>  <       OS -> jonerix 1.2.4e aarch64
+   | | (_) | | | |  __/ |  | |>  <       OS -> jonerix 1.2.5 aarch64
   _/ |\___/|_| |_|\___|_|  |_/_/\_\      Init System -> openrc-init
  |__/                                    Packages -> 87 (jpkg)
  ========= permissive + linux =========  Shell -> brash

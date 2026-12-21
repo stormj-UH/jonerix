@@ -157,7 +157,7 @@ jobs:
       # already exists (i.e. the v1.1.7 release is "complete" with both
       # jpkg packages AND a netboot payload pinned to the same set).
       - name: Publish to rolling `pi5-netboot` release
-        if: success()
+        if: success() && (!inputs.release_tag || inputs.release_tag == 'packages')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -200,6 +200,7 @@ jobs:
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GH_REPO" --clobber \
               out/jonerix-pi5-netboot.tar.gz \
+              out/jonerix-pi5-netboot-rootfs.tar.zst \
               out/SHA256SUMS
             echo "attached netboot payload to $TAG"
           else

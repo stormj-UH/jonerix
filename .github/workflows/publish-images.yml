@@ -12,6 +12,14 @@ on:
       - 'scripts/**'
       - '.github/workflows/publish-images.yml'
   workflow_dispatch:
+    inputs:
+      frozen:
+        description: Build isolated version tags from the matching signed OS release
+        type: boolean
+        default: false
+concurrency:
+  group: jonerix-container-writers
+  queue: max
 
 env:
   REGISTRY: ghcr.io
@@ -28,6 +36,9 @@ jobs:
       packages: read
     outputs:
       ready: ${{ steps.pins.outputs.ready }}
+      version: ${{ steps.target.outputs.version }}
+      release: ${{ steps.target.outputs.release }}
+      suffix: ${{ steps.target.outputs.suffix }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,9 +50,19 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Fetch and authenticate the rolling INDEX
+      - name: Resolve the package source and image tags
+        id: target
+        env:
+          FROZEN: ${{ inputs.frozen }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh scripts/image-release.sh
+      - name: Fetch and authenticate the selected INDEX
+        env:
+          PACKAGE_RELEASE: ${{ steps.target.outputs.release }}
         run: |
-          docker run --rm --entrypoint /bin/sh "${{ env.IMAGE }}:builder-amd64" \
+          docker run --rm --entrypoint /bin/sh \
+            -e "JPKG_MIRROR=https://github.com/$GITHUB_REPOSITORY/releases/download/$PACKAGE_RELEASE" \
+            "${{ env.IMAGE }}:builder-amd64" \
             -c 'set -eu; jpkg update >&2; cat /var/cache/jpkg/INDEX' > "$RUNNER_TEMP/INDEX"
       - name: Wait for the pinned versions before publishing any image
         id: pins
@@ -82,9 +103,10 @@ jobs:
           context: .
           file: Dockerfile.minimal
           push: true
-          tags: ${{ env.IMAGE }}:minimal-arm64
+          tags: ${{ env.IMAGE }}:minimal-arm64${{ needs.check-index.outputs.suffix }}
           platforms: linux/arm64
           build-args: |
+            PKG_RELEASE=${{ needs.check-index.outputs.release }}
             BUILDER=ghcr.io/stormj-uh/jonerix:minimal
             CACHEBUST=${{ github.run_id }}
           cache-from: type=gha,scope=minimal-arm64
@@ -114,9 +136,10 @@ jobs:
           context: .
           file: Dockerfile.minimal
           push: true
-          tags: ${{ env.IMAGE }}:minimal-amd64
+          tags: ${{ env.IMAGE }}:minimal-amd64${{ needs.check-index.outputs.suffix }}
           platforms: linux/amd64
           build-args: |
+            PKG_RELEASE=${{ needs.check-index.outputs.release }}
             BUILDER=ghcr.io/stormj-uh/jonerix:minimal
             CACHEBUST=${{ github.run_id }}
           cache-from: type=gha,scope=minimal-amd64
@@ -124,7 +147,7 @@ jobs:
 
   minimal-manifest:
     name: Merge minimal manifest
-    needs: [minimal-arm64, minimal-amd64]
+    needs: [check-index, minimal-arm64, minimal-amd64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -139,15 +162,15 @@ jobs:
       - name: Create multi-arch manifest
         run: |
           docker buildx imagetools create \
-            -t ${{ env.IMAGE }}:minimal \
-            -t ${{ env.IMAGE }}:minimal-${{ github.sha }} \
-            ${{ env.IMAGE }}:minimal-arm64 \
-            ${{ env.IMAGE }}:minimal-amd64
+            -t ${{ env.IMAGE }}:minimal${{ needs.check-index.outputs.suffix }} \
+            -t ${{ env.IMAGE }}:minimal-${{ github.sha }}${{ needs.check-index.outputs.suffix }} \
+            ${{ env.IMAGE }}:minimal-arm64${{ needs.check-index.outputs.suffix }} \
+            ${{ env.IMAGE }}:minimal-amd64${{ needs.check-index.outputs.suffix }}
 
   # ── Core image (both architectures) ─────────────────────────────────────
   core-arm64:
     name: Build core (arm64)
-    needs: minimal-manifest
+    needs: [check-index, minimal-manifest]
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -168,17 +191,17 @@ jobs:
           context: .
           file: Dockerfile.core
           push: true
-          tags: ${{ env.IMAGE }}:core-arm64
+          tags: ${{ env.IMAGE }}:core-arm64${{ needs.check-index.outputs.suffix }}
           platforms: linux/arm64
           build-args: |
-            MINIMAL_IMAGE=${{ env.IMAGE }}:minimal-arm64
+            MINIMAL_IMAGE=${{ env.IMAGE }}:minimal-arm64${{ needs.check-index.outputs.suffix }}
             CACHEBUST=${{ github.run_id }}
           cache-from: type=gha,scope=core-arm64
           cache-to: type=gha,mode=max,scope=core-arm64
 
   core-amd64:
     name: Build core (amd64)
-    needs: minimal-manifest
+    needs: [check-index, minimal-manifest]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -199,17 +222,17 @@ jobs:
           context: .
           file: Dockerfile.core
           push: true
-          tags: ${{ env.IMAGE }}:core-amd64
+          tags: ${{ env.IMAGE }}:core-amd64${{ needs.check-index.outputs.suffix }}
           platforms: linux/amd64
           build-args: |
-            MINIMAL_IMAGE=${{ env.IMAGE }}:minimal-amd64
+            MINIMAL_IMAGE=${{ env.IMAGE }}:minimal-amd64${{ needs.check-index.outputs.suffix }}
             CACHEBUST=${{ github.run_id }}
           cache-from: type=gha,scope=core-amd64
           cache-to: type=gha,mode=max,scope=core-amd64
 
   core-manifest:
     name: Merge core manifest
-    needs: [core-arm64, core-amd64]
+    needs: [check-index, core-arm64, core-amd64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -224,15 +247,15 @@ jobs:
       - name: Create multi-arch manifest
         run: |
           docker buildx imagetools create \
-            -t ${{ env.IMAGE }}:core \
-            -t ${{ env.IMAGE }}:core-${{ github.sha }} \
-            ${{ env.IMAGE }}:core-arm64 \
-            ${{ env.IMAGE }}:core-amd64
+            -t ${{ env.IMAGE }}:core${{ needs.check-index.outputs.suffix }} \
+            -t ${{ env.IMAGE }}:core-${{ github.sha }}${{ needs.check-index.outputs.suffix }} \
+            ${{ env.IMAGE }}:core-arm64${{ needs.check-index.outputs.suffix }} \
+            ${{ env.IMAGE }}:core-amd64${{ needs.check-index.outputs.suffix }}
 
   # ── Builder image (both architectures) ──────────────────────────────────
   builder-arm64:
     name: Build builder (arm64)
-    needs: core-manifest
+    needs: [check-index, core-manifest]
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -253,10 +276,10 @@ jobs:
           context: .
           file: Dockerfile.builder
           push: true
-          tags: ${{ env.IMAGE }}:builder-arm64
+          tags: ${{ env.IMAGE }}:builder-arm64${{ needs.check-index.outputs.suffix }}
           platforms: linux/arm64
           build-args: |
-            CORE_IMAGE=${{ env.IMAGE }}:core-arm64
+            CORE_IMAGE=${{ env.IMAGE }}:core-arm64${{ needs.check-index.outputs.suffix }}
             CACHEBUST=${{ github.run_id }}
           cache-from: type=gha,scope=builder-arm64
           cache-to: type=gha,mode=max,scope=builder-arm64
@@ -267,7 +290,7 @@ jobs:
 
   builder-amd64:
     name: Build builder (amd64)
-    needs: core-manifest
+    needs: [check-index, core-manifest]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -288,10 +311,10 @@ jobs:
           context: .
           file: Dockerfile.builder
           push: true
-          tags: ${{ env.IMAGE }}:builder-amd64
+          tags: ${{ env.IMAGE }}:builder-amd64${{ needs.check-index.outputs.suffix }}
           platforms: linux/amd64
           build-args: |
-            CORE_IMAGE=${{ env.IMAGE }}:core-amd64
+            CORE_IMAGE=${{ env.IMAGE }}:core-amd64${{ needs.check-index.outputs.suffix }}
             CACHEBUST=${{ github.run_id }}
           cache-from: type=gha,scope=builder-amd64
           cache-to: type=gha,mode=max,scope=builder-amd64
@@ -299,7 +322,7 @@ jobs:
 
   builder-manifest:
     name: Merge builder manifest
-    needs: [builder-arm64, builder-amd64]
+    needs: [check-index, builder-arm64, builder-amd64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -314,15 +337,15 @@ jobs:
       - name: Create multi-arch manifest
         run: |
           docker buildx imagetools create \
-            -t ${{ env.IMAGE }}:builder \
-            -t ${{ env.IMAGE }}:builder-${{ github.sha }} \
-            ${{ env.IMAGE }}:builder-arm64 \
-            ${{ env.IMAGE }}:builder-amd64
+            -t ${{ env.IMAGE }}:builder${{ needs.check-index.outputs.suffix }} \
+            -t ${{ env.IMAGE }}:builder-${{ github.sha }}${{ needs.check-index.outputs.suffix }} \
+            ${{ env.IMAGE }}:builder-arm64${{ needs.check-index.outputs.suffix }} \
+            ${{ env.IMAGE }}:builder-amd64${{ needs.check-index.outputs.suffix }}
 
   # ── Router image (both architectures) ────────────────────────────────────
   router-arm64:
     name: Build router (arm64)
-    needs: core-manifest
+    needs: [check-index, core-manifest]
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -343,10 +366,10 @@ jobs:
           context: .
           file: Dockerfile.router
           push: true
-          tags: ${{ env.IMAGE }}:router-arm64
+          tags: ${{ env.IMAGE }}:router-arm64${{ needs.check-index.outputs.suffix }}
           platforms: linux/arm64
           build-args: |
-            CORE_IMAGE=${{ env.IMAGE }}:core-arm64
+            CORE_IMAGE=${{ env.IMAGE }}:core-arm64${{ needs.check-index.outputs.suffix }}
             CACHEBUST=${{ github.run_id }}
           cache-from: type=gha,scope=router-arm64
           cache-to: type=gha,mode=max,scope=router-arm64
@@ -354,7 +377,7 @@ jobs:
 
   router-amd64:
     name: Build router (amd64)
-    needs: core-manifest
+    needs: [check-index, core-manifest]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -375,10 +398,10 @@ jobs:
           context: .
           file: Dockerfile.router
           push: true
-          tags: ${{ env.IMAGE }}:router-amd64
+          tags: ${{ env.IMAGE }}:router-amd64${{ needs.check-index.outputs.suffix }}
           platforms: linux/amd64
           build-args: |
-            CORE_IMAGE=${{ env.IMAGE }}:core-amd64
+            CORE_IMAGE=${{ env.IMAGE }}:core-amd64${{ needs.check-index.outputs.suffix }}
             CACHEBUST=${{ github.run_id }}
           cache-from: type=gha,scope=router-amd64
           cache-to: type=gha,mode=max,scope=router-amd64
@@ -386,7 +409,7 @@ jobs:
 
   router-manifest:
     name: Merge router manifest
-    needs: [router-arm64, router-amd64]
+    needs: [check-index, router-arm64, router-amd64]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -401,15 +424,15 @@ jobs:
       - name: Create multi-arch manifest
         run: |
           docker buildx imagetools create \
-            -t ${{ env.IMAGE }}:router \
-            -t ${{ env.IMAGE }}:router-${{ github.sha }} \
-            ${{ env.IMAGE }}:router-arm64 \
-            ${{ env.IMAGE }}:router-amd64
+            -t ${{ env.IMAGE }}:router${{ needs.check-index.outputs.suffix }} \
+            -t ${{ env.IMAGE }}:router-${{ github.sha }}${{ needs.check-index.outputs.suffix }} \
+            ${{ env.IMAGE }}:router-arm64${{ needs.check-index.outputs.suffix }} \
+            ${{ env.IMAGE }}:router-amd64${{ needs.check-index.outputs.suffix }}
 
   # ── Smoke tests ─────────────────────────────────────────────────────────
   smoke-test-arm64:
     name: Smoke test (arm64)
-    needs: [builder-manifest, router-manifest]
+    needs: [check-index, builder-manifest, router-manifest]
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -422,8 +445,10 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Test compilers and tools
         run: |
-          docker run --rm ${{ env.IMAGE }}:builder-arm64 -c '
+          docker run --rm ${{ env.IMAGE }}:builder-arm64${{ needs.check-index.outputs.suffix }} -c '
           set -e
+          grep -Fx "VERSION_ID=${{ needs.check-index.outputs.version }}" /etc/os-release
+          grep -F "/releases/download/${{ needs.check-index.outputs.release }}\"" /etc/jpkg/repos.conf
           FAIL=0
           pass() { echo "PASS: $1"; }
           fail() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
@@ -471,8 +496,10 @@ jobs:
           '
       - name: Test router (arm64)
         run: |
-          docker run --rm ${{ env.IMAGE }}:router-arm64 -c '
+          docker run --rm ${{ env.IMAGE }}:router-arm64${{ needs.check-index.outputs.suffix }} -c '
           set -e
+          grep -Fx "VERSION_ID=${{ needs.check-index.outputs.version }}" /etc/os-release
+          grep -F "/releases/download/${{ needs.check-index.outputs.release }}\"" /etc/jpkg/repos.conf
           FAIL=0
           pass() { echo "PASS: $1"; }
           fail() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
@@ -504,7 +531,7 @@ jobs:
 
   smoke-test-amd64:
     name: Smoke test (amd64)
-    needs: [builder-manifest, router-manifest]
+    needs: [check-index, builder-manifest, router-manifest]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -517,8 +544,10 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Test builder (amd64)
         run: |
-          docker run --rm ${{ env.IMAGE }}:builder-amd64 -c '
+          docker run --rm ${{ env.IMAGE }}:builder-amd64${{ needs.check-index.outputs.suffix }} -c '
           set -e
+          grep -Fx "VERSION_ID=${{ needs.check-index.outputs.version }}" /etc/os-release
+          grep -F "/releases/download/${{ needs.check-index.outputs.release }}\"" /etc/jpkg/repos.conf
           FAIL=0
           pass() { echo "PASS: $1"; }
           fail() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
@@ -556,8 +585,10 @@ jobs:
           '
       - name: Test router (amd64)
         run: |
-          docker run --rm ${{ env.IMAGE }}:router-amd64 -c '
+          docker run --rm ${{ env.IMAGE }}:router-amd64${{ needs.check-index.outputs.suffix }} -c '
           set -e
+          grep -Fx "VERSION_ID=${{ needs.check-index.outputs.version }}" /etc/os-release
+          grep -F "/releases/download/${{ needs.check-index.outputs.release }}\"" /etc/jpkg/repos.conf
           FAIL=0
           pass() { echo "PASS: $1"; }
           fail() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }

@@ -21,6 +21,30 @@ missing_pins = runpy.run_path(str(HERE / "check-image-index.py"))["missing_pins"
 
 
 class Packaging(unittest.TestCase):
+    def test_image_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "config/defaults/etc").mkdir(parents=True)
+            (work / "config/defaults/etc/os-release").write_text("VERSION_ID=1.2.5\n")
+            gh = work / "gh"
+            gh.write_text('#!/bin/sh\n[ "$2" = repos/test/repo/commits/v1.2.5 ] && echo expected\n')
+            gh.chmod(0o755)
+            output = work / "output"
+
+            def run(frozen, sha="expected", ref="refs/heads/main"):
+                output.write_text("")
+                env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}",
+                           FROZEN=frozen, GITHUB_OUTPUT=str(output), GITHUB_SHA=sha,
+                           GITHUB_REF=ref, GITHUB_REPOSITORY="test/repo")
+                result = subprocess.run(["sh", HERE / "image-release.sh"], env=env, cwd=work)
+                return result.returncode, output.read_text()
+
+            self.assertEqual(run("false"), (0, "version=1.2.5\nrelease=packages\nsuffix=\n"))
+            self.assertEqual(run("true"), (0, "version=1.2.5\nrelease=v1.2.5\nsuffix=-v1.2.5\n"))
+            for result, data in (run("true", "wrong"), run("true", ref="refs/heads/other")):
+                self.assertNotEqual(result, 0)
+                self.assertEqual(data, "")
+
     def setUp(self):
         self.index = {}
         for pkg, ver in re.findall(r"^require_package_version (\S+) (\S+)$", PINS, re.M):
