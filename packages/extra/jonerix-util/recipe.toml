@@ -39,7 +39,9 @@ export RUSTFLAGS="-C strip=symbols -C target-feature=-crt-static"
 cd "$RECIPE_DIR/src"
 # No crates besides this one: std plus extern "C" declarations of libc.
 cargo build --release --offline --frozen
-JXUTIL_SKIP_NS=1 cargo test --offline --frozen
+# Each contention test already starts 40 simultaneous account writers.
+# Run the independent scenarios in sequence to avoid CPU starvation.
+JXUTIL_SKIP_NS=1 cargo test --offline --frozen -- --test-threads=1
 """
 install = """
 set -e

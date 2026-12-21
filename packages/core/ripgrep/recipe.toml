@@ -38,8 +38,12 @@ if grep -n 'tikv.jemalloc' Cargo.toml crates/core/main.rs; then
   echo "FATAL: tikv-jemallocator is still referenced" >&2
   exit 1
 fi
-RUSTFLAGS="-C strip=symbols -C target-feature=+crt-static" cargo build --release --offline"""
-install = """install -Dm755 target/release/rg $DESTDIR/bin/rg
+# Keep the static CRT flags off host proc macros such as multiversion_no_op.
+target="$(uname -m)-jonerix-linux-musl"
+RUSTFLAGS="-C strip=symbols -C target-feature=+crt-static" cargo build --release --offline --target "$target"
+test -x "target/$target/release/rg"
+"""
+install = """install -Dm755 "target/$(uname -m)-jonerix-linux-musl/release/rg" $DESTDIR/bin/rg
 ln -sf rg $DESTDIR/bin/ripgrep
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi

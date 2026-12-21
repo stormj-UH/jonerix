@@ -26,9 +26,8 @@ sha256 = "6a33dc555cc9ba8b10caf7695878ef134eeb36d0af366041f639b1da9b6ed220"
 # default config dir (matches every Linux distribution).
 # -Dcache-build=disabled: fc-cache does not run at build time; the
 # post_install hook below builds the cache on the target.
-# gperf is not packaged in jonerix: meson builds it from
-# subprojects/gperf.wrap (a git checkout, so configure needs the
-# network) and uses it only to generate src/fcobjshash.h.
+# Use fcobjs.h directly for property lookup. Meson otherwise clones a
+# build-only gperf subproject on machines without a local gperf.
 system = "custom"
 configure = """
 set -e
@@ -42,7 +41,7 @@ set -e
 export CFLAGS="-Os -pipe -fstack-protector-strong -fPIE -D_FORTIFY_SOURCE=2"
 export LDFLAGS="-Wl,-z,relro,-z,now -pie --rtlib=compiler-rt --unwindlib=libunwind -fuse-ld=lld"
 CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib STRIP=llvm-strip \
-meson setup build \
+meson setup build --wrap-mode=nodownload \
   --prefix=/ \
   --libdir=lib \
   --sysconfdir=/etc \
@@ -84,4 +83,4 @@ fi
 
 [depends]
 runtime = ["musl", "freetype", "expat"]
-build = ["clang", "meson", "samurai", "pkgconf", "freetype", "expat"]
+build = ["clang", "python3", "meson", "samurai", "pkgconf", "freetype", "expat"]

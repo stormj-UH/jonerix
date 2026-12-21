@@ -58,6 +58,12 @@ install = """set -e
 DESTDIR=$DESTDIR samu -C build install
 if [ -d "$DESTDIR/usr" ]; then cp -a "$DESTDIR/usr/." "$DESTDIR/" && rm -rf "$DESTDIR/usr"; fi
 if [ -d "$DESTDIR/lib64" ]; then cp -a "$DESTDIR/lib64/." "$DESTDIR/lib/" && rm -rf "$DESTDIR/lib64"; fi
+# ncurses supplies both entries even on machines without a compositor.
+# Keep Foot's built-in terminfo, with a single owner for the system files.
+for entry in foot foot-direct; do
+    test -s "/share/terminfo/f/$entry"
+    rm -f "$DESTDIR/share/terminfo/f/$entry"
+done
 grep -q '^sixel=no$' "$DESTDIR/etc/xdg/foot/foot.ini"
 find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || true
 """
@@ -66,7 +72,7 @@ find "$DESTDIR/bin" -type f -exec llvm-strip --strip-all {} ';' 2>/dev/null || t
 # Runtime: what bin/foot and bin/footclient link (readelf -d) — libc,
 # wayland-client/-cursor, xkbcommon, fontconfig, fcft, pixman.  fcft
 # brings freetype.
-runtime = ["musl", "wayland", "libxkbcommon", "fcft", "pixman", "fontconfig"]
+runtime = ["musl", "wayland", "libxkbcommon", "fcft", "pixman", "fontconfig", "ncurses"]
 # Build: freetype for fcft.pc's Requires.private, ncurses for tic
 # (terminfo), python3 runs scripts/generate-builtin-terminfo.py.
 build = ["clang", "meson", "samurai", "pkgconf", "python3", "wayland", "wayland-protocols", "libxkbcommon", "fcft", "pixman", "freetype", "fontconfig", "ncurses", "jonerix-headers"]
