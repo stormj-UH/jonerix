@@ -282,6 +282,53 @@ rustc() {{
             with self.assertRaisesRegex(ValueError, "missing"):
                 batch["check"](pool, "runtime")
 
+    def test_userland_batch(self):
+        native = runpy.run_path(str(HERE / "ci-userland.py"))
+        check = runpy.run_path(str(HERE / "check-toolchain-batch.py"))["check"]
+        workflow = (WORKFLOWS / "publish-packages.yml").read_text()
+        matrix = re.search(r"^        group: \[([^\]]+)\]", workflow, re.M)
+        self.assertEqual(set(matrix[1].split(", ")), set(native["GROUPS"]) - {"foundation"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for arch in ("aarch64", "x86_64"):
+                seen = set()
+                for group in native["GROUPS"]:
+                    jobs = list(native["plan"](group, arch))
+                    self.assertTrue(jobs)
+                    for name, deps in jobs:
+                        self.assertNotIn(name, seen)
+                        seen.add(name)
+                        version = native["field"](name, "version")
+                        meta = (f'[package]\nname = "{name}"\nversion = "{version}"\n'
+                                f'arch = "{arch}"\n').encode()
+                        file = path / f"{name}-{version}-{arch}.jpkg"
+                        file.write_bytes(b"JPKG\0\1\0\0" + struct.pack("<I", len(meta)) + meta + b"data")
+                self.assertEqual("jonerix-raspi5-fixups" in seen, arch == "aarch64")
+            self.assertEqual(len(check(path, "userland")), 163)
+            file.rename(path / "extra.jpkg")
+            with self.assertRaisesRegex(ValueError, "missing .*unexpected .*extra"):
+                check(path, "userland")
+
+    def test_userland_cleanup(self):
+        inventory = runpy.run_path(str(HERE / "ci-publish-userland.py"))["inventory"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "list"
+            manifest.write_text("tmux-4-x86_64.jpkg\n")
+            (root / "INDEX").write_text('[tmux-x86_64]\nversion="4"\narch="x86_64"\nsha256="abcd"\n')
+            stale = root / ".stale-assets"
+            stale.write_text("tmux-3-x86_64.jpkg\n")
+            meta = b'[package]\nname="tmux"\nversion="3"\n'
+            (root / "tmux-3-x86_64.jpkg").write_bytes(b"JPKG\0\1\0\0" + struct.pack("<I", len(meta)) + meta)
+            self.assertEqual(inventory(root, manifest)[2], {"tmux-3-x86_64.jpkg"})
+            stale.write_text("tmux-4-x86_64.jpkg\n")
+            with self.assertRaisesRegex(ValueError, "unsafe deletion"):
+                inventory(root, manifest)
+            stale.write_text("tmux-3-aarch64.jpkg\n")
+            (root / "tmux-3-x86_64.jpkg").rename(root / "tmux-3-aarch64.jpkg")
+            with self.assertRaisesRegex(ValueError, "no replacement"):
+                inventory(root, manifest)
+
     def test_inhouse_batch(self):
         batch = runpy.run_path(str(HERE / "check-toolchain-batch.py"))
         build = (HERE / "ci-build-inhouse.sh").read_text()

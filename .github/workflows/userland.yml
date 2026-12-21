@@ -1,0 +1,69 @@
+name: Native userland
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+      group:
+        required: true
+        type: string
+
+jobs:
+  native:
+    name: ${{ inputs.arch }} / ${{ inputs.group }}
+    runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      packages: read
+    env:
+      ARCH: ${{ inputs.arch }}
+      GROUP: ${{ inputs.group }}
+      BUILDER: ghcr.io/stormj-uh/jonerix:builder-${{ inputs.arch == 'aarch64' && 'arm64' || 'amd64' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+          persist-credentials: false
+      - name: Fetch large sources for this group
+        if: inputs.group == 'rust' || inputs.group == 'system'
+        run: |
+          if [ "$GROUP" = rust ]; then
+            git lfs pull --include='sources/gitredoxide-1.0.24-vendored.tar.gz' --exclude=''
+          else
+            git lfs pull --include="sources/rustup-init-*-$ARCH-unknown-linux-musl" --exclude=''
+          fi
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch signed prerequisites
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/pool /tmp/out /tmp/built
+          python3 scripts/ci-userland.py fetch
+          docker pull "$BUILDER"
+          df -h /tmp
+      - uses: actions/download-artifact@v8
+        if: inputs.group != 'foundation' && inputs.group != 'test'
+        with:
+          name: userland-foundation-${{ inputs.arch }}
+          path: /tmp/built
+      - uses: actions/download-artifact@v8
+        if: inputs.group == 'test'
+        with:
+          pattern: userland-*-${{ inputs.arch }}
+          path: /tmp/built
+          merge-multiple: true
+      - name: Build or test offline without signing credentials
+        run: python3 -u scripts/ci-userland.py "$GROUP"
+      - uses: actions/upload-artifact@v7
+        if: inputs.group != 'test'
+        with:
+          name: userland-${{ inputs.group }}-${{ inputs.arch }}
+          path: /tmp/out/*.jpkg
+          if-no-files-found: error
+          compression-level: 0

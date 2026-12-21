@@ -1,0 +1,9 @@
+foundation onetrueawk samurai pkgconf exproxide bzip2 expat xz libffi ncurses jonerix-autotools-vendor wayland wayland-protocols libxkbcommon cmake libpng
+desktop libdrm libudev-zero libevdev libinput libdisplay-info mesa wlroots cage tinywl
+fonts freetype fontconfig fcft icu harfbuzz foot
+system openrc bsdtar libyaml lz4 pcre2 libevent libnghttp3 jq lua getent tzdata openrsync dhcpcd dropbear tmux btop fastfetch zsh ifupdown-ng shadow limine rustup raspi-config tini perl
+rust gitredoxide ripgrep jonerix-ext4-rescue jonerix-mlfq lsusb-rs jcarp stormwall brash jonerix-util
+coreutils uutils
+network jonerix-netutils iproute-go rclone headscale derper
+containers runc cni-plugins containerd docker-cli docker buildkit nerdctl
+platform jonerix-logrotate jonerix-ntp-http-bootstrap jonerix-os-info jonerix-raspi5-fixups jonerix-tailscale-update

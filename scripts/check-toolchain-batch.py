@@ -12,7 +12,10 @@ NAMES = ("musl zlib toybox ca-certificates libressl-libs libressl libnghttp2 "
 
 CONSUMERS = ("nloxide libngtcp2 hostapd wpa_supplicant openntpd unbound nginx "
              "sudo libarchive valkey python3 ruby erlang").split()
+USERLAND = [name for line in (HERE / "userland-groups.txt").read_text().splitlines()
+            for name in line.split()[1:]]
 BATCHES = {
+    "userland": USERLAND,
     "readlineoxide": ["readlineoxide"],
     "inhouse": ["jfsck", "reforger", "m4oxide", "jmake", "readlineoxide"],
     "toolchain": NAMES,
@@ -26,14 +29,22 @@ def check(directory, batch="toolchain"):
     pins = dict(re.findall(r"^require_package_version (\S+) (\S+)$",
                            (HERE / "check-builder-toolchain.sh").read_text(), re.M))
     names = BATCHES[batch]
+    arches = {name: ("x86_64", "aarch64") for name in names}
+    if len(arches) != len(names):
+        raise ValueError("duplicate package in batch")
     if batch not in ("toolchain", "runtime"):
         for name in names:
             recipe, = (HERE.parent / "packages").glob(f"*/{name}/recipe.toml")
+            restriction = re.search(r'^arch = "([^"]+)"', recipe.read_text(), re.M)
+            if restriction:
+                if restriction[1] not in arches[name]:
+                    raise ValueError(f"unknown architecture for {name}")
+                arches[name] = (restriction[1],)
             pins[name] = re.search(r'^version = "([^"]+)"', recipe.read_text(), re.M)[1]
         if batch == "tls-retire" and pins["libressl"] == "4.4.1":
             raise ValueError("the compatibility recipe is still active")
     expected = {f"{name}-{pins[name]}-{arch}.jpkg": (name, pins[name], arch)
-                for name in names for arch in ("x86_64", "aarch64")}
+                for name in names for arch in arches[name]}
     found = {p.name for p in directory.iterdir()}
     if found != expected.keys():
         raise ValueError(f"missing {sorted(expected.keys() - found)}, unexpected {sorted(found - expected.keys())}")
