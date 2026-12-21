@@ -17,6 +17,9 @@ on:
       # The live-installer rootfs: its builder and the two scripts it
       # embeds. Without these, package-list changes went unbuilt.
       - 'image/pi5/build-netboot-rootfs.py'
+      - 'image/pi5/release_info.py'
+      - 'image/pi5/test_release_info.py'
+      - 'config/defaults/etc/os-release'
       - 'image/pi5/netboot-menu.sh'
       - 'install/pi5-install.sh'
       - '.github/workflows/pi5-netboot.yml'
@@ -77,6 +80,7 @@ jobs:
           python3 -c "import py_compile; py_compile.compile('image/pi5/build-netboot-rootfs.py', doraise=True)"
           sh -n image/pi5/netboot-menu.sh
           sh -n install/pi5-install.sh
+          python3 image/pi5/test_release_info.py
 
       - name: Build netboot payload
         env:

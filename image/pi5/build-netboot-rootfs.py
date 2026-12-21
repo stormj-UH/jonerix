@@ -43,6 +43,8 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
+from release_info import seed_release
+
 
 # Same set as build-image.py's DEFAULT_PACKAGES + the live-installer
 # extras. Keeping them in sync means a user who picks mode-A from the
@@ -198,6 +200,7 @@ def jpkg_install(root: pathlib.Path, packages: list[str], release_tag: str):
         usr.symlink_to(".")
 
     seed_base_accounts(root)
+    seed_release(root, release_tag)
 
     run(["jpkg", "--root", str(root), "update"])
     if "toybox" in packages:

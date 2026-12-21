@@ -411,6 +411,32 @@ _seed_one() {
     fi
     chmod "$_mode" "$_dst"
 }
+# Match the release metadata to the package set before running package hooks.
+_seed_release() {
+    _rel=config/defaults/etc/os-release
+    _local=$(dirname "$0")/../$_rel
+    _url="$GH_RAW/$_rel"
+    _expected=
+    if [ "$RELEASE_TAG" != packages ]; then
+        printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+[a-z]?$' || die "invalid release tag"
+        _expected="VERSION_ID=${RELEASE_TAG#v}"
+        _url="https://raw.githubusercontent.com/stormj-UH/jonerix/$RELEASE_TAG/$_rel"
+    fi
+    if [ -f "$_local" ] && { [ -z "$_expected" ] || grep -Fxq "$_expected" "$_local"; }; then
+        cp "$_local" "$WORK/os-release"
+    else
+        curl -fsSL -o "$WORK/os-release" "$_url" || die "cannot fetch os-release for $RELEASE_TAG"
+    fi
+    grep -Fxq ID=jonerix "$WORK/os-release" || die "invalid OS identity"
+    grep -Eq '^VERSION_ID=[0-9]+\.[0-9]+\.[0-9]+[a-z]?$' "$WORK/os-release" || die "invalid OS version"
+    if [ -n "$_expected" ]; then
+        grep -Fxq "$_expected" "$WORK/os-release" || die "OS version does not match $RELEASE_TAG"
+    fi
+    cp "$WORK/os-release" "$ROOT_MNT/etc/os-release.new"
+    chmod 644 "$ROOT_MNT/etc/os-release.new"
+    mv -f "$ROOT_MNT/etc/os-release.new" "$ROOT_MNT/etc/os-release"
+}
+
 _seed_accounts() {
     mkdir -p "$ROOT_MNT/etc"
     _seed_one passwd 644
@@ -534,7 +560,7 @@ REPOSEOF
 
         msg "Refreshing jpkg index against $RELEASE_TAG"
         jpkg -r "$ROOT_MNT" update 2>&1 \
-            || warn "jpkg -r $ROOT_MNT update failed — package install will likely fail"
+            || die "jpkg index refresh failed for $RELEASE_TAG"
 
         # merged-usr: create /usr -> . symlink before any package installs.
         # jonerix flattens /usr into / everywhere, but anything that
@@ -560,14 +586,14 @@ REPOSEOF
         # /etc/group. Never overwrite files that are already there.
         msg "Seeding base account files"
         _seed_accounts
+        _seed_release
 
         msg "Installing core packages into $ROOT_MNT (pinned to $RELEASE_TAG)"
         # shellcheck disable=SC2086  # word-split is intentional
-        jpkg -r "$ROOT_MNT" install $INSTALL_PACKAGES 2>&1 \
-            | sed 's/^/  /'
+        jpkg -r "$ROOT_MNT" install $INSTALL_PACKAGES || die "core package installation failed"
         for _p in $INSTALL_LATE; do
             msg "Installing $_p last (--force) so it owns its shared paths"
-            jpkg -r "$ROOT_MNT" install --force "$_p" 2>&1 | sed 's/^/  /'
+            jpkg -r "$ROOT_MNT" install --force "$_p" || die "could not install $_p"
         done
 
         # Switch the booted system to the rolling mirror so post-install

@@ -23,6 +23,8 @@ import urllib.request
 from pathlib import Path
 from typing import Iterable, Optional
 
+from release_info import seed_release
+
 # ----------------------------------------------------------------------------
 # Defaults
 # ----------------------------------------------------------------------------
@@ -540,6 +542,7 @@ def jpkg_install(root: Path, packages: Iterable[str], release_tag: str) -> None:
 
     # Account files before the first package hook runs.
     seed_base_accounts(root)
+    seed_release(root, release_tag)
 
     # `--root <path>` redirects jpkg's entire worldview into <path>,
     # including its cache + index + db. So even if we've called
