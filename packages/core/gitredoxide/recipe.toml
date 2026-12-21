@@ -1,17 +1,15 @@
 [package]
 # Permissively licensed drop-in replacement for /bin/git, built on the
-# gitoxide gix-* crate ecosystem.  44 Git commands implemented (30
-# porcelain, 12 plumbing, 2 global).  931 release-gate tests passing
-# (3 ignored).  MIT OR Apache-2.0.
+# gitoxide gix-* crate ecosystem. Includes vendored Cargo dependencies.
 #
 # gitredoxide replaces the gitoxide package (gix + ein) as the primary
 # Git provider on jonerix.  It installs as /bin/gitredoxide and provides
 # /bin/git as a symlink.  The gix and ein plumbing tools remain available
 # via the gitoxide package if needed, but this package owns /bin/git.
 name = "gitredoxide"
-version = "1.0.23"
+version = "1.0.24"
 license = "MIT OR Apache-2.0"
-description = "Permissively licensed drop-in /bin/git replacement (native apply, 1100+ flags, 0 real divergences vs real git, rPGP + SSH signing, LFS smudge, top-notch rustdoc)"
+description = "Git-compatible client with native patch application, signed tags and Git LFS support"
 
 [source]
 # Canonical source: Forgejo jonerik/gitoxide on castle.great-morpho.ts.net:3000.
@@ -327,8 +325,11 @@ description = "Permissively licensed drop-in /bin/git replacement (native apply,
 # --index worktree-plus-index refresh, -R/--reverse, --directory=, and
 # whitespace matching knobs.  Adds focused integration tests and parity
 # smoke test 100_apply_patch; release gate passed 931 tests, 3 ignored.
-url = "https://github.com/stormj-UH/jonerix/releases/download/source-gitredoxide-v1.0.23/gitredoxide-1.0.23-vendored.tar.gz"
-sha256 = "4117677aee5e94a7afa7e7e7e2b0337e899f242bf429c93aaab90644c67701da"
+#
+# 1.0.24: updated cherry-pick and revert behavior, worktree handling
+# and command-line compatibility.
+url = "https://github.com/stormj-UH/jonerix/releases/download/source-gitredoxide-v1.0.24/gitredoxide-1.0.24-vendored.tar.gz"
+sha256 = "009413d106106727f84df344d6b237ceb6115f497b5197c2257538bfa5dba345"
 
 [build]
 system = "custom"
@@ -433,5 +434,5 @@ exit 0
 """
 
 [depends]
-runtime = ["musl"]
-build = ["rust"]
+runtime = ["musl", "libcurl", "libcxx", "ca-certificates"]
+build = ["rust", "libcurl", "libcxx", "libressl-libs", "libressl", "pkgconf"]
